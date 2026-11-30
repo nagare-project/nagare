@@ -451,3 +451,34 @@ func TestIdentifyEpisodeZeroOnlyMultiFolderCluster(t *testing.T) {
 	require.NotNil(t, view.Clusters[0].Matched)
 	assert.Equal(t, 101, view.Clusters[0].Matched.AnilistID)
 }
+
+// 升级回归：旧版本在 7 天冷却期内留下的未命中记录（如旧解析器发错关键词的 Nama-Anaru），
+// 升级到新 identifyGeneration 后首轮立刻重试并认出；之后同代数内仍遵守 7 天冷却期。
+func TestIdentifyRetriesStaleGenerationCooldownImmediately(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeVideo(t, dir, "[Judas] Nama-Anaru - S01E08.mkv", 8)
+
+	env := newIdentifyEnv(t, dir)
+	fid := env.fileID(t, "Nama-Anaru")
+	// 模拟旧版（IdentifyGeneration=0）在 1 小时前问过且未命中，仍在 7 天冷却期里
+	require.NoError(t, env.store.RecordIdentifyAttempt(fid, "deadbeefdeadbeefdeadbeefdeadbeef", env.now.Add(-time.Hour).UnixMilli()))
+	assert.Zero(t, env.store.Snapshot().IdentifyGeneration)
+
+	env.matcher.results["Nama-Anaru"] = workMatch(189999, "学生会也有洞！", "https://s4.anilist.co/na.jpg", 8)
+
+	env.pass()
+	require.Equal(t, 1, env.matcher.callCount(), "升级算法代数后应立刻重试旧冷却期里的未命中文件")
+	assert.Equal(t, "Nama-Anaru", env.matcher.calls[0].Keyword)
+	b, ok := env.store.Binding(fid)
+	require.True(t, ok)
+	assert.Equal(t, 189999, b.AnilistID)
+	assert.Equal(t, identifyGeneration, env.store.Snapshot().IdentifyGeneration)
+
+	// 同一代数下再次出现未命中仍遵守 7 天冷却期，不会每轮重问
+	writeFakeVideo(t, dir, "[Sub] Truly Unknown - 01.mkv", 9)
+	env.lib.Rescan()
+	env.pass()
+	callsAfterFirstMiss := env.matcher.callCount()
+	env.pass()
+	assert.Equal(t, callsAfterFirstMiss, env.matcher.callCount(), "同代数下未命中记录仍受 7 天冷却期保护")
+}
