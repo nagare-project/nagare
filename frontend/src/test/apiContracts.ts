@@ -193,7 +193,7 @@ export const episodeMetadataList = exact<EpisodeMetadata[]>()(arr(obj(
   { episode: int, title: str },
   { image: str, description: str, duration: int, airDate: str, airedAt: str },
 )))
-export const episodeOffset = exact<EpisodeOffset>()(obj({ known: bool, offset: int }))
+export const episodeOffset = exact<EpisodeOffset>()(obj({ known: bool, offset: int }, { ruleOffsets: arr(int) }))
 export const collectionEntry = exact<CollectionEntry>()(obj(
   { anilistId: int, status: lit('watching', 'plan_to_watch', 'completed', 'dropped'), currentEpisode: int, score: nullable(int), media: summaryMedia },
   { lastWatchedAt: int },

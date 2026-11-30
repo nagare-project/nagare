@@ -64,6 +64,15 @@ func TestSiteEpisode(t *testing.T) {
 		{"总集数未知、偏移这次没查到、不从 1 编：先不写", 15, seq(13, 15), EpisodeSpace{OffsetUnavailable: true}, 0, true},
 		{"总集数未知、偏移这次没查到、从 1 编：照写", 3, seq(1, 3), EpisodeSpace{OffsetUnavailable: true}, 3, false},
 		{"不在媒体库里（磁力）：只有这一集", 38, nil, known(10, 28), 10, false},
+		// anime-relations 规则偏移（#283）：炎炎消防队 三之章 Part 2（1–13 集），前作链 60，字幕组续编 13–25（shift=12）
+		{"规则偏移优先于前作链：13–25 选 13 → 1", 13, seq(13, 25), EpisodeSpace{Total: 13, Offset: 60, OffsetKnown: true, RuleOffsets: []int{12}}, 1, false},
+		{"规则偏移优先于前作链：13–25 选 25 → 13", 25, seq(13, 25), EpisodeSpace{Total: 13, Offset: 60, OffsetKnown: true, RuleOffsets: []int{12}}, 13, false},
+		{"规则偏移依次尝试，跳过套不上的", 13, seq(13, 25), EpisodeSpace{Total: 13, RuleOffsets: []int{24, 12}}, 1, false},
+		{"规则偏移需要季外证据：孤立 13 留在季内不动", 13, []int{13}, EpisodeSpace{Total: 13, RuleOffsets: []int{12}}, 13, false},
+		{"规则偏移需要季外证据：1–3 已在季内不动", 2, []int{1, 2, 3}, EpisodeSpace{Total: 13, RuleOffsets: []int{12}}, 2, false},
+		{"规则偏移套不上时退回前作链：61–73 走 60", 61, seq(61, 73), EpisodeSpace{Total: 13, Offset: 60, OffsetKnown: true, RuleOffsets: []int{12}}, 1, false},
+		{"负规则偏移把第 0 集整体上移", 0, []int{0, 1, 2}, EpisodeSpace{Total: 3, RuleOffsets: []int{-1}}, 1, false},
+		{"总集数未知时不套用规则偏移", 15, seq(13, 25), EpisodeSpace{RuleOffsets: []int{12}}, 15, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,4 +232,29 @@ func TestWarmEpisodeSpace(t *testing.T) {
 		t.Fatalf("多查了一次：%d", id)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+// 弹幕匹配时的本季集号换算：优先用 anime-relations 规则偏移（分割放送第二 cour 13–25，
+// 前作链 60 套不上，规则偏移 12 把 15 换成 3），否则退回前作链偏移。
+func TestSeasonLocalEpisodeUsesRuleOffsetsFirst(t *testing.T) {
+	m, _, _ := newTestManager(t, &fakeClient{})
+	m.opts.GroupEpisodes = func(string) []int { return seq(13, 25) }
+	m.opts.EpisodeSpace = func(context.Context, int) (EpisodeSpace, error) {
+		return EpisodeSpace{Total: 13, Offset: 60, OffsetKnown: true, RuleOffsets: []int{12}}, nil
+	}
+
+	local, ok := m.seasonLocalEpisode(context.Background(), "f1", 179062, 15)
+	assert.True(t, ok)
+	assert.Equal(t, 3, local)
+
+	// 整组全在 1..13 季内时（孤立 13），规则偏移无季外证据不误减
+	m.opts.GroupEpisodes = func(string) []int { return []int{13} }
+	_, ok = m.seasonLocalEpisode(context.Background(), "f2", 179062, 13)
+	assert.False(t, ok)
+
+	// 61–73 规则偏移 12 套不上，退回前作链偏移 60 → 1
+	m.opts.GroupEpisodes = func(string) []int { return seq(61, 73) }
+	local, ok = m.seasonLocalEpisode(context.Background(), "f3", 179062, 61)
+	assert.True(t, ok)
+	assert.Equal(t, 1, local)
 }

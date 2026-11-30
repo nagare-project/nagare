@@ -74,7 +74,7 @@ func (m *Manager) ensureAssociatedBinding(ctx context.Context, src MediaSource, 
 	}
 
 	// 文件名里的标题正是认错的来源，先用认定作品的标题
-	q := matchQuery{wantAnilist: a.AnilistID, keywords: appendUniqueKeywords([]string{a.Title}, []string{parsedTitle(item)})}
+	q := matchQuery{wantAnilist: a.AnilistID, keywords: appendUniqueKeywords([]string{a.Title}, []string{library.BuildMatchKeyword(parsedTitle(item), item.ParsedSeason)})}
 	b, dan, missing := m.matchBinding(ctx, src, item, q)
 	if dan.State == "ok" {
 		m.saveBinding(item.FileID, b)

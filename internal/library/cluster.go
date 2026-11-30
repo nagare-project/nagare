@@ -37,8 +37,8 @@ func fnv1aUTF16(s string) string {
 	return fmt.Sprintf("%08x", h)
 }
 
-// pickRepresentative 选簇代表：首个「有集号且是正片」的条目，否则第一条。
-func pickRepresentative(items []Item) *Item {
+// PickRepresentative 选簇或目录的代表条目：首个「有集号且是正片」的条目，否则第一条。
+func PickRepresentative(items []Item) *Item {
 	if len(items) == 0 {
 		return nil
 	}
@@ -48,6 +48,37 @@ func pickRepresentative(items []Item) *Item {
 		}
 	}
 	return &items[0]
+}
+
+// FolderOf 把根目录下的散文件（__root__ 与 __root__/*）归成同一个逻辑目录，
+// 其余分组保持目录键。与 animego splitClusterByFolder.js 的 folderOf 一致。
+func FolderOf(g Group) string {
+	if g.GroupKey == rootGroupKey || strings.HasPrefix(g.GroupKey, rootGroupKey+"/") {
+		return rootGroupKey
+	}
+	return g.GroupKey
+}
+
+// ClusterOfGroups 从原簇的一个子目录集合重建子簇（移植自 animego clusterizer.js 的
+// clusterOfGroups）：条目排序与代表集挑法与 Clusterize 一致。clusterKey 为空时保留原键。
+func ClusterOfGroups(c Cluster, groups []Group, clusterKey string) Cluster {
+	var allItems []Item
+	for _, g := range groups {
+		allItems = append(allItems, g.Items...)
+	}
+	items := sortClusterItems(allItems, groups)
+	key := clusterKey
+	if key == "" {
+		key = c.ClusterKey
+	}
+	return Cluster{
+		ClusterKey:     key,
+		Tokens:         c.Tokens,
+		Groups:         groups,
+		Items:          items,
+		Representative: PickRepresentative(items),
+		AnimeIDHint:    c.AnimeIDHint,
+	}
 }
 
 // sortClusterItems 簇内排序：先按所属 groupKey，再按集号升序（空集号最后），再按文件名自然序。
@@ -157,7 +188,7 @@ func Clusterize(groups []Group, priors []PriorSeason) []Cluster {
 			Tokens:         b.tokens,
 			Groups:         b.groups,
 			Items:          items,
-			Representative: pickRepresentative(items),
+			Representative: PickRepresentative(items),
 		}
 		if len(b.tokens) > 0 {
 			if animeID, ok := seasonIndex[strings.Join(b.tokens, "|")]; ok {

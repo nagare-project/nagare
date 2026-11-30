@@ -53,7 +53,8 @@ func (s *LibraryService) EpisodeNeighbors(fileID string) (prev, next *library.It
 }
 
 // navCandidatesLocked 取 fileID 的条目与它所在作品分组的全部文件（同一个 clusterKey 出现在多个
-// 库目录里时合并）。调用方持 s.mu 读锁。
+// 库目录里时合并；若多目录同标题簇已按作品拆分，只取 fileID 所在子簇内的目录，避免跨作品切集）。
+// 调用方持 s.mu 读锁。
 //
 // 同一个 fileId 在两个库目录里各有一份副本时两份都留着（路径不同）：Pick 按 FileID 跳过当前这一集
 // 的所有副本，邻居的副本之间按「与当前同目录」挑 —— 合并成一份反而会丢掉这个信息。
@@ -67,6 +68,14 @@ func (s *LibraryService) navCandidatesLocked(fileID string) (library.Item, []lib
 	if !ok {
 		return library.Item{}, nil, false
 	}
+	snap := s.st.Snapshot()
+	var allowedGroups map[string]bool
+	if resolved, found := s.resolveFileClusterLocked(fileID, snap); found {
+		allowedGroups = make(map[string]bool, len(resolved.Groups))
+		for _, g := range resolved.Groups {
+			allowedGroups[g.GroupKey] = true
+		}
+	}
 	type copyKey struct{ id, abs string }
 	seen := map[copyKey]bool{}
 	var cands []library.Item
@@ -74,11 +83,16 @@ func (s *LibraryService) navCandidatesLocked(fileID string) (library.Item, []lib
 		if ce.cluster.ClusterKey != key {
 			continue
 		}
-		for _, it := range ce.cluster.Items {
-			k := copyKey{it.FileID, it.AbsPath}
-			if !seen[k] {
-				seen[k] = true
-				cands = append(cands, it)
+		for _, g := range ce.cluster.Groups {
+			if allowedGroups != nil && !allowedGroups[g.GroupKey] {
+				continue
+			}
+			for _, it := range g.Items {
+				k := copyKey{it.FileID, it.AbsPath}
+				if !seen[k] {
+					seen[k] = true
+					cands = append(cands, it)
+				}
 			}
 		}
 	}

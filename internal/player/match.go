@@ -34,7 +34,7 @@ func (m *Manager) ensureBinding(ctx context.Context, src MediaSource, item libra
 	if missing {
 		// 作品认出来了却没有这一集：跨季连续编号的文件（第二季的「15」）在分季条目里
 		// 找不到，换成作品自己的集号再试一次
-		if local, ok := m.seasonLocalEpisode(ctx, q.wantAnilist, episodeNumber(item)); ok {
+		if local, ok := m.seasonLocalEpisode(ctx, item.FileID, q.wantAnilist, episodeNumber(item)); ok {
 			b, dan, _ = m.matchBindingAt(ctx, src, item, q, local)
 		}
 	}
@@ -83,7 +83,7 @@ func (q matchQuery) accepts(b store.Binding) bool {
 // 播放的磁力）带来两样东西：校验用的 anilistId，和文件名标题失手时可以再试的目录标题；
 // 本地文件和不带身份的源没有这些，只用文件名里的标题试一次（标题解析不出来也照发空关键词）。
 func autoQuery(src MediaSource, item library.Item) matchQuery {
-	title := parsedTitle(item)
+	title := library.BuildMatchKeyword(parsedTitle(item), item.ParsedSeason)
 	if hinted, ok := src.(MatchHinted); ok {
 		if want, alts := hinted.MatchHints(); want > 0 || len(alts) > 0 {
 			keywords := appendUniqueKeywords([]string{title}, alts)

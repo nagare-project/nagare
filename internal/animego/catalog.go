@@ -205,21 +205,25 @@ func (c *Client) Detail(ctx context.Context, id int) (CatalogMedia, error) {
 	return catalogGet[CatalogMedia](ctx, c, fmt.Sprintf("/api/anime/%d", id))
 }
 
-// EpisodeOffset 是一部作品之前（沿 AniList 的前作关系）一共有多少集 TV 正片。
-// 字幕组常常跨季连续编号：前作 28 集时，第二季的第 10 集在文件名里叫 38。
+// EpisodeOffset 是一部作品之前（沿 AniList 的前作关系）一共有多少集 TV 正片，
+// 以及 anime-relations 人工维护的字幕组续编偏移（RuleOffsets）。
+// 字幕组常常跨季连续编号：前作 28 集时，第二季的第 10 集在文件名里叫 38；
+// 分割放送的第二 cour 则可能只续编前一个 cour（如 shift=12），而非整部系列的总和（如 60）。
 //
-// Known 为 false 表示 animego 算不出来（前作没缓存、有两个前作、链太深、某个前作缺集数）。
-// 这与「前面没有作品」（Known=true、Offset=0）是两回事，绝不能当 0 用：
-// 拿一个没人确认过的起点去换算集号，正是这个接口要防的错。
+// Known 为 false 表示 animego 算不出来前作链总和（前作没缓存、有两个前作、链太深、某个前作缺集数）。
+// 这与「前面没有作品」（Known=true、Offset=0）是两回事，绝不能当 0 用。
+// RuleOffsets 独立于 Known：即便 Known=false，anime-relations 仍可能有对应规则。
 type EpisodeOffset struct {
-	Known  bool `json:"known"`
-	Offset int  `json:"offset"`
+	Known       bool  `json:"known"`
+	Offset      int   `json:"offset"`
+	RuleOffsets []int `json:"ruleOffsets,omitempty"`
 }
 
-// EpisodeOffset 读 GET /api/anime/{id}/episode-offset（公开元数据，不带登录凭证）。
+// EpisodeOffset 读 GET /api/anime/{id}/episode-offset?rules=1（公开元数据，不带登录凭证）。
+// 带 rules=1 以避开旧版本不带 ruleOffsets 字段的缓存响应。
 func (c *Client) EpisodeOffset(ctx context.Context, id int) (EpisodeOffset, error) {
 	if id < 1 || id > 2147483647 {
 		return EpisodeOffset{}, &Error{Kind: ErrBadRequest, Op: "episode-offset", Err: fmt.Errorf("无效作品 ID")}
 	}
-	return catalogGet[EpisodeOffset](ctx, c, fmt.Sprintf("/api/anime/%d/episode-offset", id))
+	return catalogGet[EpisodeOffset](ctx, c, fmt.Sprintf("/api/anime/%d/episode-offset?rules=1", id))
 }

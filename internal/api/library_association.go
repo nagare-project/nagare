@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/httpserver"
@@ -118,15 +119,27 @@ func tallyMatches(items []library.Item, bindings map[string]store.Binding, mainO
 	return &ViewMatch{AnilistID: best, Title: titles[best]}
 }
 
-// ClusterFiles 返回作品分组当前的全部 fileId（去重）；同一个 clusterKey 出现在多个库目录里
-// （同一部番分在两块盘上）时合并。第二个返回值为 false 表示这次扫描里没有这个分组。
+// ClusterFiles 返回作品分组当前的全部 fileId（去重）；包含按目录拆分后的子簇键（baseKey~N）。
+// 第二个返回值为 false 表示这次扫描里没有这个分组。
 func (s *LibraryService) ClusterFiles(clusterKey string) ([]string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	// 只对可能产出 clusterKey 的原始簇家族做局部拆分，避免全库重算。
+	var candidates []clusterEntry
+	for _, ce := range s.clusters {
+		base := ce.cluster.ClusterKey
+		if base == clusterKey || strings.HasPrefix(clusterKey, base+"~") {
+			candidates = append(candidates, ce)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	snap := s.st.Snapshot()
 	var ids []string
 	seen := map[string]bool{}
 	found := false
-	for _, ce := range s.clusters {
+	for _, ce := range resolveClusters(candidates, snap.Bindings, snap.Associations) {
 		if ce.cluster.ClusterKey != clusterKey {
 			continue
 		}
@@ -136,19 +149,51 @@ func (s *LibraryService) ClusterFiles(clusterKey string) ([]string, bool) {
 	return ids, found
 }
 
+// resolveFileClusterLocked 返回文件当前所属的拆分后 clusterKey 与条目列表（只对所在原始簇家族局部计算）。
+// 调用方必须已持有 s.mu 读锁。
+func (s *LibraryService) resolveFileClusterLocked(fileID string, snap store.Data) (library.Cluster, bool) {
+	rawKey, ok := s.fileCluster[fileID]
+	if !ok {
+		return library.Cluster{}, false
+	}
+	for _, ce := range resolveFamily(s.clusters, rawKey, snap.Bindings, snap.Associations) {
+		for _, it := range ce.cluster.Items {
+			if it.FileID == fileID {
+				return ce.cluster, true
+			}
+		}
+	}
+	return library.Cluster{}, false
+}
+
+// fileAssociationState 原子返回文件当前最新的拆分 clusterKey 以及它是否已有手动关联（供后台识别写回前核对）。
+func (s *LibraryService) fileAssociationState(fileID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap := s.st.Snapshot()
+	c, ok := s.resolveFileClusterLocked(fileID, snap)
+	if !ok {
+		return "", false
+	}
+	_, associated := snap.Associations[c.ClusterKey]
+	return c.ClusterKey, associated
+}
+
 // AssociationFor 返回某个文件所在作品分组的手动关联（播放器经 player.Options.Association 调用）。
-// 按 clusterKey 查而不是按关联记下的成员查：成员最多只记 64 个，长篇后面的集查不到。
+// 按拆分后的 clusterKey 查而不是按关联记下的成员查：成员最多只记 64 个，长篇后面的集查不到。
 //
 // 查 store 时仍持读锁：重扫在同一把锁的写锁里迁移关联、换索引，读到的键与关联一定是同一次扫描的
 // （锁序 s.mu → store.mu，与 Rescan 一致）。
 func (s *LibraryService) AssociationFor(fileID string) (store.Association, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	key, ok := s.fileCluster[fileID]
+	snap := s.st.Snapshot()
+	c, ok := s.resolveFileClusterLocked(fileID, snap)
 	if !ok {
 		return store.Association{}, false
 	}
-	return s.st.Association(key)
+	a, ok := snap.Associations[c.ClusterKey]
+	return a, ok
 }
 
 // GroupEpisodes 返回文件所在作品分组里全部正片的集号（去重、升序），播放器据此判断
@@ -156,21 +201,17 @@ func (s *LibraryService) AssociationFor(fileID string) (store.Association, bool)
 func (s *LibraryService) GroupEpisodes(fileID string) []int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	key, ok := s.fileCluster[fileID]
+	snap := s.st.Snapshot()
+	c, ok := s.resolveFileClusterLocked(fileID, snap)
 	if !ok {
 		return nil
 	}
 	seen := map[int]bool{}
 	var out []int
-	for _, ce := range s.clusters {
-		if ce.cluster.ClusterKey != key {
-			continue
-		}
-		for _, it := range ce.cluster.Items {
-			if it.ParsedKind == "main" && it.Episode != nil && *it.Episode > 0 && !seen[*it.Episode] {
-				seen[*it.Episode] = true
-				out = append(out, *it.Episode)
-			}
+	for _, it := range c.Items {
+		if it.ParsedKind == "main" && it.Episode != nil && *it.Episode > 0 && !seen[*it.Episode] {
+			seen[*it.Episode] = true
+			out = append(out, *it.Episode)
 		}
 	}
 	slices.Sort(out)
