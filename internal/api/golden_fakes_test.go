@@ -190,10 +190,10 @@ func (goldenCatalog) Search(context.Context, string) ([]animego.CatalogMedia, er
 	return []animego.CatalogMedia{frierenRow(), upcomingRow(goldenNextID, "葬送的芙莉莲 第二季")}, nil
 }
 
-// EpisodeOffset：第二季之前有 28 集（跨季连续编号），其余作品算不出来。
+// EpisodeOffset：第二季之前有 28 集（跨季连续编号），并附一条 anime-relations 规则偏移，其余作品算不出来。
 func (goldenCatalog) EpisodeOffset(_ context.Context, id int) (animego.EpisodeOffset, error) {
 	if id == goldenNextID {
-		return animego.EpisodeOffset{Known: true, Offset: 28}, nil
+		return animego.EpisodeOffset{Known: true, Offset: 28, RuleOffsets: []int{12}}, nil
 	}
 	return animego.EpisodeOffset{}, nil
 }

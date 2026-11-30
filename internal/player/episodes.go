@@ -25,6 +25,9 @@ type EpisodeSpace struct {
 	// 「算不出来」与「前面没有作品」（Offset=0）是两回事，绝不能混用。
 	Offset      int
 	OffsetKnown bool
+	// RuleOffsets 是 anime-relations 给出的字幕组续编偏移（如分割放送第二 cour 的 12）；
+	// 独立于 OffsetKnown，且允许负偏移（如把第 0 集映射到第 1 集）。按顺序尝试，首个命中生效。
+	RuleOffsets []int
 	// OffsetUnavailable：偏移这次没查到（网络等）。与 animego 明说「算不出来」不同，重试可能就有了。
 	OffsetUnavailable bool
 }
@@ -35,6 +38,26 @@ type placement struct {
 	Episode int
 	Reason  string
 	Retry   bool
+}
+
+// ruleShiftApplies：anime-relations 规则偏移能否套到这组集号上（对齐 animego episodeOffset.ts）。
+// 比 offsetApplies 多一道门槛：至少有一集落在 1..total 之外（避免本就按季编的孤立 "13"
+// 被第二 cour 的小偏移 12 误减成 1）；并且整组减偏移后全部落在 1..total。
+// 注：纯换算规则完整保留对负偏移的支持以对齐 animego，播放匹配/回写入口目前仍要求正集号。
+func ruleShiftApplies(numbers []int, total, shift int) bool {
+	if shift == 0 || total <= 0 || len(numbers) == 0 {
+		return false
+	}
+	anyOutside := false
+	for _, n := range numbers {
+		if n < 1 || n > total {
+			anyOutside = true
+		}
+		if site := n - shift; site < 1 || site > total {
+			return false
+		}
+	}
+	return anyOutside
 }
 
 // offsetApplies：这个偏移能不能套到这组集号上 —— 每一集减去偏移后都得落在 1..总集数 里。
@@ -61,8 +84,16 @@ func withEpisode(group []int, episode int) []int {
 
 // siteEpisode 把文件里的集号 episode 换成作品集号。group 是同一作品分组里全部正片的集号
 // （必须拿整组判断：单独一个 38，偏移 28 套得上，37 也套得上）。
+//
+// 优先试 anime-relations 的 RuleOffsets：分割放送的第二 cour 往往只续编前一个 cour
+// （如 13–25，偏移 12），而沿前作链累加会算出 60；规则偏移命中时直接采用，否则再走前作链偏移。
 func siteEpisode(episode int, group []int, space EpisodeSpace) placement {
 	numbers := withEpisode(group, episode)
+	for _, shift := range space.RuleOffsets {
+		if ruleShiftApplies(numbers, space.Total, shift) {
+			return placement{Episode: episode - shift}
+		}
+	}
 	if space.OffsetKnown && offsetApplies(numbers, space.Total, space.Offset) {
 		return placement{Episode: episode - space.Offset}
 	}
@@ -129,16 +160,29 @@ func (m *Manager) placeEpisode(ctx context.Context, fileID string, anilistID, ep
 	return placement{Reason: fmt.Sprintf("暂时查不到这部作品的集数，确认不了文件里的第 %d 集是作品的第几集", episode), Retry: true}
 }
 
-// seasonLocalEpisode 把跨季连续编号的集号换成作品自己的集号（前作 12 集时，第二季的「15」
-// 是第 3 集），给弹幕匹配用：animego 的分季条目里没有第 15 集，按 3 才找得到这一集的弹幕。
-// 只在知道是哪部作品时换算；偏移未知（animego 算不出、这次没查到）时不换 —— 拿一个没人
-// 确认过的起点去换算集号，正是偏移接口要防的错。
-func (m *Manager) seasonLocalEpisode(ctx context.Context, anilistID, episode int) (int, bool) {
+// seasonLocalEpisode 把跨季连续编号或分割放送续编的集号换成作品自己的集号（前作 12 集时，
+// 第二季的「15」是第 3 集；或 anime-relations 规则偏移 12 时「15」是第 3 集），给弹幕匹配用：
+// animego 的分季条目里没有第 15 集，按 3 才找得到这一集的弹幕。
+// 只在知道是哪部作品时换算；规则偏移优先，再退回前作链偏移；两者都用不上时不换。
+func (m *Manager) seasonLocalEpisode(ctx context.Context, fileID string, anilistID, episode int) (int, bool) {
 	if anilistID <= 0 || episode <= 0 || m.opts.EpisodeSpace == nil {
 		return 0, false
 	}
 	space, err := m.opts.EpisodeSpace(ctx, anilistID)
-	if err != nil || !space.OffsetKnown || space.Offset <= 0 {
+	if err != nil {
+		return 0, false
+	}
+	var group []int
+	if fileID != "" && m.opts.GroupEpisodes != nil {
+		group = m.opts.GroupEpisodes(fileID)
+	}
+	numbers := withEpisode(group, episode)
+	for _, shift := range space.RuleOffsets {
+		if ruleShiftApplies(numbers, space.Total, shift) {
+			return episode - shift, true
+		}
+	}
+	if !space.OffsetKnown || space.Offset <= 0 {
 		return 0, false
 	}
 	local := episode - space.Offset

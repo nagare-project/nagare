@@ -128,9 +128,14 @@ func TestEpisodeOffsetReadsKnownFlag(t *testing.T) {
 		require.Empty(t, r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/api/anime/182255/episode-offset":
+			require.Equal(t, "1", r.URL.Query().Get("rules"))
 			respond(w, 200, `{"data":{"known":true,"offset":28}}`)
+		case "/api/anime/179062/episode-offset":
+			require.Equal(t, "1", r.URL.Query().Get("rules"))
+			respond(w, 200, `{"data":{"known":true,"offset":60,"ruleOffsets":[12]}}`)
 		case "/api/anime/9/episode-offset":
-			respond(w, 200, `{"data":{"known":false,"offset":0}}`)
+			require.Equal(t, "1", r.URL.Query().Get("rules"))
+			respond(w, 200, `{"data":{"known":false,"offset":0,"ruleOffsets":[12]}}`)
 		default:
 			respond(w, 404, `{"error":"not found"}`)
 		}
@@ -141,9 +146,14 @@ func TestEpisodeOffsetReadsKnownFlag(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, animego.EpisodeOffset{Known: true, Offset: 28}, got)
 
+	got, err = client.EpisodeOffset(context.Background(), 179062)
+	require.NoError(t, err)
+	require.Equal(t, animego.EpisodeOffset{Known: true, Offset: 60, RuleOffsets: []int{12}}, got)
+
 	got, err = client.EpisodeOffset(context.Background(), 9)
 	require.NoError(t, err)
 	require.False(t, got.Known)
+	require.Equal(t, []int{12}, got.RuleOffsets)
 
 	_, err = client.EpisodeOffset(context.Background(), 0)
 	var classified *animego.Error

@@ -78,21 +78,31 @@ var episodePatterns = []*regexp.Regexp{
 
 var episodeFallbackRE = regexp.MustCompile(`(?:^|\D)(\d{2,3})(?:\D|$)`)
 
+const (
+	// minReleaseYear / maxReleaseYear：把括号或短横线里的发行年份排除在集号之外
+	// （如 heibaiSub 的 "Movie [2026]"），不影响四位数长篇连载集号（如 1091、1180）。
+	minReleaseYear = 1960
+	maxReleaseYear = 2099
+)
+
+func isYear(num int) bool {
+	return num >= minReleaseYear && num <= maxReleaseYear
+}
+
 // ParseEpisodeNumber 从文件名解析集号；解析失败返回 nil。
 func ParseEpisodeNumber(filename string) *int {
 	for _, re := range episodePatterns {
-		m := re.FindStringSubmatch(filename)
-		if m == nil {
-			continue
+		// 遍历同一条规则的全部匹配（对齐 JS matchAll），例如 "[2026][03]" 跳过年份后取到 3。
+		for _, m := range re.FindAllStringSubmatch(filename, -1) {
+			num, err := strconv.Atoi(m[1])
+			if err != nil {
+				continue
+			}
+			if _, isRes := resolutions[num]; isRes || isYear(num) {
+				continue
+			}
+			return &num
 		}
-		num, err := strconv.Atoi(m[1])
-		if err != nil {
-			continue
-		}
-		if _, isRes := resolutions[num]; isRes {
-			continue // 命中分辨率数字：跳到下一条规则（对齐 JS 的 continue 语义）
-		}
-		return &num
 	}
 	// 兜底：先剥编码 token 再找孤立的 2-3 位数字，否则 10bit → 10、x265 → 265。
 	m := episodeFallbackRE.FindStringSubmatch(stripTechTokens(filename))
@@ -122,16 +132,25 @@ var (
 		regexp.MustCompile(`(?i)\b(HEVC|AVC|x26[45]|H\.?26[45]|AAC|FLAC)\b`),
 		regexp.MustCompile(`(?i)\b(WEB-?DL|WebRip|BDRip|Blu-?[Rr]ay)\b`),
 	}
-	dashTitleRE     = regexp.MustCompile(`^(.+?)[` + jsWS + `]+-[` + jsWS + `]+\d+`)
-	epTitleRE       = regexp.MustCompile(`(?i)^(.+?)[` + jsWS + `]*EP?[` + jsWS + `]*\d+`)
-	trailingNumRE   = regexp.MustCompile(`[` + jsWS + `]+\d+[` + jsWS + `]*$`)
-	bracketRE       = regexp.MustCompile(`\[([^\]]+)\]`)
-	brTrailDashRE   = regexp.MustCompile(`[` + jsWS + `]*-[` + jsWS + `]*\d+[` + jsWS + `]*$`)
-	brTrailEpRE     = regexp.MustCompile(`(?i)[` + jsWS + `]*EP?[` + jsWS + `]*\d+[` + jsWS + `]*$`)
-	anyBracketChar  = regexp.MustCompile(`[\[\]]`)
-	anyLetterRE     = regexp.MustCompile(`\p{L}`)
-	anyJSWhitespace = regexp.MustCompile(`[` + jsWS + `]`)
+	leadingSepRE     = regexp.MustCompile(`^[` + jsWS + `_-]+`)
+	sxeTitleRE       = regexp.MustCompile(`(?i)^(.+?)[` + jsWS + `._-]*\bS\d{1,2}E\d{1,4}\b`)
+	trailingSepRE    = regexp.MustCompile(`[` + jsWS + `._-]+$`)
+	trailingSeasonRE = regexp.MustCompile(`(?i)[` + jsWS + `]+S\d{1,2}$`)
+	dashTitleRE      = regexp.MustCompile(`^(.+?)[` + jsWS + `]+-[` + jsWS + `]+\d+`)
+	epTitleRE        = regexp.MustCompile(`(?i)^(.+?)[` + jsWS + `]*EP?[` + jsWS + `]*\d+`)
+	trailingNumRE    = regexp.MustCompile(`[` + jsWS + `]+\d+[` + jsWS + `]*$`)
+	bracketRE        = regexp.MustCompile(`\[([^\]]+)\]`)
+	brTrailDashRE    = regexp.MustCompile(`[` + jsWS + `]*-[` + jsWS + `]*\d+[` + jsWS + `]*$`)
+	brTrailEpRE      = regexp.MustCompile(`(?i)[` + jsWS + `]*EP?[` + jsWS + `]*\d+[` + jsWS + `]*$`)
+	anyBracketChar   = regexp.MustCompile(`[\[\]]`)
+	anyLetterRE      = regexp.MustCompile(`\p{L}`)
+	anyJSWhitespace  = regexp.MustCompile(`[` + jsWS + `]`)
 )
+
+// dropSeasonToken 剥掉尾随的 S2 / S04：季号由 ParseSeason 单独读取，不是标题的一部分。
+func dropSeasonToken(title string) string {
+	return strings.TrimSpace(trailingSeasonRE.ReplaceAllString(strings.TrimSpace(title), ""))
+}
 
 // tryStandardPath 走「剥标签后取正文」的标题策略。
 func tryStandardPath(filename string) string {
@@ -139,15 +158,23 @@ func tryStandardPath(filename string) string {
 	for _, re := range standardStripREs {
 		name = re.ReplaceAllString(name, "")
 	}
-	name = strings.TrimSpace(name)
+	// 剥掉组标签后的分隔符（如 "[Doomdos] - Title - S01E08"），不剥前导点（保留 ".hack"）。
+	name = leadingSepRE.ReplaceAllString(strings.TrimSpace(name), "")
 
+	// SxxEyy 标记结束标题（如 "Title - S01E08"、"Hunter x Hunter 2011 S01E05"）：
+	// 优先于 dash/EP 规则，避免 EP 规则在 E 处截断留下 "- S01"。
+	if m := sxeTitleRE.FindStringSubmatch(name); m != nil {
+		if title := strings.TrimSpace(trailingSepRE.ReplaceAllString(m[1], "")); title != "" {
+			return title
+		}
+	}
 	if m := dashTitleRE.FindStringSubmatch(name); m != nil {
-		return strings.TrimSpace(m[1])
+		return dropSeasonToken(m[1])
 	}
 	if m := epTitleRE.FindStringSubmatch(name); m != nil {
 		return strings.TrimSpace(m[1])
 	}
-	return strings.TrimSpace(trailingNumRE.ReplaceAllString(name, ""))
+	return dropSeasonToken(trailingNumRE.ReplaceAllString(name, ""))
 }
 
 // tryBracketHeavy 走「满屏括号里挑最长的非 tag 括号」的标题策略。

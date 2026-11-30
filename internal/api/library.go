@@ -317,7 +317,6 @@ func (s *LibraryService) Rescan() Stats {
 		stats.Videos += len(its)
 		fviews = append(fviews, fv)
 	}
-	stats.Clusters = len(clusters)
 
 	fileCluster := map[string]string{}
 	for _, ce := range clusters {
@@ -331,7 +330,9 @@ func (s *LibraryService) Rescan() Stats {
 	s.mu.Lock()
 	// 关联迁到新键与换上新的分组索引在同一把锁里：否则这中间开播的文件按旧键查，
 	// 关联已经搬走了，就会落回自动匹配（锁序 s.mu → store.mu，store 从不回调这里）。
-	s.syncAssociations(clusters)
+	snap := s.st.Snapshot()
+	resolved := resolveClusters(clusters, snap.Bindings, snap.Associations)
+	s.syncAssociations(resolved)
 	s.folders = fviews
 	s.clusters = clusters
 	s.items = items
@@ -340,6 +341,7 @@ func (s *LibraryService) Rescan() Stats {
 	s.scannedAt = s.now().UnixMilli()
 	kick := s.onRescan
 	s.mu.Unlock()
+	stats.Clusters = len(resolved)
 	if kick != nil {
 		kick()
 	}
@@ -440,7 +442,8 @@ func (s *LibraryService) viewLocked() (LibraryView, PosterToneSource) {
 		view.ScannedAt = &at
 	}
 
-	for _, ce := range mergeByKey(s.clusters) {
+	resolved := resolveClusters(s.clusters, bindings, assocs)
+	for _, ce := range resolved {
 		c := ce.cluster
 		vc := ViewCluster{
 			ClusterKey: c.ClusterKey,
@@ -511,7 +514,7 @@ func (s *LibraryService) viewLocked() (LibraryView, PosterToneSource) {
 		}
 		view.Clusters = append(view.Clusters, vc)
 	}
-	view.ContinueWatching = s.continueWatching(prefix, progress, bindings, assocs)
+	view.ContinueWatching = s.continueWatching(resolved, prefix, progress, bindings, assocs)
 	if identify.Running || identify.Error != "" {
 		view.Identify = &identify
 	}
@@ -530,9 +533,8 @@ func (s *LibraryService) identifySnapshot() IdentifyStatus {
 }
 
 // continueWatching 组装「继续观看」：看过一点、又没看完的条目，按最近观看倒序。
-//
-// 调用方必须已持有 s.mu 读锁（本函数读 s.clusters）。
 func (s *LibraryService) continueWatching(
+	clusters []clusterEntry,
 	prefix string,
 	progress map[string]store.Progress,
 	bindings map[string]store.Binding,
@@ -540,8 +542,6 @@ func (s *LibraryService) continueWatching(
 ) []ViewContinue {
 	// 集数取自所属簇：Binding 里没有总集数，而「第 5 集 / 共 13 集」
 	// 里的分母正是用户判断还剩多少的依据。
-	// 按 clusterKey 合并之后再算：两块盘上一模一样的副本只出一张卡，集数也按合并后的算
-	clusters := mergeByKey(s.clusters)
 	total := map[string]int{}
 	for _, ce := range clusters {
 		n := 0

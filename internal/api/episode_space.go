@@ -61,14 +61,33 @@ func (s *EpisodeSpaces) Lookup(ctx context.Context, anilistID int) (player.Episo
 	}
 	space := player.EpisodeSpace{Total: total}
 	offset, err := s.Offset(ctx, anilistID)
-	switch {
-	case err != nil:
+	if err != nil {
 		log.Printf("api: 查集号偏移失败（anilistId=%d），这次按未知处理：%v", anilistID, err)
 		space.OffsetUnavailable = true
-	case offset.Known && offset.Offset >= 0:
-		space.Offset, space.OffsetKnown = offset.Offset, true
+	} else {
+		if offset.Known && offset.Offset >= 0 {
+			space.Offset, space.OffsetKnown = offset.Offset, true
+		}
+		space.RuleOffsets = cleanRuleOffsets(offset.RuleOffsets)
 	}
 	return space, nil
+}
+
+// cleanRuleOffsets 去掉 0 与重复值、保留原顺序（首个命中的规则优先；允许负偏移如第 0 集 → 第 1 集）。
+func cleanRuleOffsets(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	var out []int
+	seen := map[int]bool{}
+	for _, v := range in {
+		if v == 0 || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
 }
 
 // Offset 只查集号偏移（与 Lookup 共用缓存）。作品页的磁力选集靠它认出跨季连续编号的发布：
@@ -107,8 +126,10 @@ func (h *Handler) catalogEpisodeOffset(w http.ResponseWriter, r *http.Request) {
 		httpserver.WriteError(w, http.StatusBadGateway, "暂时查不到这部作品的跨季编号")
 		return
 	}
+	rules := cleanRuleOffsets(offset.RuleOffsets)
 	if !offset.Known || offset.Offset < 0 {
 		offset = animego.EpisodeOffset{}
 	}
+	offset.RuleOffsets = rules
 	httpserver.WriteJSON(w, http.StatusOK, offset)
 }

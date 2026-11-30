@@ -68,3 +68,22 @@ EP 07.mkv
 [Sub] One Piece - 01 [1080p].mkv
 [Nekomoe kissaten] Unknown Show - 01.mkv
 S2.mkv
+
+# ── #281 / #284 回归案例（SxxEyy 截断、尾随季号、组标签分隔符、年份跳过）──
+[Judas] Nama-Anaru - S01E08.mkv
+[Judas] Kusuriya - S03E08.mkv
+[Feibanyama] ReZERO Starting Life in Another World S04E09 [IQIYI WebRip 2160p HEVC AAC Multi-Audio Multi-Subs].mkv
+[Doomdos] - Mononoke - S01E08 [Dub] [720p OV WEB-DL].mkv
+Super no Ura de Yani Suu Futari 2026 S01E11-[1080p][WEBRIP][AV1.AAC].mkv
+Hunter x Hunter 2011 S01E05.mkv
+[Group] .hack Sign - 03 [1080p].mkv
+The Detective Is Already Dead S02E06 Guardian of the World 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG.mkv
+[LoliHouse] Ao Ashi S2 - 07 [WebRip 1080p HEVC-10bit AAC ASSx2].mkv
+[WEBrip] Super no Ura de Yani Suu Futari S01 [ktnbytes]
+[LoliHouse] Mato Seihei no Slave 2 - 03 [WebRip 1080p].mkv
+[ANi] Ranma 1/2 2024 - 08 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4
+[heibaiSub] Boku no Kokoro no Yabai Yatsu Movie  [2026] [WEB-DL] [HEVC-8bit 1080P AAC][CHT].mp4
+[Group] Show [2026][03][1080p].mkv
+[Group] Show Movie - 2025 [1080p].mkv
+[Group] One Piece - 1122 [1080p].mkv
+[Group] Detective Conan [1180][1080p].mkv

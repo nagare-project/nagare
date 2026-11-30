@@ -288,7 +288,7 @@ func (id *Identifier) identifyFile(ctx context.Context, clusterKey string, it li
 	if !ok {
 		return fileResult{kind: fileSkipped}
 	}
-	// 关键词与播放前的匹配一致（文件名里的标题）：指纹没命中时服务端靠它兜底。
+	// 关键词与播放前的匹配一致（文件名标题，第 2 季起补上 Season N）：指纹没命中时服务端靠它兜底。
 	// 匹配接口要求带一个集号；没有集号的文件（剧场版一类）按第 1 集问，结果只用来认作品
 	episode := itemEpisode(it)
 	mctx, cancel := context.WithTimeout(ctx, identifyMatchTimeout)
@@ -297,7 +297,7 @@ func (id *Identifier) identifyFile(ctx context.Context, clusterKey string, it li
 		FileHash: hash,
 		FileSize: it.Size,
 		Episode:  max(episode, 1),
-		Keyword:  itemTitle(it),
+		Keyword:  library.BuildMatchKeyword(itemTitle(it), it.ParsedSeason),
 	})
 	cancel()
 	if err != nil {
@@ -315,10 +315,13 @@ func (id *Identifier) identifyFile(ctx context.Context, clusterKey string, it li
 
 // saveMatch 落盘认出来的结果并给出结局。
 func (id *Identifier) saveMatch(clusterKey string, it library.Item, hash string, b store.Binding) fileResult {
-	// 扫描之后用户可能已经给这个分组认定了作品，而重扫又可能把关联迁到了新键上：按文件再查一次
-	if _, associated := id.lib.AssociationFor(it.FileID); associated {
+	// 扫描之后用户可能已经给这个分组认定了作品，或者另一目录先落盘导致当前文件被拆到了新的子簇键：
+	// 按文件重新查一次最新的子簇键与关联状态，避免拿入队时的旧 clusterKey 误判 IdentifyBlocked。
+	if currentKey, associated := id.lib.fileAssociationState(it.FileID); associated {
 		id.recordAttempt(it.FileID, hash)
 		return fileResult{kind: fileSettled, requested: true}
+	} else if currentKey != "" {
+		clusterKey = currentKey
 	}
 	outcome, err := id.st.SaveIdentified(clusterKey, it.FileID, hash, id.now().UnixMilli(), b)
 	switch {
@@ -443,52 +446,64 @@ func identifiedBinding(res animego.MatchResult, it library.Item, episode int, no
 
 // identifyJobs 列出这一轮要识别的分组；第二个返回值：有分组因为文件刚写入被跳过时，
 // 多久之后该再来一轮。只在读锁内取快照、挑候选，不做任何 IO。
+//
+// 对包含多个逻辑目录的同标题簇，按目录逐一生成识别任务（根目录散文件合算一个目录，
+// 纯特典目录不探测）：不同目录认出不同作品后，resolveClusters 会把它们拆成独立簇。
 func (s *LibraryService) identifyJobs(snap store.Data, deferred map[string]time.Time, now time.Time) ([]identifyJob, time.Duration) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// 同一个 clusterKey 可能出现在多个库目录里（同一部番分在两块盘上）：合并成一个任务，
-	// 两边一模一样的副本（同一个 fileId）只算一个
-	byKey := map[string][]library.Item{}
-	seen := map[string]map[string]bool{}
-	var order []string
-	for _, ce := range s.clusters {
-		key := ce.cluster.ClusterKey
-		if seen[key] == nil {
-			seen[key] = map[string]bool{}
-			order = append(order, key)
-		}
-		for _, it := range ce.cluster.Items {
-			if !seen[key][it.FileID] {
-				seen[key][it.FileID] = true
-				byKey[key] = append(byKey[key], it)
-			}
-		}
-	}
+	resolved := resolveClusters(s.clusters, snap.Bindings, snap.Associations)
 
 	var jobs []identifyJob
 	var wait time.Duration
-	for _, key := range order {
-		if _, ok := snap.Associations[key]; ok {
-			continue // 用户认定过（或标为不是目录作品）：以用户为准
-		}
-		items := byKey[key]
-		if identifiedCluster(items, snap, now) {
-			continue
-		}
-		budget := identifyPerCluster - attemptedFiles(items, snap, now)
-		if budget <= 0 {
-			continue // 这个分组这一周的预算用完了（上游没有这部番）
-		}
-		cands, soonest := identifyCandidates(items, snap, deferred, now)
+	mergeWait := func(soonest time.Duration) {
 		if soonest > 0 && (wait == 0 || soonest < wait) {
 			wait = soonest
 		}
+	}
+	addClusterJob := func(key string, items []library.Item, mainOnly bool) {
+		if identifiedScope(items, snap, now, mainOnly) {
+			return
+		}
+		budget := identifyPerCluster - attemptedFiles(items, snap, now)
+		if budget <= 0 {
+			return // 这个分组/目录这一周的预算用完了（上游没有这部番）
+		}
+		cands, soonest := identifyCandidates(items, snap, deferred, now, mainOnly)
+		mergeWait(soonest)
 		if len(cands) > budget {
 			cands = cands[:budget]
 		}
 		if len(cands) > 0 {
 			jobs = append(jobs, identifyJob{clusterKey: key, candidates: cands})
+		}
+	}
+
+	for _, ce := range resolved {
+		key := ce.cluster.ClusterKey
+		if _, ok := snap.Associations[key]; ok {
+			continue // 用户认定过（或标为不是目录作品）：以用户为准
+		}
+		folders := groupByLogicalFolder(ce.cluster.Groups)
+		if len(folders) < 2 {
+			addClusterJob(key, ce.cluster.Items, false)
+			continue
+		}
+		// 多目录簇：只让含带集号正片的目录独立发言；若全部目录都没有带集号正片（如剧场版多目录），
+		// 退回整簇识别。
+		var speakable []logicalFolder
+		for _, f := range folders {
+			if canSpeak(library.PickRepresentative(f.items())) {
+				speakable = append(speakable, f)
+			}
+		}
+		if len(speakable) == 0 {
+			addClusterJob(key, ce.cluster.Items, false)
+			continue
+		}
+		for _, f := range speakable {
+			addClusterJob(key, f.items(), true)
 		}
 	}
 	return jobs, wait
@@ -513,13 +528,21 @@ func attemptedFiles(items []library.Item, snap store.Data, now time.Time) int {
 	return n
 }
 
-// identifiedCluster：分组里已经有正片（或剧场版）认出了作品，并且有封面，或者这一周已经问过 ——
+// identifiedScope：范围内已经有符合要求的文件认出了作品，并且有封面，或者这一周已经问过 ——
 // 问过还没封面的（上游没有封面、或已有一条指向别的作品的旧匹配）再问答案也一样。
 // 只有作品没有封面、又没问过的（早期版本存下的匹配）还要再识别一次，把封面补上。
-func identifiedCluster(items []library.Item, snap store.Data, now time.Time) bool {
+// mainOnly 为 true 时仅看带集号的正片（多目录拆分探测用）。
+func identifiedScope(items []library.Item, snap store.Data, now time.Time, mainOnly bool) bool {
 	for _, it := range items {
+		if mainOnly {
+			if it.ParsedKind != "main" || itemEpisode(it) <= 0 {
+				continue
+			}
+		} else if !playableKind(it.ParsedKind) {
+			continue
+		}
 		b := snap.Bindings[it.FileID]
-		if playableKind(it.ParsedKind) && b.AnilistID > 0 && (b.CoverURL != "" || attemptedRecently(snap, it.FileID, now)) {
+		if b.AnilistID > 0 && (b.CoverURL != "" || attemptedRecently(snap, it.FileID, now)) {
 			return true
 		}
 	}
@@ -528,14 +551,21 @@ func identifiedCluster(items []library.Item, snap store.Data, now time.Time) boo
 
 // identifyCandidates 按优先顺序列出这个分组可以拿去识别的文件（调用方按预算截取）：
 // 已经匹配过作品的排前面（只缺封面，指纹多半也缓存了），其余按集号从小到大。
-// 分组里一个带集号的正片（或剧场版）都没有时，拿一个没有集号的文件试。
+// 非 mainOnly 且分组里一个带集号的正片（或剧场版）都没有时，拿一个没有集号的文件试。
 // 第二个返回值：有文件因为刚写入被跳过时，再过多久它就可以读了。
-func identifyCandidates(items []library.Item, snap store.Data, deferred map[string]time.Time, now time.Time) ([]library.Item, time.Duration) {
+func identifyCandidates(items []library.Item, snap store.Data, deferred map[string]time.Time, now time.Time, mainOnly bool) ([]library.Item, time.Duration) {
 	var numbered, unnumbered []library.Item
 	anyNumbered := false
 	var soonest time.Duration
 	for _, it := range items {
-		if !playableKind(it.ParsedKind) || it.AbsPath == "" {
+		if it.AbsPath == "" {
+			continue
+		}
+		if mainOnly {
+			if it.ParsedKind != "main" || itemEpisode(it) <= 0 {
+				continue
+			}
+		} else if !playableKind(it.ParsedKind) {
 			continue
 		}
 		if itemEpisode(it) > 0 {
@@ -557,6 +587,9 @@ func identifyCandidates(items []library.Item, snap store.Data, deferred map[stri
 		}
 	}
 	if !anyNumbered {
+		if mainOnly {
+			return nil, soonest
+		}
 		return unnumbered[:min(len(unnumbered), 1)], soonest
 	}
 	slices.SortStableFunc(numbered, func(a, b library.Item) int {

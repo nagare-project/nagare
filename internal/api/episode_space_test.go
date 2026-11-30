@@ -122,6 +122,23 @@ func TestEpisodeOffsetEndpoint(t *testing.T) {
 	require.NoError(t, json.Unmarshal(decode(t, rec).Data, &got))
 	assert.Equal(t, animego.EpisodeOffset{}, got)
 
+	// known=false 但有 anime-relations 规则偏移时保留 ruleOffsets（同时清洗 0 与重复值）
+	stub.offset = animego.EpisodeOffset{Known: false, Offset: 7, RuleOffsets: []int{12, 0, 12, -1}}
+	rec = get("/api/anime/179062/episode-offset")
+	require.Equal(t, http.StatusOK, rec.Code)
+	got = animego.EpisodeOffset{}
+	require.NoError(t, json.Unmarshal(decode(t, rec).Data, &got))
+	assert.Equal(t, animego.EpisodeOffset{Known: false, Offset: 0, RuleOffsets: []int{12, -1}}, got)
+
+	// Lookup 在 known=false 时也能带出清洗后的 RuleOffsets
+	thirteen := 13
+	space, err := NewEpisodeSpaces(&spaceStub{
+		episodes: &thirteen,
+		offset:   animego.EpisodeOffset{Known: false, RuleOffsets: []int{12, 0, 12}},
+	}).Lookup(context.Background(), 179062)
+	require.NoError(t, err)
+	assert.Equal(t, player.EpisodeSpace{Total: 13, RuleOffsets: []int{12}}, space)
+
 	stub.offsetErr = errors.New("timeout")
 	rec = get("/api/anime/10/episode-offset")
 	assert.Equal(t, http.StatusBadGateway, rec.Code)

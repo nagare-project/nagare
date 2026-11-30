@@ -2,6 +2,9 @@
   "success": true,
   "data": {
     "known": true,
-    "offset": 28
+    "offset": 28,
+    "ruleOffsets": [
+      12
+    ]
   }
 }
