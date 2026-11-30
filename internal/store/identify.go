@@ -92,6 +92,31 @@ func (s *Store) mergeIdentifiedLocked(clusterKey, fileID string, b Binding) Iden
 	return IdentifySaved
 }
 
+// ResetIdentifyAttemptsIfStale 在识别算法升级（gen 递增）后清空旧版留下的冷却记录，
+// 让此前因旧解析/旧关键词未命中的作品立刻重试，而不是再等一周。
+// 仅在 IdentifyGeneration < gen 时执行并落盘；已达到或超过 gen 时不写盘。
+// 不改动 Bindings、Hashes 与 Associations；落盘失败时回滚内存状态。
+func (s *Store) ResetIdentifyAttemptsIfStale(gen int) error {
+	if gen <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.IdentifyGeneration >= gen {
+		return nil
+	}
+	prevGen := s.data.IdentifyGeneration
+	prevAttempts := s.data.IdentifyAttempts
+	s.data.IdentifyGeneration = gen
+	s.data.IdentifyAttempts = nil
+	if err := s.save(); err != nil {
+		s.data.IdentifyGeneration = prevGen
+		s.data.IdentifyAttempts = prevAttempts
+		return err
+	}
+	return nil
+}
+
 // PruneIdentifyAttempts 删掉早于 before（毫秒）的记录：过了重试期的记录已经不起作用。
 // 按时间而不是按「文件还在不在媒体库里」清：外接盘拔掉的那一轮扫不到它的文件，
 // 按在不在清就会把记录全丢掉，盘插回来又从头问一遍。没有要删的就不落盘。

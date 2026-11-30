@@ -112,6 +112,9 @@ type Data struct {
 	Associations map[string]Association `json:"associations"`
 	// IdentifyAttempts：fileID → 媒体库自动识别上一次拿它去问、得到确定答复的时间（见 identify.go）。
 	IdentifyAttempts map[string]int64 `json:"identifyAttempts,omitempty"`
+	// IdentifyGeneration 是 IdentifyAttempts 对应的识别算法代数（纯缓存，不进 SchemaVersion）。
+	// 识别算法升级并递增代数时，自动清一次旧冷却记录，让此前未命中的文件立刻重试。
+	IdentifyGeneration int `json:"identifyGeneration,omitempty"`
 	// Downloads：infohash → 磁力下载任务（见 downloads.go）。
 	Downloads map[string]Download `json:"downloads,omitempty"`
 	// Player 是播放器设置（见 player.go）；nil = 从未设置过。
@@ -230,13 +233,14 @@ func (s *Store) Snapshot() Data {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := Data{
-		SchemaVersion: s.data.SchemaVersion,
-		Folders:       append([]Folder{}, s.data.Folders...),
-		Hashes:        map[string]string{},
-		Bindings:      map[string]Binding{},
-		Progress:      map[string]Progress{},
-		Animego:       s.data.Animego,
-		Associations:  map[string]Association{},
+		SchemaVersion:      s.data.SchemaVersion,
+		Folders:            append([]Folder{}, s.data.Folders...),
+		Hashes:             map[string]string{},
+		Bindings:           map[string]Binding{},
+		Progress:           map[string]Progress{},
+		Animego:            s.data.Animego,
+		Associations:       map[string]Association{},
+		IdentifyGeneration: s.data.IdentifyGeneration,
 	}
 	for k, a := range s.data.Associations {
 		out.Associations[k] = a.clone()

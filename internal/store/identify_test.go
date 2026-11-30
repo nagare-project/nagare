@@ -78,3 +78,43 @@ func TestIdentifyAttemptsPruneByAgeAndSnapshotCopies(t *testing.T) {
 	assert.Zero(t, s.IdentifyAttempt("old"))
 	assert.Equal(t, int64(30), s.IdentifyAttempt("new"))
 }
+
+// 识别算法升级（代数递增）后清一次旧冷却记录并落盘，不动已有的匹配与指纹；
+// 达到该代数后不再重复清，也不再无故重写；落盘失败时回滚内存。
+func TestResetIdentifyAttemptsIfStale(t *testing.T) {
+	s, path := openTemp(t)
+	require.NoError(t, s.SetBinding("b1", Binding{AnilistID: 101, Episode: 1, Title: "旧匹配"}))
+	require.NoError(t, s.RecordIdentifyAttempt("miss1", "hash-miss1", 100))
+
+	// 旧状态文件 IdentifyGeneration == 0 < 2：清空冷却记录并升级代数
+	require.NoError(t, s.ResetIdentifyAttemptsIfStale(2))
+	assert.Zero(t, s.IdentifyAttempt("miss1"))
+	assert.Equal(t, 2, s.Snapshot().IdentifyGeneration)
+	assert.Equal(t, "hash-miss1", s.Hash("miss1"), "指纹缓存保留")
+	b, ok := s.Binding("b1")
+	require.True(t, ok)
+	assert.Equal(t, 101, b.AnilistID, "已有匹配保留")
+
+	// 新代数下记下的冷却记录，再次调用同代数或更低代数不会清空
+	require.NoError(t, s.RecordIdentifyAttempt("miss2", "", 200))
+	require.NoError(t, s.ResetIdentifyAttemptsIfStale(2))
+	require.NoError(t, s.ResetIdentifyAttemptsIfStale(1))
+	require.NoError(t, s.ResetIdentifyAttemptsIfStale(0))
+	assert.Equal(t, int64(200), s.IdentifyAttempt("miss2"))
+
+	// 重新打开磁盘状态确认代数已持久化
+	reopened, err := Open(path)
+	require.NoError(t, err)
+	assert.Equal(t, 2, reopened.Snapshot().IdentifyGeneration)
+	assert.Equal(t, int64(200), reopened.IdentifyAttempt("miss2"))
+
+	// 落盘失败时内存状态完整回滚（用已存在的普通文件作为父目录，触发 MkdirAll 失败）
+	badDir := filepath.Join(t.TempDir(), "not-a-dir")
+	bad, err := Open(badDir)
+	require.NoError(t, err)
+	require.NoError(t, bad.RecordIdentifyAttempt("keep", "", 300))
+	bad.path = filepath.Join(badDir, "child.json")
+	assert.Error(t, bad.ResetIdentifyAttemptsIfStale(3))
+	assert.Equal(t, 0, bad.Snapshot().IdentifyGeneration, "失败后代数回滚")
+	assert.Equal(t, int64(300), bad.IdentifyAttempt("keep"), "失败后冷却记录回滚")
+}

@@ -37,6 +37,11 @@ type identifyMatcher interface {
 }
 
 const (
+	// identifyGeneration 是自动识别算法的代数（纯缓存版本号）。每当解析、关键词构造或
+	// 多目录识别策略有实质升级时递增，自动清一次旧版留下的 7 天未命中冷却记录。
+	//   1：初版（裸标题 + 单目录代表集）
+	//   2：同步 animego #242/#281/#284（SxxEyy 标题截断、带季号关键词、多目录逐目录识别）
+	identifyGeneration = 2
 	// identifyPace 是两次匹配请求之间的间隔：animego 全站按 IP 限速 1 req/s（突发 60），
 	// 识别是后台的事，不该把播放时那一次匹配挤进限速。
 	identifyPace = 1100 * time.Millisecond
@@ -177,6 +182,9 @@ func (id *Identifier) backoffLeft() time.Duration {
 // pass 跑一轮识别，返回多久之后应当再跑一轮（0 = 不用，等下一次 Kick）。
 func (id *Identifier) pass(ctx context.Context) time.Duration {
 	now := id.now()
+	if err := id.st.ResetIdentifyAttemptsIfStale(identifyGeneration); err != nil {
+		log.Printf("library: 重置旧版识别冷却记录失败：%v", err)
+	}
 	// 过了重试期的记录已经不起作用；按时间清，不按文件在不在（拔掉的盘插回来不用从头问）
 	if err := id.st.PruneIdentifyAttempts(now.Add(-identifyRetry).UnixMilli()); err != nil {
 		log.Printf("library: 清理识别记录失败：%v", err)
