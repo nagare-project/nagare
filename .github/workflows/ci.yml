@@ -1,4 +1,5 @@
-# CI：前端先构建（产物是 go:embed 的输入），再跑 Go 测试与五目标交叉编译。
+# CI：先按变更路径决定需要跑哪些验证（push main / workflow_dispatch 全量跑；PR 按改动路径触发重型冒烟），
+# 前端产物 web/ 与已验证的 macOS libmpv 在未改动时从缓存复用，交叉编译与 Go 测试并行执行。
 # 发布产物（dmg / NSIS / deb / rpm）走 release.yml；零证书方案不签名（见 README「为什么会有系统警告」）。
 name: CI
 
@@ -6,7 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # 手动在某个分支上跑一遍（还没开 PR 的分支要看 Windows 冒烟截图时用：gh workflow run ci.yml --ref <分支>）
+  # 手动在某个分支上跑一遍全量 CI（还没开 PR 的分支要看 Windows / macOS 冒烟截图时用：gh workflow run ci.yml --ref <分支>）
   workflow_dispatch:
 
 # 最小权限：CI 只读代码，不发布任何东西。显式声明而非依赖仓库默认设置
@@ -14,31 +15,206 @@ on:
 permissions:
   contents: read
 
+# 同一个 PR 分支连续推送时自动取消旧运行，避免重复占用 runner 队列；main 分支不取消。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  changes:
+    name: 变更范围与缓存探测
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      need_web_dist: ${{ steps.filter.outputs.need_web_dist }}
+      go: ${{ steps.filter.outputs.go }}
+      ui_smoke: ${{ steps.filter.outputs.ui_smoke }}
+      go_win: ${{ steps.filter.outputs.go_win }}
+      desktop_win: ${{ steps.filter.outputs.desktop_win }}
+      desktop_mac: ${{ steps.filter.outputs.desktop_mac }}
+      need_libmpv: ${{ steps.filter.outputs.need_libmpv }}
+      build: ${{ steps.filter.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # PR 需要完整历史以计算 base...HEAD 的精确 diff；注意 Actions 表达式里 0 是 falsy，不能写 `cond && 0 || 1`
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+
+      - name: 探测已验证的 macOS libmpv 缓存
+        id: libmpv-cache
+        uses: actions/cache/restore@v4
+        with:
+          # 与 libmpv-macos.yml 和 desktop-mac 保持完全相同的工作区相对路径，确保跨 OS 的 cache version 摘要一致
+          path: .build-cache/libmpv-dl
+          key: libmpv-universal-v1-${{ hashFiles('scripts/macos/libmpv/**', '.github/workflows/libmpv-macos.yml') }}
+          lookup-only: true
+
+      - name: 计算本次需要运行的任务
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          LIBMPV_CACHE_HIT: ${{ steps.libmpv-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            libmpv_changed=false
+            if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              git fetch --no-tags --depth=2 origin "$BEFORE_SHA" 2>/dev/null || true
+              push_changed=$(git -c core.quotePath=false diff --name-only "$BEFORE_SHA" HEAD 2>/dev/null || true)
+              if grep -Eq '^(scripts/macos/libmpv/|\.github/workflows/libmpv-macos\.yml$)' <<<"$push_changed"; then
+                libmpv_changed=true
+              fi
+            fi
+            need_libmpv=false
+            if [ "$libmpv_changed" = "true" ] || [ "$LIBMPV_CACHE_HIT" != "true" ]; then
+              need_libmpv=true
+            fi
+            {
+              echo "frontend=true"
+              echo "need_web_dist=true"
+              echo "go=true"
+              echo "ui_smoke=true"
+              echo "go_win=true"
+              echo "desktop_win=true"
+              echo "desktop_mac=true"
+              echo "need_libmpv=$need_libmpv"
+              echo "build=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 禁用 core.quotePath 防止中文文件名被加上双引号与八进制转义，三点 diff 只看本 PR 引入的改动
+          changed=$(git -c core.quotePath=false diff --name-only "$BASE_SHA...HEAD")
+          echo "=== PR 变更文件 ==="
+          echo "$changed"
+
+          match() {
+            grep -Eq "$1" <<<"$changed"
+          }
+
+          frontend=false
+          ui_smoke=false
+          go_test=false
+          go_win=false
+          desktop_win=false
+          desktop_mac=false
+          libmpv_changed=false
+
+          if match '^(frontend/|design/|testdata/api/|tools/uismoke/testdata/|\.github/workflows/ci\.yml$)'; then
+            frontend=true
+          fi
+          if match '^(frontend/|tools/uismoke/|design/|testdata/api/|internal/(httpserver|random)/|go\.(mod|sum)$|\.github/workflows/ci\.yml$)'; then
+            ui_smoke=true
+          fi
+          if match '^([^/]+\.go$|go\.(mod|sum)$|internal/|tools/|testdata/|design/|DESIGN\.md$|ios/|frontend/src/styles/tokens\.css$|web/\.gitkeep$|packaging/|scripts/ci/|scripts/windows/gen-winres\.sh$|scripts/macos/build-app\.sh$|rsrc_windows_.*\.syso$|\.goreleaser\.yaml$|\.github/workflows/ci\.yml$)'; then
+            go_test=true
+          fi
+          if match '^(go\.(mod|sum)$|main\.go$|desktop.*\.go$|winres.*\.go$|stderr_windows\.go$|rsrc_windows_.*\.syso$|internal/(mpv|tray|selfupdate|desktop|webview2)/|packaging/windows/|scripts/windows/|\.github/workflows/ci\.yml$)'; then
+            go_win=true
+          fi
+          if match '^(go\.(mod|sum)$|[^/]+\.go$|internal/(desktop|webview2|mpv|player|httpserver|tray)/|packaging/(windows|icon)/|rsrc_windows_.*\.syso$|scripts/windows/|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/ci\.yml$)'; then
+            desktop_win=true
+          fi
+          if match '^(go\.(mod|sum)$|[^/]+\.go$|internal/(desktop|mpv|player|httpserver|tray)/|scripts/macos/|packaging/icon/|\.github/workflows/(libmpv-macos|ci)\.yml$)'; then
+            desktop_mac=true
+          fi
+          if match '^(scripts/macos/libmpv/|\.github/workflows/libmpv-macos\.yml$)'; then
+            libmpv_changed=true
+          fi
+
+          build=false
+          if [ "$go_test" = "true" ] || [ "$frontend" = "true" ]; then
+            build=true
+          fi
+          need_web_dist=false
+          if [ "$frontend" = "true" ] || [ "$go_test" = "true" ] || [ "$ui_smoke" = "true" ] || [ "$desktop_win" = "true" ] || [ "$desktop_mac" = "true" ] || [ "$build" = "true" ]; then
+            need_web_dist=true
+          fi
+          need_libmpv=false
+          if [ "$libmpv_changed" = "true" ] || { [ "$desktop_mac" = "true" ] && [ "$LIBMPV_CACHE_HIT" != "true" ]; }; then
+            need_libmpv=true
+          fi
+
+          {
+            echo "frontend=$frontend"
+            echo "need_web_dist=$need_web_dist"
+            echo "go=$go_test"
+            echo "ui_smoke=$ui_smoke"
+            echo "go_win=$go_win"
+            echo "desktop_win=$desktop_win"
+            echo "desktop_mac=$desktop_mac"
+            echo "need_libmpv=$need_libmpv"
+            echo "build=$build"
+          } | tee -a "$GITHUB_OUTPUT"
+
   frontend:
     name: 前端测试与构建
+    needs: [changes]
+    if: needs.changes.outputs.need_web_dist == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: 计算 web-dist 缓存键（安装依赖前一次性计算，排除 node_modules 等运行期产物）
+        id: web-key
+        env:
+          KEY: web-dist-v1-${{ hashFiles('frontend/**', '!frontend/node_modules/**', '!frontend/test-results/**', '!frontend/playwright-report/**', 'design/tokens.json') }}
+        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+      - name: 尝试复用 web-dist 缓存（前端未改动时）
+        id: web-cache
+        if: needs.changes.outputs.frontend != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: web
+          key: ${{ steps.web-key.outputs.key }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
         with:
           bun-version: latest
+      - name: 缓存 Bun 依赖包
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('frontend/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
       - name: 安装依赖
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
         run: bun install --frozen-lockfile
         working-directory: frontend
       - name: 依赖漏洞扫描
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
         run: bun audit
         working-directory: frontend
         continue-on-error: true # 上游告警不阻断构建，但要在日志里可见
       - name: 类型检查
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
         run: bun run typecheck
         working-directory: frontend
       - name: 单元测试（vitest）
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
         run: bun run test
         working-directory: frontend
       - name: 构建产物到 web/
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
         run: bun run build
         working-directory: frontend
+      - name: 检查 web-dist 缓存
+        id: web-cache-check
+        if: needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: web
+          key: ${{ steps.web-key.outputs.key }}
+          lookup-only: true
+      - name: 保存 web-dist 缓存
+        if: (needs.changes.outputs.frontend == 'true' || steps.web-cache.outputs.cache-hit != 'true') && steps.web-cache-check.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: web
+          key: ${{ steps.web-key.outputs.key }}
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
@@ -49,7 +225,8 @@ jobs:
   go-test:
     name: Go 测试
     runs-on: ubuntu-latest
-    needs: frontend
+    needs: [changes, frontend]
+    if: needs.changes.outputs.go == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -59,7 +236,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          check-latest: true
       - name: gofmt 检查
         run: |
           unformatted=$(gofmt -l .)
@@ -116,7 +292,8 @@ jobs:
     # axe 扫描 serious + critical 为零（不开豁免，待重写的页面见 e2e/a11y.spec.ts 的 PAGE_LEVEL_PENDING）。
     name: 界面冒烟（Playwright + axe）
     runs-on: ubuntu-latest
-    needs: frontend
+    needs: [changes, frontend]
+    if: needs.changes.outputs.ui_smoke == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -126,10 +303,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          check-latest: true
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
+      - name: 缓存 Bun 依赖包
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('frontend/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
       - name: 安装依赖
         run: bun install --frozen-lockfile
         working-directory: frontend
@@ -168,13 +350,13 @@ jobs:
     # 跑那几个包的测试 —— 至少管道拨号是真实往返过的，不是只交叉编译过。
     name: Go 测试（Windows 平台专属包）
     runs-on: windows-latest
-    needs: frontend
+    needs: [changes]
+    if: needs.changes.outputs.go_win == 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          check-latest: true
       # torrentstream 不在列：它的同进程 seeder 集成测试在这个 runner 上退出时清不掉
       # 刚写入的媒体文件（「being used by another process」，等 3 秒也不放，连做种方
       # 那份都被占），像是 runner 的杀软 / 索引器在扫新文件，没有 Windows 机器无法定论。
@@ -197,7 +379,8 @@ jobs:
     # Windows 上实际行为的地方。顺带打一份给用户在 Boot Camp 里独立跑的测试包。
     name: Windows 桌面窗口冒烟（截图）
     runs-on: windows-latest
-    needs: frontend
+    needs: [changes, frontend]
+    if: needs.changes.outputs.desktop_win == 'true'
     timeout-minutes: 30
     defaults:
       run:
@@ -211,7 +394,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          check-latest: true
       - name: 缓存 mpv 与 WebView2 bootstrapper 的下载
         uses: actions/cache@v4
         with:
@@ -263,7 +445,7 @@ jobs:
         shell: powershell
         run: |
           $PSVersionTable.PSVersion
-          & "$env:RUNNER_TEMP\kit\nagare-wintest\run-wintest.ps1" -OutDir "$env:RUNNER_TEMP\smoke-report" -CI -SkipFallback -IpcInput
+          & "$env:RUNNER_TEMP\kit\nagare-wintest\run-wintest.ps1" -OutDir "$env:RUNNER_TEMP/smoke-report" -CI -SkipFallback -IpcInput
           exit $LASTEXITCODE
       - name: 安装包（nagare.nsi）编得出来、静默装得上、卸得掉
         if: ${{ !cancelled() && steps.kit.outcome == 'success' }}
@@ -338,24 +520,32 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  # macOS 的 libmpv：与发布同一套（libmpv-macos.yml 以 workflow_call 调用，组件命中缓存时约 4 分钟），
-  # 构建 + verify.sh 全套验证过了才出 artifact，下面的桌面窗口 job 用它。
+  # macOS 的 libmpv：仅在 scripts/macos/libmpv/** 或 libmpv-macos.yml 变动，或者已验证 universal 缓存未命中时运行；
+  # 命中缓存时由 desktop-mac 直接恢复并经 unpack.sh 核对清单与 Mach-O。
   libmpv:
     name: libmpv（macOS）
+    needs: [changes]
+    if: needs.changes.outputs.need_libmpv == 'true'
     uses: ./.github/workflows/libmpv-macos.yml
     permissions:
       contents: read
 
   desktop-mac:
     # macOS 桌面窗口（internal/desktop，构建标签 libmpv）的 Objective-C 只有带这个标签的 cgo 构建才编得到，
-    # 其余 job 都不带它。这里链接的是【发布用的那套】自建 libmpv（上面的 libmpv job），不是开发期的 IINA 库：
-    # 5002c52 修掉的起播死锁只在我们自己的 libmpv 上出现过。除了 vet / 测试，还在 arm64 runner 上跑一遍
+    # 其余 job 都不带它。这里链接的是【发布用的那套】自建 libmpv（来自上面的 libmpv job 或同构建脚本的已验证缓存），
+    # 不是开发期的 IINA 库：5002c52 修掉的起播死锁只在我们自己的 libmpv 上出现过。除了 vet / 测试，还在 arm64 runner 上跑一遍
     # 冒烟（scripts/macos/desktop-smoke.py）：开窗口、经 /api/play 起播、IPC 看 current-vo=libmpv 与
     # time-pos 在走、拖进度条、⌘Q 收尾、进度已回写。起播卡死会在 /api/play 那一步超时失败。
     # runner 有没有 GPU 是随机的（同 #54）：测试构建在 NAGARE_DESKTOP_TEST_SOFTWARE_GL=1 时退到苹果的软件渲染器，
     # 并给 mpv 设 gpu-sw=yes —— 只有测试构建认这个变量，正式构建只用硬件 OpenGL。
     name: macOS 桌面窗口（自建 libmpv + 冒烟）
-    needs: [frontend, libmpv]
+    needs: [changes, frontend, libmpv]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.frontend.result == 'success' &&
+      (needs.libmpv.result == 'success' || needs.libmpv.result == 'skipped') &&
+      needs.changes.outputs.desktop_mac == 'true'
     runs-on: macos-15 # arm64；与 libmpv-macos.yml 同一种 runner
     timeout-minutes: 30
     steps:
@@ -363,22 +553,32 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          check-latest: true
       - uses: actions/download-artifact@v4
         with:
           name: web-dist
           path: web
+      - name: 清理 libmpv 暂存目录
+        run: rm -rf .build-cache/libmpv-dl
       - uses: actions/download-artifact@v4
+        if: needs.libmpv.result == 'success'
         with:
           name: libmpv-macos-universal
-          path: ${{ runner.temp }}/libmpv-dl/bin
+          path: .build-cache/libmpv-dl/bin
       - uses: actions/download-artifact@v4
+        if: needs.libmpv.result == 'success'
         with:
           name: libmpv-macos-source
-          path: ${{ runner.temp }}/libmpv-dl/src
+          path: .build-cache/libmpv-dl/src
+      - name: 恢复已验证的 libmpv 缓存
+        if: needs.libmpv.result == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/libmpv-dl
+          key: libmpv-universal-v1-${{ hashFiles('scripts/macos/libmpv/**', '.github/workflows/libmpv-macos.yml') }}
+          fail-on-cache-miss: true
       - name: 解开并核对 libmpv
         run: |
-          scripts/macos/libmpv/unpack.sh "$RUNNER_TEMP/libmpv-dl/bin" "$RUNNER_TEMP/libmpv-dl/src" "$RUNNER_TEMP/libmpv" > "$RUNNER_TEMP/libmpv.env"
+          scripts/macos/libmpv/unpack.sh ".build-cache/libmpv-dl/bin" ".build-cache/libmpv-dl/src" "$RUNNER_TEMP/libmpv" > "$RUNNER_TEMP/libmpv.env"
           cat "$RUNNER_TEMP/libmpv.env" >> "$GITHUB_ENV"
       - name: go vet / 测试（-tags libmpv）
         run: |
@@ -411,18 +611,10 @@ jobs:
           if-no-files-found: ignore
 
   build:
-    name: 交叉编译 ${{ matrix.goos }}/${{ matrix.goarch }}
+    name: 交叉编译（五目标）
     runs-on: ubuntu-latest
-    needs: [frontend, go-test, go-test-windows]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { goos: darwin, goarch: arm64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: linux, goarch: amd64 }
-          - { goos: windows, goarch: amd64 }
+    needs: [changes, frontend]
+    if: needs.changes.outputs.build == 'true'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -434,20 +626,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          check-latest: true
-      - name: 编译（未签名）
+      - name: 编译五个目标（未签名）
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
-          ext=""
-          [ "$GOOS" = "windows" ] && ext=".exe"
+          set -euo pipefail
           version=$(git describe --tags --always --dirty)
-          go build -trimpath -ldflags "-s -w -X main.version=${version}" \
-            -o "dist/nagare-${GOOS}-${GOARCH}${ext}" .
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/amd64; do
+            goos=${target%/*}
+            goarch=${target#*/}
+            ext=""
+            [ "$goos" = "windows" ] && ext=".exe"
+            echo "==> 编译 ${goos}/${goarch}"
+            GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags "-s -w -X main.version=${version}" \
+              -o "dist/nagare-${goos}-${goarch}${ext}" .
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: nagare-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: nagare-binaries
           path: dist/
           if-no-files-found: error
