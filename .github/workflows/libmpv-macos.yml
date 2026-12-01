@@ -203,6 +203,33 @@ jobs:
       - name: 发布侧的核对（unpack.sh）
         run: scripts/macos/libmpv/unpack.sh "$LIBMPV_WORK/out" "$LIBMPV_WORK/out" "$RUNNER_TEMP/unpack-check"
 
+      - name: 检查 universal 缓存
+        id: universal-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/libmpv-dl
+          key: libmpv-universal-v1-${{ hashFiles('scripts/macos/libmpv/**', '.github/workflows/libmpv-macos.yml') }}
+          lookup-only: true
+
+      - name: 准备 universal 缓存目录
+        if: steps.universal-cache.outputs.cache-hit != 'true'
+        env:
+          BIN_PATH: ${{ steps.pack.outputs.bin }}
+          SRC_PATH: ${{ steps.src.outputs.src }}
+        run: |
+          rm -rf .build-cache/libmpv-dl
+          mkdir -p .build-cache/libmpv-dl/bin .build-cache/libmpv-dl/src
+          cp "$BIN_PATH" .build-cache/libmpv-dl/bin/
+          cp "$SRC_PATH" .build-cache/libmpv-dl/src/
+
+      - name: 保存 universal 缓存
+        if: steps.universal-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .build-cache/libmpv-dl
+          key: libmpv-universal-v1-${{ hashFiles('scripts/macos/libmpv/**', '.github/workflows/libmpv-macos.yml') }}
+
       - uses: actions/upload-artifact@v4
         with:
           name: libmpv-macos-universal
