@@ -31,6 +31,16 @@ for (const width of WIDTHS) {
       const tops = await Promise.all([cont, grid, toggle].map(async (part) => (await part.boundingBox())!.y))
       expect([...tops].sort((a, b) => a - b)).toEqual(tops)
 
+      // 网格卡片高度不溢出容器（防止 WebKit 撑高遮挡下方区块）
+      const [contRowBox, contItemBox, tileGridBox, tileItemBox] = await Promise.all([
+        cont.locator('.cont-row').boundingBox(),
+        cont.locator('.cont-row > li').first().boundingBox(),
+        grid.boundingBox(),
+        grid.locator(':scope > li').first().boundingBox(),
+      ])
+      expect(contItemBox!.height).toBeLessThanOrEqual(contRowBox!.height + 2)
+      expect(tileItemBox!.height).toBeLessThanOrEqual(tileGridBox!.height + 2)
+
       expect(await grid.evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length)).toBe(COLUMNS[width])
       // 认出的卡片带海报色（写在卡片根元素上），没有色阶的落回中性值
       const toned = grid.getByRole('listitem').filter({ hasText: '星屑的旅人' })

@@ -165,4 +165,45 @@ test.describe('宽屏（1440px）', () => {
     await page.waitForLoadState('networkidle')
     expect(problems.errors).toEqual([])
   })
+
+  test('关联作品卡片不溢出遮挡相关推荐，封面与标题都在卡片内', async ({ page }) => {
+    await openApp(page, ENTRY)
+    const relations = page.getByRole('region', { name: '关联作品' })
+    const recs = page.getByRole('region', { name: '相关推荐' })
+    const card = relations.locator('.relation-card').first()
+    const item = relations.locator('.relations-grid > li').first()
+    const thumb = card.locator('.relation-thumb')
+    const title = card.locator('.relation-title')
+
+    await card.scrollIntoViewIfNeeded()
+    await expect(title).toBeVisible()
+
+    const [gridBox, itemBox, cardBox, thumbBox, titleBox, recsBox, recsGridBox, recItemBox] = await Promise.all([
+      relations.locator('.relations-grid').boundingBox(),
+      item.boundingBox(),
+      card.boundingBox(),
+      thumb.boundingBox(),
+      title.boundingBox(),
+      recs.boundingBox(),
+      recs.locator('.recs-grid').boundingBox(),
+      recs.locator('.recs-grid > li').first().boundingBox(),
+    ])
+    expect(gridBox).not.toBeNull()
+    expect(itemBox).not.toBeNull()
+    expect(cardBox).not.toBeNull()
+    expect(thumbBox).not.toBeNull()
+    expect(titleBox).not.toBeNull()
+    expect(recsBox).not.toBeNull()
+    expect(recsGridBox).not.toBeNull()
+    expect(recItemBox).not.toBeNull()
+
+    expect(Math.abs(itemBox!.height - gridBox!.height)).toBeLessThanOrEqual(2)
+    expect(Math.abs(cardBox!.height - gridBox!.height)).toBeLessThanOrEqual(2)
+    expect(cardBox!.y + cardBox!.height).toBeLessThanOrEqual(recsBox!.y)
+    expect(thumbBox!.y).toBeGreaterThanOrEqual(cardBox!.y)
+    expect(thumbBox!.y + thumbBox!.height).toBeLessThanOrEqual(cardBox!.y + cardBox!.height)
+    expect(titleBox!.y).toBeGreaterThanOrEqual(cardBox!.y)
+    expect(titleBox!.y + titleBox!.height).toBeLessThanOrEqual(cardBox!.y + cardBox!.height)
+    expect(recItemBox!.height).toBeLessThanOrEqual(recsGridBox!.height + 2)
+  })
 })
