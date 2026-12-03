@@ -130,7 +130,7 @@ const airing = obj({ episode: int, at: int })
 export const summaryMedia: Schema<SummaryMediaData> = exact<SummaryMediaData>()(obj(
   { anilistId: int, title: str, episodes: nullable(int), genres: arr(str) },
   {
-    titleNative: str, titleRomaji: str, titleEnglish: str, cover: str, banner: str, hue: nullable(num), trailerId: str, year: int, season: str,
+    bgmId: int, titleNative: str, titleRomaji: str, titleEnglish: str, cover: str, banner: str, hue: nullable(num), trailerId: str, year: int, season: str,
     score: int, bangumiScore: num, popularity: int, favourites: int, sequel: bool, rank: int,
     description: str, status: str, format: str, duration: int, source: str, startDate: str, studios: arr(str),
     nextAiring: airing, recentAiring: airing,

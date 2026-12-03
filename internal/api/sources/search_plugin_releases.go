@@ -36,15 +36,22 @@ func (s *SourcePluginService) Releases(ctx context.Context, request sourceplugin
 
 // streamPluginReleases 逐条交出插件按作品搜到的发布；每个来源有了结论就交出它的结果状态。
 // emit 不会被并发调用（插件的流是逐行读的）。
-func (s *SourcePluginService) streamPluginReleases(ctx context.Context, titles []string, anilistID int, emit func(*SearchItemView, *rules.Outcome) error) {
+func (s *SourcePluginService) streamPluginReleases(ctx context.Context, titles []string, anilistID, bgmID int, emit func(*SearchItemView, *rules.Outcome) error) {
 	// 与本机规则同一套整理（去空白、不分大小写去重、最多四种写法）
 	titles = rules.QueryVariants(titles)
 	if len(titles) == 0 {
 		return
 	}
 	request := sourceplugin.ReleaseSearchRequest{Schema: sourceplugin.ReleaseSearchSchema, Subject: sourceplugin.ReleaseSubject{Titles: titles}}
+	ids := map[string]string{}
 	if anilistID > 0 {
-		request.Subject.IDs = map[string]string{"anilist": strconv.Itoa(anilistID)}
+		ids["anilist"] = strconv.Itoa(anilistID)
+	}
+	if bgmID > 0 {
+		ids["bgm"] = strconv.Itoa(bgmID)
+	}
+	if len(ids) > 0 {
+		request.Subject.IDs = ids
 	}
 	// 取来源名也算在超时里：插件挂住时不能把整个请求拖住
 	requestContext, cancel := context.WithTimeout(ctx, pluginTorrentTimeout)

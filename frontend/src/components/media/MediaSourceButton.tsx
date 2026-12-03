@@ -50,6 +50,7 @@ export function MediaSourceButton({ media, inline = false }: { media: MediaSumma
     source.resolve({
       media: {
         id: media.id, title: media.title,
+        ...(media.bgmId === undefined ? {} : { bgmId: media.bgmId }),
         ...(media.titleNative === undefined ? {} : { titleNative: media.titleNative }),
         ...(media.titleEnglish === undefined ? {} : { titleEnglish: media.titleEnglish }),
         ...(media.year === undefined ? {} : { year: media.year }),

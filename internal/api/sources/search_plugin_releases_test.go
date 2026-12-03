@@ -167,9 +167,38 @@ func TestSearchPluginFallsBackToEpisodeSearch(t *testing.T) {
 	rec := env.do(t, http.MethodGet, "/api/search/plugin?q=某作品", "")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
-	events := pluginEvents(t, env, "q=某作品&episode=3&anilist=42")
+	events := pluginEvents(t, env, "q=某作品&episode=3&anilist=42&bgm=665390")
 	assert.Equal(t, PluginSearchEvent{Event: "scope", Scope: pluginScopeEpisode}, events[0])
 	assert.Empty(t, env.plugin.releaseRequests)
 	require.Len(t, env.plugin.requests, 1)
 	assert.Equal(t, "3", env.plugin.requests[0].Episode.Number)
+	assert.Equal(t, map[string]string{"anilist": "42", "bgm": "665390"}, env.plugin.requests[0].Subject.IDs)
+}
+
+func TestSearchPluginForwardsBgmIDInReleaseSearch(t *testing.T) {
+	env := newEnv(t)
+	env.plugin.status = releasesReady()
+	env.plugin.releaseEvents = []sourceplugin.ReleaseEvent{{Event: "done"}}
+
+	_ = pluginEvents(t, env, "q=冰之城墙&anilist=213805&bgm=665390")
+	_ = pluginEvents(t, env, "q=冰之城墙&bgm=665390")
+	_ = pluginEvents(t, env, "q=冰之城墙&bgm=0")
+	_ = pluginEvents(t, env, "q=冰之城墙&bgm=-7")
+	_ = pluginEvents(t, env, "q=冰之城墙&bgm=abc")
+	_ = pluginEvents(t, env, "q=冰之城墙&bgm=99999999999999999999")
+
+	require.Len(t, env.plugin.releaseRequests, 6)
+	assert.Equal(t, map[string]string{"anilist": "213805", "bgm": "665390"}, env.plugin.releaseRequests[0].Subject.IDs)
+	assert.Equal(t, map[string]string{"bgm": "665390"}, env.plugin.releaseRequests[1].Subject.IDs)
+	assert.Nil(t, env.plugin.releaseRequests[2].Subject.IDs)
+	assert.Nil(t, env.plugin.releaseRequests[3].Subject.IDs)
+	assert.Nil(t, env.plugin.releaseRequests[4].Subject.IDs)
+	assert.Nil(t, env.plugin.releaseRequests[5].Subject.IDs)
+
+	// GET /api/search?episode=... 同样透传 bgm
+	env.plugin.events = []sourceplugin.Event{{Event: "done", Queried: 0}}
+	rec := env.do(t, http.MethodGet, "/api/search?q=冰之城墙&episode=1&anilist=213805&bgm=665390", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, env.plugin.requests, 1)
+	assert.Equal(t, map[string]string{"anilist": "213805", "bgm": "665390"}, env.plugin.requests[0].Subject.IDs)
 }

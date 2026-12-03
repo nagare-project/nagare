@@ -12,6 +12,7 @@ import (
 // CatalogMedia 只接收目录及详情实际使用的字段；空标题、缺图和未知集数仍由投影层处理。
 type CatalogMedia struct {
 	AnilistID      int    `json:"anilistId"`
+	BgmID          *int   `json:"bgmId,omitempty"`
 	Title          string `json:"title"`
 	TitleChinese   string `json:"titleChinese"`
 	TitleRomaji    string `json:"titleRomaji"`

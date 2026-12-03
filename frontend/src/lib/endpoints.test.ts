@@ -14,6 +14,7 @@ import {
   setSourceEnabled,
   setUpdateEnabled,
   shutdownNagare,
+  streamPluginMagnets,
   streamSourceCandidates,
   syncSources,
   updateSourcePluginConfig,
@@ -204,6 +205,20 @@ describe('本地来源插件端点', () => {
     await expect(streamSourceCandidates({
       schema: 'nagare-resolve-request/v1', subject: { ids: { anilist: '7' }, titles: ['测试'] }, episode: { number: '2' },
     }, () => {})).rejects.toThrow('候选流未正常完成')
+  })
+
+  it('streamPluginMagnets 在正数 bgmId 时带上 bgm 查询参数，0 或缺省时不带', async () => {
+    const urls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(String(input))
+      return new Response('{"event":"done"}\n', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+    }))
+    await streamPluginMagnets('冰之城墙', { episode: 1, anilistId: 213805, bgmId: 665390 }, () => {})
+    await streamPluginMagnets('冰之城墙', { episode: 1, anilistId: 213805, bgmId: 0 }, () => {})
+    await streamPluginMagnets('冰之城墙', { episode: 1, anilistId: 213805 }, () => {})
+    expect(urls[0]).toContain('anilist=213805&bgm=665390')
+    expect(urls[1]).not.toContain('bgm=')
+    expect(urls[2]).not.toContain('bgm=')
   })
 })
 

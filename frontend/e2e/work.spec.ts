@@ -10,7 +10,7 @@ import { VIEWPORT_HEIGHT, WIDTHS, horizontalOverflow, openApp, watchProblems } f
 
 const ENTRY = '/entry?id=1001'
 
-const drawerOf = (page: Page) => page.getByRole('dialog', { name: '磁力边下边播 星屑的旅人' })
+const drawerOf = (page: Page) => page.getByRole('dialog', { name: '磁力资源 星屑的旅人' })
 const magnetButton = (page: Page) => page.getByRole('button', { name: /^磁力/ })
 
 /** 焦点落在了抽屉背后的页面上（抽屉本身挂在 main 里，抽屉里的不算） */
@@ -32,7 +32,7 @@ for (const width of WIDTHS) {
       await page.keyboard.press('Enter')
       const drawer = drawerOf(page)
       await expect(drawer).toBeVisible()
-      await expect(drawer.getByRole('group', { name: '选择字幕组' }).getByRole('button')).toHaveCount(2)
+      await expect(drawer.getByRole('group', { name: '字幕组' }).getByRole('button')).toHaveCount(3)
       // 宽屏是右侧抽屉，手机（<600px）是底部面板（等滑入动画走完再量）
       await drawer.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)))
       const box = (await drawer.boundingBox())!
@@ -69,7 +69,7 @@ for (const width of [1440, 390] as const) {
       await openApp(page, ENTRY)
       await magnetButton(page).click()
       const drawer = drawerOf(page)
-      await expect(drawer.getByRole('group', { name: /的资源$/ })).toBeVisible()
+      await expect(drawer.getByRole('list', { name: '磁力资源列表' })).toBeVisible()
       // 等滑入动画走完再扫（动画中途的半透明会让对比度算错）
       await drawer.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)))
       expect(await blockingViolations(page)).toEqual([])
@@ -99,11 +99,10 @@ test.describe('宽屏（1440px）', () => {
     await openApp(page, ENTRY)
     await magnetButton(page).click()
     const drawer = drawerOf(page)
-    // 默认选中版本最多的字幕组（第一次有结果时就定下来）
-    const testSub = drawer.getByRole('group', { name: 'TestSub 的资源' })
-    await expect(testSub.getByRole('listitem')).toHaveCount(2)
+    const list = drawer.getByRole('list', { name: '磁力资源列表' })
+    await expect(list.getByRole('listitem')).toHaveCount(3)
     const started = page.waitForRequest((req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/torrent/play')
-    await testSub.getByRole('listitem').filter({ hasText: '- 03' }).getByRole('button', { name: '播放' }).click()
+    await list.getByRole('listitem').filter({ hasText: '- 03' }).getByRole('button', { name: '播放' }).click()
     const body = (await started).postDataJSON() as Record<string, unknown>
     expect(body).toMatchObject({ magnet: expect.stringContaining('2222222222222222222222222222222222222222'), anilistId: 1001 })
     await expect(drawer).toBeHidden()
@@ -116,8 +115,8 @@ test.describe('宽屏（1440px）', () => {
     await trigger.click()
     const drawer = drawerOf(page)
     await drawer.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)))
-    await drawer.getByRole('button', { name: /^字幕组 OtherSub/ }).click()
-    await expect(drawer.getByRole('group', { name: 'OtherSub 的资源' }).getByRole('listitem')).toHaveCount(1)
+    await drawer.getByRole('group', { name: '字幕组' }).getByRole('button', { name: /^OtherSub/ }).click()
+    await expect(drawer.getByRole('list', { name: '磁力资源列表' }).getByRole('listitem')).toHaveCount(1)
 
     const box = (await drawer.boundingBox())!
     await page.mouse.move(box.x + 120, 160)

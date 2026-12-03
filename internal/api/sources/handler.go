@@ -98,11 +98,12 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 	titles := append([]string{q}, params["title"]...)
 	view := h.deps.Sources.SearchTitles(r.Context(), titles)
 	if episode, err := strconv.Atoi(params.Get("episode")); err == nil && episode > 0 && episode <= maxEpisodeNumber {
-		anilist, _ := strconv.Atoi(params.Get("anilist"))
-		year, _ := strconv.Atoi(params.Get("year"))
+		anilist := optionalPositiveInt(params.Get("anilist"))
+		bgm := optionalPositiveInt(params.Get("bgm"))
+		year := optionalPositiveInt(params.Get("year"))
 		// 与本端点其余可选参数一样宽松：不合法的连续编号当作没给
 		absolute, _ := optionalEpisodeParam(params.Get("absolute"))
-		h.deps.SourcePlugin.appendPluginTorrents(r.Context(), &view, pluginTorrentQuery{Titles: titles, Episode: episode, Absolute: absolute, AnilistID: anilist, Year: year})
+		h.deps.SourcePlugin.appendPluginTorrents(r.Context(), &view, pluginTorrentQuery{Titles: titles, Episode: episode, Absolute: absolute, AnilistID: anilist, BgmID: bgm, Year: year})
 	}
 	httpserver.WriteJSON(w, http.StatusOK, view)
 }

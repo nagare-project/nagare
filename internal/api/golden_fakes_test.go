@@ -64,6 +64,7 @@ func movieRow() animego.CatalogMedia {
 // frierenDetail 是作品详情：关系、推荐、角色、逐集标题都有。
 func frierenDetail() animego.CatalogMedia {
 	m := frierenRow()
+	m.BgmID = ptr(400602)
 	m.DescriptionCn = "勇者辛美尔一行打倒魔王之后，精灵魔法使芙莉莲踏上了新的旅程。"
 	sequel := upcomingRow(goldenNextID, "葬送的芙莉莲 第二季")
 	m.Relations = []animego.CatalogRelation{

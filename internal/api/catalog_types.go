@@ -5,6 +5,7 @@ import "github.com/nagare-project/nagare/internal/artcache"
 // SummaryMedia 是 API 投影；组件通过适配器维持自己的 MediaSummary 契约。
 type SummaryMedia struct {
 	AnilistID    int    `json:"anilistId"`
+	BgmID        int    `json:"bgmId,omitempty"` // Bangumi 条目 ID（可选），供来源插件按 ID 直查 Mikan 番剧页
 	Title        string `json:"title"`
 	TitleNative  string `json:"titleNative,omitempty"`
 	TitleRomaji  string `json:"titleRomaji,omitempty"` // 只给磁力搜索：nyaa 与不少字幕组只用罗马音登记发布
