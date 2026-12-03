@@ -32,7 +32,8 @@ const (
 	// 旧版本的文件读到时直接丢弃、回到网络。
 	// 2：发现页改用封面主色、追番人数与名次（版本 1 的文件里没有这几个字段），各板块条数也变了。
 	// 3：季度 / 排行补齐 popularity / favourites / isSequel / studio，旧缓存不含这些字段。
-	catalogDiskVersion = 3
+	// 4：作品详情补齐 bgmId（供 Mikan 番剧页映射），旧缓存不含该字段。
+	catalogDiskVersion = 4
 	// catalogDiskMaxBytes 是整个目录磁盘层的总上限，超过就按最近使用淘汰。
 	catalogDiskMaxBytes = 50 << 20
 	// catalogDiskMaxEntry 是单个文件的上限：季度一页 200 部约 1MB，8MB 已经很宽松，

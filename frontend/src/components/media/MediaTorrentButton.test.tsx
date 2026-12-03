@@ -430,6 +430,12 @@ describe('按字幕组浏览磁力版本', () => {
     await unmount()
   })
 
+  it('带 bgmId 时一并传给插件来源搜索', async () => {
+    const { unmount } = await mount(<MediaTorrentButton media={{ ...media, bgmId: 665390 }} inline />)
+    expect(vi.mocked(streamPluginMagnets).mock.calls[0]?.[1]).toEqual({ episode: 2, anilistId: 7, bgmId: 665390, altTitles: ['テスト'] })
+    await unmount()
+  })
+
   it('在线选集仍只列已播出的集数', () => {
     expect(airedEpisodeCount({ ...media, episodes: null, status: 'RELEASING', nextAiring: { episode: 5, at: 1 } })).toBe(4)
     expect(airedEpisodeCount({ ...media, episodes: 12, watched: 0, status: 'NOT_YET_RELEASED' })).toBe(0)

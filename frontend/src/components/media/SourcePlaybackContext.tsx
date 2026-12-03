@@ -25,7 +25,7 @@ import type { MediaSummary } from './types'
 const PLAYER_MONITOR_INTERVAL_MS = 1000
 
 export interface SourcePlaybackRequest {
-  media: Pick<MediaSummary, 'id' | 'title' | 'titleNative' | 'titleEnglish' | 'year'>
+  media: Pick<MediaSummary, 'id' | 'bgmId' | 'title' | 'titleNative' | 'titleEnglish' | 'year'>
   episode: number
   episodeTitle?: string
 }
@@ -444,9 +444,11 @@ function resolveRequest(request: SourcePlaybackRequest): SourceResolveRequest {
   const titles = [...new Set([media.title, media.titleNative, media.titleEnglish]
     .filter((title): title is string => typeof title === 'string' && title.trim() !== '')
     .map(title => title.trim()))]
+  const ids: Record<string, string> = { anilist: String(media.id) }
+  if (media.bgmId !== undefined && media.bgmId > 0) ids.bgm = String(media.bgmId)
   return {
     schema: 'nagare-resolve-request/v1',
-    subject: { ids: { anilist: String(media.id) }, titles, ...(media.year === undefined ? {} : { year: media.year }) },
+    subject: { ids, titles, ...(media.year === undefined ? {} : { year: media.year }) },
     episode: { number: String(request.episode), absolute: request.episode, ...(request.episodeTitle === undefined ? {} : { title: request.episodeTitle }) },
     preferences: { preferredTransports: ['hls', 'http', 'torrent'] },
   }

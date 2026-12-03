@@ -160,3 +160,25 @@ func TestEpisodeOffsetReadsKnownFlag(t *testing.T) {
 	require.ErrorAs(t, err, &classified)
 	require.Equal(t, animego.ErrBadRequest, classified.Kind)
 }
+
+func TestCatalogDetailDecodesBgmID(t *testing.T) {
+	client := newTestClient(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/anime/213805":
+			respond(w, 200, `{"data":{"anilistId":213805,"bgmId":665390,"titleChinese":"冰之城墙 第二季"}}`)
+		case "/api/anime/1":
+			respond(w, 200, `{"data":{"anilistId":1,"bgmId":null,"titleChinese":"无 BGM"}}`)
+		default:
+			respond(w, 404, `{"error":"not found"}`)
+		}
+	})
+
+	withBgm, err := client.Detail(context.Background(), 213805)
+	require.NoError(t, err)
+	require.NotNil(t, withBgm.BgmID)
+	require.Equal(t, 665390, *withBgm.BgmID)
+
+	withoutBgm, err := client.Detail(context.Background(), 1)
+	require.NoError(t, err)
+	require.Nil(t, withoutBgm.BgmID)
+}

@@ -19,6 +19,8 @@ import type { CatalogFreshness, PosterTones } from '../../lib/endpoints'
 /** 一部作品在网格 / 轮播里的最小投影 */
 export interface MediaSummary {
   id: number
+  /** Bangumi 条目 ID（可选），供来源插件按 ID 直查 Mikan 番剧页 */
+  bgmId?: number
   title: string
   /** 原文标题，副标题位展示 */
   titleNative?: string

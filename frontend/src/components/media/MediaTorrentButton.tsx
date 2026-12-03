@@ -98,6 +98,7 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
     const altTitles = (catalogIdentity(media).titles ?? []).filter(title => title.toLowerCase() !== searchQuery.toLowerCase())
     const context: MagnetSearchContext = {
       episode: legacyEpisode, anilistId: media.id, altTitles,
+      ...(media.bgmId === undefined ? {} : { bgmId: media.bgmId }),
       ...(media.year === undefined ? {} : { year: media.year }),
     }
     try {

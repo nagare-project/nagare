@@ -674,6 +674,7 @@ export interface MagnetSearchContext {
   /** 这一集在跨季连续编号下的编号（第二季第 3 集在字幕组那里可能叫 15）；后端按两种编号各问一次插件 */
   absolute?: number
   anilistId?: number
+  bgmId?: number
   year?: number
   /** 目录里的其他标题（原名/英文名），插件按它们再搜一遍 */
   altTitles?: string[]
@@ -690,6 +691,7 @@ function magnetContextParams(context: MagnetSearchContext | MagnetTitleOptions):
     params.push(`episode=${context.episode}`)
     if (context.absolute !== undefined && context.absolute !== context.episode) params.push(`absolute=${context.absolute}`)
     if (context.anilistId !== undefined) params.push(`anilist=${context.anilistId}`)
+    if (context.bgmId !== undefined && context.bgmId > 0) params.push(`bgm=${context.bgmId}`)
     if (context.year !== undefined) params.push(`year=${context.year}`)
   }
   for (const title of context.altTitles ?? []) params.push(`title=${encodeURIComponent(title)}`)
@@ -1245,7 +1247,7 @@ export function removeDownload(id: string): Promise<void> {
 export interface CatalogFreshness { fetchedAt: string; stale: boolean; offline: boolean }
 /** API 数据通过 lib/media.ts 适配，组件继续持有自己的契约。 */
 export interface SummaryMediaData {
-  anilistId: number; title: string; titleNative?: string; titleRomaji?: string; titleEnglish?: string
+  anilistId: number; bgmId?: number; title: string; titleNative?: string; titleRomaji?: string; titleEnglish?: string
   cover?: string; banner?: string; hue?: number | null; trailerId?: string; year?: number; season?: string
   episodes: number | null; score?: number; bangumiScore?: number; popularity?: number; favourites?: number; sequel?: boolean; rank?: number; genres: string[]; description?: string
   status?: string; format?: string; duration?: number; source?: string; startDate?: string; studios?: string[]

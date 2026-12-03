@@ -191,3 +191,12 @@ func TestSeasonalViewCachesAndValidates(t *testing.T) {
 	_, err = s.Seasonal(context.Background(), "FALL", 1800)
 	require.Error(t, err)
 }
+
+func TestSummaryProjectsPositiveBgmIDOnly(t *testing.T) {
+	s := catalogService(&catalogStub{})
+	pos, zero, neg := 665390, 0, -5
+	require.Equal(t, 665390, s.summary(animego.CatalogMedia{AnilistID: 213805, BgmID: &pos, TitleChinese: "冰之城墙 第二季"}).BgmID)
+	require.Equal(t, 0, s.summary(animego.CatalogMedia{AnilistID: 1, BgmID: nil, TitleChinese: "空"}).BgmID)
+	require.Equal(t, 0, s.summary(animego.CatalogMedia{AnilistID: 2, BgmID: &zero, TitleChinese: "零"}).BgmID)
+	require.Equal(t, 0, s.summary(animego.CatalogMedia{AnilistID: 3, BgmID: &neg, TitleChinese: "负"}).BgmID)
+}

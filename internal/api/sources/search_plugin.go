@@ -29,6 +29,7 @@ type pluginTorrentQuery struct {
 	// 0 或与 Episode 相同表示只有一种编号。
 	Absolute  int
 	AnilistID int
+	BgmID     int
 	Year      int
 }
 
@@ -90,6 +91,9 @@ func (s *SourcePluginService) streamPluginTorrents(ctx context.Context, query pl
 	if query.AnilistID > 0 {
 		base.Subject.IDs["anilist"] = strconv.Itoa(query.AnilistID)
 	}
+	if query.BgmID > 0 {
+		base.Subject.IDs["bgm"] = strconv.Itoa(query.BgmID)
+	}
 	if query.Year > 0 {
 		year := query.Year
 		base.Subject.Year = &year
@@ -132,11 +136,12 @@ func (s *SourcePluginService) streamPluginTorrents(ctx context.Context, query pl
 // 不参与搜索、换集不必重问；老插件按 episode 那一集问（episode），换集要重问。
 func (h *Handler) searchPlugin(w http.ResponseWriter, r *http.Request) {
 	params := r.URL.Query()
-	anilist, _ := strconv.Atoi(params.Get("anilist"))
-	year, _ := strconv.Atoi(params.Get("year"))
+	anilist := optionalPositiveInt(params.Get("anilist"))
+	bgm := optionalPositiveInt(params.Get("bgm"))
+	year := optionalPositiveInt(params.Get("year"))
 	titles := append([]string{params.Get("q")}, params["title"]...)
 	all := h.deps.SourcePlugin.supportsReleases()
-	query := pluginTorrentQuery{Titles: titles, AnilistID: anilist, Year: year}
+	query := pluginTorrentQuery{Titles: titles, AnilistID: anilist, BgmID: bgm, Year: year}
 	if !all {
 		episode, absolute, problem := pluginEpisodeParams(params.Get("episode"), params.Get("absolute"))
 		if problem != "" {
@@ -166,7 +171,7 @@ func (h *Handler) searchPlugin(w http.ResponseWriter, r *http.Request) {
 		if write(PluginSearchEvent{Event: "scope", Scope: pluginScopeAll}) != nil {
 			return
 		}
-		h.deps.SourcePlugin.streamPluginReleases(r.Context(), titles, anilist, emit)
+		h.deps.SourcePlugin.streamPluginReleases(r.Context(), titles, anilist, bgm, emit)
 	} else {
 		if write(PluginSearchEvent{Event: "scope", Scope: pluginScopeEpisode}) != nil {
 			return
@@ -187,6 +192,18 @@ func pluginEpisodeParams(rawEpisode, rawAbsolute string) (episode, absolute int,
 		return 0, 0, "集号超出范围"
 	}
 	return episode, absolute, ""
+}
+
+// optionalPositiveInt 解析可选正整数查询参数；空、非数字、溢出或非正数一律按 0 忽略。
+func optionalPositiveInt(raw string) int {
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // optionalEpisodeParam 解析可缺省的集号参数：缺席为 0；给了就必须是 1..maxEpisodeNumber。
