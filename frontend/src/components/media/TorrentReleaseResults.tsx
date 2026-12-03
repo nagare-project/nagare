@@ -1,61 +1,108 @@
-import { useEffect, useState } from 'react'
-import { inFlight } from '../../lib/busy'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { copyText } from '../../lib/clipboard'
 import type { SearchItem, SourceOutcome, SourcesData } from '../../lib/endpoints'
 import { parsePublished } from '../../lib/format'
+import { preventComposingSubmit } from '../../lib/ime'
 import { RouteLink } from '../catalog/RouteLink'
 import { releaseChineseScore } from './chineseSubtitles'
+import { CloseIcon, SearchIcon } from './magnetIcons'
+import MagnetFansubStrip from './MagnetFansubStrip'
+import {
+  episodeBadgeText,
+  fansubCells,
+  releaseKey as modelReleaseKey,
+  SOURCE_LABELS,
+  SUB_FILTERS,
+  subTagText,
+  titleVariants,
+  toMagnetRows,
+  visibleRows,
+  type MagnetRow,
+  type SubFilter,
+  type TitleVariantKind,
+} from './magnetModel'
+import s from './MagnetPanel.module.css'
+import MagnetReleaseRow, { type CopyState } from './MagnetReleaseRow'
+import { MediaArtwork } from './MediaArtwork'
 import { isBatchRelease } from './releaseEpisodes'
+import type { MediaSummary } from './types'
+import { BATCH_SIZE, useBatchedRows } from './useBatchedRows'
 
-/** 一个字幕组最多列多少个版本：不分集以后整部作品都在一个组里，两季 × 几种清晰度也要放得下 */
-const MAX_RESOURCE_RESULTS = 200
 const UNGROUPED = '未分类'
+const COPIED_MS = 2000
+const STAGGER_MS = 22
+const STAGGER_ROWS = 12
+const SKELETON_ROWS = 6
+const SEARCHED_SOURCES = ['dmhy', 'garden', 'nyaa', 'mikan'] as const
 
-/** 每部作品记住用户上次选的字幕组：下次打开直接排在最前并预选。 */
-function fansubMemoryKey(mediaId: number): string { return `nagare:fansub:${mediaId}` }
+const SUB_LABEL: Record<SubFilter, string> = {
+  all: '全部',
+  simp: '简体',
+  trad: '繁体',
+  both: '简繁',
+}
+
+const VARIANT_LABEL: Record<TitleVariantKind, string> = {
+  chinese: '中文',
+  romaji: 'Romaji',
+  english: 'English',
+  native: '日本語',
+}
+
+function fansubMemoryKey(mediaId: number): string {
+  return `nagare:fansub:${mediaId}`
+}
+
+/** 保留旧导出以兼容现有引用。 */
 export function rememberedFansub(mediaId: number): string | null {
-  try { return localStorage.getItem(fansubMemoryKey(mediaId)) } catch { return null }
+  try {
+    return localStorage.getItem(fansubMemoryKey(mediaId))
+  } catch {
+    return null
+  }
 }
-function rememberFansub(mediaId: number, group: string): void {
-  try { localStorage.setItem(fansubMemoryKey(mediaId), group) } catch { /* 无存储时只是不记住 */ }
+
+export const releaseKey = modelReleaseKey
+
+interface FansubGroup {
+  name: string
+  items: SearchItem[]
 }
 
-interface FansubGroup { name: string; items: SearchItem[] }
+const LEGACY_SOURCE_SCORE = new Map([
+  ['tosho', 6],
+  ['garden', 5],
+  ['acg', 4],
+  ['nyaa', 3],
+  ['dmhy', 2],
+  ['mikan', 1],
+])
 
-/**
- * 同一个种子从多个来源各来一次时留哪一条：照 animego —— 有做种数的胜过没有的，做种多的胜过少的，
- * 再按来源优先级（AnimeTosho > Anime Garden > ACG.RIP > Nyaa > 動漫花園 > Mikan）。
- * 本机规则与插件的来源 id 同名（插件的带 plugin: 前缀），一起比。
- */
-const SOURCE_SCORE = new Map([['tosho', 6], ['garden', 5], ['acg', 4], ['nyaa', 3], ['dmhy', 2], ['mikan', 1]])
-const sourceScore = (item: SearchItem) => SOURCE_SCORE.get(item.source.replace(/^plugin:/, '')) ?? 0
+function legacySourceScore(item: SearchItem): number {
+  return LEGACY_SOURCE_SCORE.get(item.source.replace(/^plugin:/, '')) ?? 0
+}
 
-function betterRelease(candidate: SearchItem, incumbent: SearchItem): boolean {
+function legacyBetterRelease(candidate: SearchItem, incumbent: SearchItem): boolean {
   const a = typeof candidate.seeders === 'number' ? candidate.seeders : null
   const b = typeof incumbent.seeders === 'number' ? incumbent.seeders : null
   if (a !== null && b !== null && a !== b) return a > b
   if ((a === null) !== (b === null)) return a !== null
-  return sourceScore(candidate) > sourceScore(incumbent)
+  return legacySourceScore(candidate) > legacySourceScore(incumbent)
 }
 
-/** 同一个种子会从多个来源（Anime Garden / 動漫花園 / Mikan…）各来一次，按 infohash 折叠。 */
-export function releaseKey(item: SearchItem): string {
-  const hash = item.infohash?.toLowerCase() || /btih:([0-9a-z]{32,40})/i.exec(item.magnet)?.[1]?.toLowerCase()
-  return hash ?? (item.torrentUrl ?? item.magnet ?? item.title).toLowerCase()
-}
-
-/**
- * 组内的先后：合集在最前（老番多半只剩合集还有人做种），然后是正片按集号从小到大，
- * 再是 SP / OVA 等特典，认不出集号的放最后。
- */
-function releaseBucket(item: SearchItem): number {
+function legacyReleaseBucket(item: SearchItem): number {
   if (isBatchRelease(item)) return 0
   if (typeof item.episode !== 'number') return 3
   return item.kind === undefined || item.kind === 'main' || item.kind === 'movie' ? 1 : 2
 }
 
-export function groupByFansub(items: SearchItem[], remembered: string | null, wantedSeason?: number): FansubGroup[] {
+/** 保留旧导出以兼容现有引用。 */
+export function groupByFansub(
+  items: SearchItem[],
+  remembered: string | null,
+  wantedSeason?: number,
+): FansubGroup[] {
   const byName = new Map<string, FansubGroup>()
-  // 键 → 在 deduped 里的位置（换成更好的那一条时原地替换，不改变先来后到）
   const seen = new Map<string, number>()
   const deduped: SearchItem[] = []
   for (const item of items) {
@@ -67,9 +114,12 @@ export function groupByFansub(items: SearchItem[], remembered: string | null, wa
       continue
     }
     const existing = deduped[index]!
-    if (betterRelease(item, existing)) {
-      // 字幕组名与插件指明的文件下标不能在折叠时丢掉
-      deduped[index] = { ...item, group: existing.group ?? item.group, fileIndex: item.fileIndex ?? existing.fileIndex }
+    if (legacyBetterRelease(item, existing)) {
+      deduped[index] = {
+        ...item,
+        group: existing.group ?? item.group,
+        fileIndex: item.fileIndex ?? existing.fileIndex,
+      }
     }
   }
   for (const item of deduped) {
@@ -78,19 +128,39 @@ export function groupByFansub(items: SearchItem[], remembered: string | null, wa
     group.items.push(item)
     byName.set(name, group)
   }
-  const seeders = (item: SearchItem) => typeof item.seeders === 'number' ? item.seeders : -1
+  const seeders = (item: SearchItem) => (typeof item.seeders === 'number' ? item.seeders : -1)
   const currentSeason = (item: SearchItem) => wantedSeason !== undefined && (item.season ?? 1) === wantedSeason
-  const episode = (item: SearchItem) => typeof item.episode === 'number' ? item.episode : 0
-  // 每条只算一次（排序比较会反复问同一条）
-  const chinese = new Map(deduped.map(item => [item, releaseChineseScore(item)]))
+  const episode = (item: SearchItem) => (typeof item.episode === 'number' ? item.episode : 0)
+  const chinese = new Map(deduped.map((item) => [item, releaseChineseScore(item)]))
   const chineseOf = (item: SearchItem) => chinese.get(item) ?? 1
   for (const group of byName.values()) {
-    // 同一集的几个版本里中文字幕的在前
-    group.items.sort((a, b) => Number(currentSeason(b)) - Number(currentSeason(a)) || releaseBucket(a) - releaseBucket(b) || episode(a) - episode(b) || chineseOf(b) - chineseOf(a) || seeders(b) - seeders(a) || (Date.parse(b.date ?? '') || 0) - (Date.parse(a.date ?? '') || 0))
+    group.items.sort(
+      (a, b) =>
+        Number(currentSeason(b)) - Number(currentSeason(a)) ||
+        legacyReleaseBucket(a) - legacyReleaseBucket(b) ||
+        episode(a) - episode(b) ||
+        chineseOf(b) - chineseOf(a) ||
+        seeders(b) - seeders(a) ||
+        (Date.parse(b.date ?? '') || 0) - (Date.parse(a.date ?? '') || 0),
+    )
   }
-  const hasChinese = (group: FansubGroup) => group.items.some(item => chineseOf(item) === 2)
-  // 上次选的字幕组在最前，然后是有中文字幕发布的组，其余按版本多少排
-  return [...byName.values()].sort((a, b) => Number(b.name === remembered) - Number(a.name === remembered) || Number(hasChinese(b)) - Number(hasChinese(a)) || b.items.length - a.items.length || a.name.localeCompare(b.name, 'zh'))
+  const hasChinese = (group: FansubGroup) => group.items.some((item) => chineseOf(item) === 2)
+  return [...byName.values()].sort(
+    (a, b) =>
+      Number(b.name === remembered) - Number(a.name === remembered) ||
+      Number(hasChinese(b)) - Number(hasChinese(a)) ||
+      b.items.length - a.items.length ||
+      a.name.localeCompare(b.name, 'zh'),
+  )
+}
+
+/** 保留旧导出以兼容现有引用。 */
+export function publishedLabel(date: string | null | undefined): string | null {
+  const ms = date == null ? null : parsePublished(date)
+  if (ms === null) return null
+  const d = new Date(ms)
+  const label = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+  return Date.now() - ms > 2 * 365 * 24 * 3600 * 1000 ? `${label} 发布（较旧，可能无人做种）` : `${label} 发布`
 }
 
 export interface ReleaseResultsProps {
@@ -107,119 +177,394 @@ export interface ReleaseResultsProps {
   wantedSeason?: number
   onRetryPlugin: () => void
   onPlay: (item: SearchItem, button: HTMLButtonElement) => void
-  /** 「下载」：完整下到下载目录、下完进媒体库；不给就不显示下载按钮 */
   onDownload?: (item: SearchItem) => void
-  /** 已经点过下载的发布（按 releaseKey）：adding 请求中，added 已加入 */
   downloads?: Readonly<Record<string, 'adding' | 'added'>>
+  /** 对齐 animego MagnetPanel 的头部与搜索状态 */
+  media?: MediaSummary
+  headingId?: string
+  kickerId?: string
+  searchQuery?: string
+  onSearchQueryChange?: (value: string) => void
+  onSubmitSearch?: () => void
+  activeVariant?: TitleVariantKind | null
+  onPickVariant?: (kind: TitleVariantKind, value: string) => void
+  searching?: boolean
+  searchError?: string | null
+  onRetrySearch?: () => void
+  onClose?: () => void
+  episodeOffset?: number
+  pluginScope?: 'all' | 'episode' | null
+  pluginEpisode?: number
+  downloadNotice?: { tone: 'ok' | 'err'; text: string } | null
 }
 
+/**
+ * 磁力抽屉核心视图（顶部固定头/搜索/语言切换/字幕组横条/字幕筛选 + 底部可滚动发布列表）。
+ */
 export function TorrentReleaseResults(props: ReleaseResultsProps) {
-  const { items, outcomes, sources, engineDown, pluginPending, pluginError, busy, mediaId, wantedSeason, onPlay, onDownload, downloads } = props
-  const remembered = rememberedFansub(mediaId)
-  // 不分集、不隐藏：整部作品的发布按字幕组归类，别的季、特典照常列出
-  const groups = groupByFansub(items, remembered, wantedSeason)
-  const [chosen, setChosen] = useState<string | null>(null)
-  const first = groups[0]?.name ?? null
-  // 用户没点过时，默认字幕组在第一次有结果时就定下来：插件结果还在流入、排序会变，
-  // 面板不能在用户伸手点「播放」时换成别的字幕组
-  useEffect(() => { if (chosen === null && first !== null) setChosen(first) }, [chosen, first])
-  const active = groups.find(group => group.name === chosen) ?? groups[0] ?? null
+  const {
+    items,
+    outcomes,
+    sources,
+    engineDown,
+    pluginPending,
+    pluginError,
+    busy,
+    media,
+    headingId: headingIdProp,
+    kickerId: kickerIdProp,
+    searchQuery = '',
+    onSearchQueryChange,
+    onSubmitSearch,
+    activeVariant = null,
+    onPickVariant,
+    searching = false,
+    searchError = null,
+    onRetrySearch,
+    onRetryPlugin,
+    onClose,
+    episodeOffset,
+    pluginScope = null,
+    pluginEpisode,
+    downloadNotice = null,
+    onPlay,
+    onDownload,
+    downloads,
+  } = props
 
-  // 本机规则和插件 BT 来源都没有时才算「没配源」；插件给了结果就照常展示
-  if (sources.sources.length === 0 && outcomes.length === 0 && !pluginPending && pluginError === null) return <div className="media-resource-empty">
-    <p className="result result--warn">尚未配置资源源：启用本地来源插件（Nagare Source）或添加规则仓库。</p>
-    <RouteLink className="btn btn--sm" to="/settings#sources">去设置</RouteLink>
-  </div>
+  const fallbackHeadingId = useId()
+  const fallbackKickerId = useId()
+  const headingId = headingIdProp ?? fallbackHeadingId
+  const kickerId = kickerIdProp ?? fallbackKickerId
 
-  const trouble = outcomes.filter(outcome => outcome.state === 'dead' || outcome.state === 'failed')
-  const sourceNames = new Map(sources.sources.map(source => [source.id, source.name]))
-  const play = (item: SearchItem, button: HTMLButtonElement, group: string) => {
-    if (group !== UNGROUPED) rememberFansub(mediaId, group)
-    onPlay(item, button)
+  const [subFilter, setSubFilter] = useState<SubFilter>('all')
+  const [fansub, setFansub] = useState<string | null>(null)
+  const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null)
+
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const endRef = useRef<HTMLDivElement | null>(null)
+  const copiedTimer = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), [])
+
+  const rows = useMemo(() => toMagnetRows(items), [items])
+  const cells = useMemo(() => fansubCells(rows, subFilter, fansub), [rows, subFilter, fansub])
+  const shown = useMemo(() => visibleRows(rows, subFilter, fansub), [rows, subFilter, fansub])
+
+  const unconfigured =
+    !searching &&
+    !searchError &&
+    !pluginPending &&
+    pluginError === null &&
+    rows.length === 0 &&
+    sources.sources.length === 0 &&
+    outcomes.length === 0
+
+  const isInitialLoading =
+    !searchError && !unconfigured && (searching || (pluginPending && rows.length === 0))
+
+  const { limit, more } = useBatchedRows(
+    shown.length,
+    `${searching ? '1' : '0'}|${pluginPending ? '1' : '0'}|${subFilter}|${fansub ?? '\u0000'}|${rows.length}`,
+    bodyRef,
+    endRef,
+  )
+
+  const variants = useMemo(() => (media ? titleVariants(media) : []), [media])
+  const sourceNames = useMemo(
+    () => new Map(sources.sources.map((source) => [source.id, source.name])),
+    [sources.sources],
+  )
+
+  const scrollListToTop = () => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
   }
-  const sourceLabel = (item: SearchItem) => sourceNames.get(item.source) ?? (item.source.startsWith('plugin:') ? `插件 · ${item.provider ?? item.source.slice('plugin:'.length)}` : item.source)
-  const itemMeta = (item: SearchItem) => [item.resolution, item.size, typeof item.seeders === 'number' ? `做种 ${item.seeders}` : null, publishedLabel(item.date), sourceLabel(item)].filter(Boolean).join(' · ')
-  const downloadButton = (item: SearchItem) => {
-    if (onDownload === undefined) return null
-    const mark = downloads?.[releaseKey(item)]
-    // 加入中 / 已加入都不能再点，但不写 disabled：按下的那颗按钮焦点留着（lib/busy.ts）
-    return <button type="button" className="btn btn--sm"
-      title="整个种子完整下到下载目录，下完自动出现在媒体库里" {...inFlight(mark !== undefined, () => onDownload(item))}>
-      {mark === 'adding' ? '加入中…' : mark === 'added' ? '已加入下载' : '下载'}
-    </button>
-  }
-  // 行内的「播放」是次按钮：一块界面只留一个实心按钮（上面的搜索），每行一个实心会互抢视线（DESIGN.md）
-  const playButton = (item: SearchItem, group: string, label: string) => <button type="button" className="btn btn--sm media-resource-play" disabled={engineDown}
-    title={busy ? '已有磁力任务，请先停止底部状态条中的任务' : undefined}
-    {...inFlight(busy, event => play(item, event.currentTarget, group))}>{label}</button>
-  const rowLabel = (item: SearchItem) => [
-    releaseLabel(item),
-    typeof item.season === 'number' ? `第 ${item.season} 季` : null,
-    itemMeta(item),
-  ].filter(Boolean).join(' · ')
-  const total = groups.reduce((n, group) => n + group.items.length, 0)
-  const countLabel = `${groups.length} 个字幕组 · ${total} 个版本`
 
-  return <section className="media-resource-results" aria-label="按字幕组浏览磁力资源">
-    <div className="media-play-selection"><h3>字幕组</h3><span className="result result--dim">{countLabel}{pluginPending ? ' · 插件来源仍在搜索…' : ''}</span></div>
-    {/* 流入时每条都会改动计数：读屏只在搜完时念一次 */}
-    <span className="visually-hidden" role="status">{pluginPending ? '插件来源仍在搜索' : countLabel}</span>
-    {engineDown && <p className="result result--err" role="alert">磁力引擎不可用。<RouteLink className="link" to="/settings#torrent">查看设置</RouteLink></p>}
-    {trouble.length > 0 && <p className="result result--warn" role="status">{sourceTrouble(trouble)}</p>}
-    {pluginError !== null && <p className="result result--warn" role="alert">插件来源搜索中断：{pluginError} <button type="button" className="link" onClick={props.onRetryPlugin}>重新搜索插件来源</button></p>}
-    {total === 0 ? <EmptyReleases pluginPending={pluginPending} /> : <div className="media-fansub-browser">
-      <div className="media-fansub-row" role="group" aria-label="选择字幕组">
-        {groups.map(group => <button type="button" key={group.name} aria-pressed={active?.name === group.name}
-          className={active?.name === group.name ? 'media-fansub-chip media-fansub-chip--active' : 'media-fansub-chip'}
-          onClick={() => setChosen(group.name)}>
-          {/* 名字就是可见文字（前面补一句「字幕组」）：另写 aria-label 的话，语音控制按看到的字点不到它 */}
-          <span className="media-fansub-avatar" aria-hidden="true">{group.name.slice(0, 2)}</span><strong><span className="visually-hidden">字幕组 </span>{group.name}</strong>
-          <span>{group.items.length} 个版本{group.items.some(isBatchRelease) ? ' · 含合集' : ''}{group.name === remembered ? ' · 上次选择' : ''}</span>
-        </button>)}
-      </div>
-      {active && <div className="media-fansub-detail" role="group" aria-label={`${active.name} 的资源`}>
-        <div className="media-fansub-heading"><h3>{active.name}</h3><span>{[...new Set(active.items.map(item => item.resolution).filter(Boolean))].join(' / ')}</span></div>
-        <ul className="media-resource-list">
-          {active.items.slice(0, MAX_RESOURCE_RESULTS).map(item => <li key={releaseKey(item)}>
-            <div><strong>{item.title}</strong><span>{rowLabel(item)}</span></div>
-            <span className="media-resource-actions">
-              {downloadButton(item)}
-              {playButton(item, active.name, isBatchRelease(item) || item.episode == null ? '选择文件' : '播放')}
+  const pickSub = (next: SubFilter) => {
+    setSubFilter(next)
+    scrollListToTop()
+  }
+
+  const pickFansub = (next: string | null) => {
+    setFansub(next)
+    scrollListToTop()
+  }
+
+  const clearFilters = () => {
+    setSubFilter('all')
+    setFansub(null)
+    scrollListToTop()
+  }
+
+  const handleVariantClick = (kind: TitleVariantKind, value: string) => {
+    setFansub(null)
+    scrollListToTop()
+    onPickVariant?.(kind, value)
+  }
+
+  const handleSearchSubmit = () => {
+    setFansub(null)
+    scrollListToTop()
+    onSubmitSearch?.()
+  }
+
+  const onCopy = useCallback(async (row: MagnetRow) => {
+    const ok = await copyText(row.item.magnet)
+    setCopied({ key: row.key, ok })
+    window.clearTimeout(copiedTimer.current)
+    copiedTimer.current = window.setTimeout(() => setCopied(null), COPIED_MS)
+  }, [])
+
+  const copyStateOf = (row: MagnetRow): CopyState =>
+    copied?.key !== row.key ? 'idle' : copied.ok ? 'done' : 'failed'
+
+  const sourceLabel = (row: MagnetRow): string =>
+    SOURCE_LABELS[row.sourceId] ??
+    sourceNames.get(row.item.source) ??
+    sourceNames.get(row.sourceId) ??
+    (row.item.provider?.trim() || row.sourceId)
+
+  // 只在整轮搜索失败或 0 条时流中断才报整块错误；单源超时（如 ACG.RIP）而其余源有结果时静默容忍。
+  const allOutcomesFailed =
+    !searching &&
+    !pluginPending &&
+    rows.length === 0 &&
+    outcomes.length > 0 &&
+    outcomes.every((o) => o.state === 'failed' || o.state === 'dead')
+
+  const fullFailure = searchError
+    ? { message: searchError, retry: onRetrySearch ?? onRetryPlugin }
+    : rows.length === 0 && pluginError !== null
+      ? { message: pluginError, retry: onRetryPlugin }
+      : allOutcomesFailed
+        ? { message: '搜索失败，请稍后重试', retry: onRetrySearch ?? onRetryPlugin }
+        : null
+
+  const filtered = subFilter !== 'all' || fansub !== null
+  const showCount = !isInitialLoading && fullFailure === null && !unconfigured
+  const placeholder = media?.title || media?.titleRomaji || '输入番剧名称或关键字'
+
+  const noticeClass =
+    downloadNotice?.tone === 'ok' ? `${s.notice} ${s.noticeOk}` : `${s.notice} ${s.noticeErr}`
+
+  let statusText = ''
+  if (isInitialLoading) statusText = '正在搜索磁力资源…'
+  else if (fullFailure) statusText = fullFailure.message
+  else if (copied) statusText = copied.ok ? '已复制磁力' : '复制失败'
+  else if (unconfigured) statusText = '尚未配置资源源'
+  else statusText = shown.length === 0 ? '未找到相关资源' : `磁力资源 ${shown.length} / ${rows.length} 条`
+
+  let bodyContent
+  if (isInitialLoading) {
+    bodyContent = (
+      <>
+        <div className={s.srcs} aria-hidden="true">
+          {SEARCHED_SOURCES.map((src) => (
+            <span key={src} className={s.src}>
+              <i className={s.spinner} />
+              {SOURCE_LABELS[src]}
             </span>
-          </li>)}
-        </ul>
-        {active.items.length > MAX_RESOURCE_RESULTS && <p className="media-play-hint">仅显示前 {MAX_RESOURCE_RESULTS} 个版本，请细化作品名称继续搜索。</p>}
-      </div>}
-    </div>}
-  </section>
-}
-
-function EmptyReleases({ pluginPending }: { pluginPending: boolean }) {
-  return <p className="media-play-hint" role="status">{pluginPending ? '本机规则没有结果，插件来源仍在搜索…' : '没有找到发布版本。可以修改作品名称后重试。'}</p>
-}
-
-/** 一行发布的集号说明：正片写第几集，特典写类型加编号（SP01 不是第 1 集），合集写覆盖区间。 */
-function releaseLabel(item: SearchItem): string {
-  const extra = item.kind && item.kind !== 'main' && item.kind !== 'batch' ? item.kind.toUpperCase() : null
-  if (isBatchRelease(item)) {
-    const range = item.episodeRange
-    return range === undefined ? '整季合集' : `合集 第 ${range.low}–${range.high} 集`
+          ))}
+        </div>
+        <div className={s.list} aria-hidden="true">
+          {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+            <div key={i} className={s.sk} />
+          ))}
+        </div>
+      </>
+    )
+  } else if (fullFailure) {
+    bodyContent = (
+      <div className={s.empty} role="alert">
+        {fullFailure.message}
+        <button type="button" className={s.chip} onClick={fullFailure.retry}>
+          重试
+        </button>
+      </div>
+    )
+  } else if (unconfigured) {
+    bodyContent = (
+      <div className={s.empty}>
+        尚未配置资源源：启用本地来源插件（Nagare Source）或添加规则仓库。
+        <RouteLink className={s.emptyLink} to="/settings#sources">
+          去设置
+        </RouteLink>
+      </div>
+    )
+  } else if (shown.length === 0) {
+    bodyContent = (
+      <div className={s.empty}>
+        {filtered ? '没有符合筛选条件的资源' : '未找到相关资源'}
+        <button
+          type="button"
+          className={s.chip}
+          onClick={filtered ? clearFilters : onRetrySearch ?? onRetryPlugin}
+        >
+          {filtered ? '清空筛选' : '重试'}
+        </button>
+      </div>
+    )
+  } else {
+    bodyContent = (
+      <>
+        <div className={s.list} role="list" aria-label="磁力资源列表">
+          {shown.slice(0, limit).map((row, i) => (
+            <MagnetReleaseRow
+              key={row.key}
+              row={row}
+              index={i}
+              stagger={Math.min(i % BATCH_SIZE, STAGGER_ROWS) * STAGGER_MS}
+              badge={episodeBadgeText(row, media?.episodes ?? null, episodeOffset)}
+              subTag={subTagText(row.facts)}
+              sourceName={sourceLabel(row)}
+              engineDown={engineDown}
+              busy={busy}
+              downloadState={downloads?.[row.key]}
+              copyState={copyStateOf(row)}
+              onPlay={onPlay}
+              onDownload={onDownload}
+              onCopy={onCopy}
+            />
+          ))}
+        </div>
+        {limit < shown.length ? (
+          <button type="button" className={s.more} onClick={more}>
+            显示更多
+            <span>还有 {shown.length - limit} 条</span>
+          </button>
+        ) : null}
+        <div ref={endRef} aria-hidden="true" />
+      </>
+    )
   }
-  if (typeof item.episode !== 'number') return extra ?? '播放前选择文件'
-  return extra === null ? `第 ${item.episode} 集` : `${extra} ${item.episode}`
-}
 
-/** 发布日期只显示到月；老发布（两年以上）标出来，提醒用户可能已经没人做种。 */
-export function publishedLabel(date: string | null | undefined): string | null {
-  const ms = date == null ? null : parsePublished(date)
-  if (ms === null) return null
-  const d = new Date(ms)
-  const label = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-  return Date.now() - ms > 2 * 365 * 24 * 3600 * 1000 ? `${label} 发布（较旧，可能无人做种）` : `${label} 发布`
-}
+  return (
+    <>
+      <div className={s.top}>
+        <div className={s.head}>
+          <span className={s.cover}>
+            {media?.cover ? <MediaArtwork src={media.cover} title={media.title} eager /> : null}
+          </span>
+          <div className={s.htext}>
+            <span id={kickerId} className={s.srOnly}>
+              磁力资源
+            </span>
+            <h2 id={headingId} className={s.h1}>
+              {media?.title ?? '磁力资源'}
+            </h2>
+            <div className={s.count}>
+              磁力资源
+              {showCount ? (
+                <>
+                  {' '}
+                  <b>{shown.length}</b> / {rows.length} 条{pluginPending ? ' · 搜索中…' : ''}
+                </>
+              ) : null}
+            </div>
+          </div>
+          {onClose ? (
+            <button type="button" className={s.close} aria-label="关闭" onClick={onClose}>
+              <CloseIcon />
+            </button>
+          ) : null}
+        </div>
 
-function sourceTrouble(outcomes: SourceOutcome[]): string {
-  const dead = outcomes.filter(outcome => outcome.state === 'dead').length
-  const failed = outcomes.filter(outcome => outcome.state === 'failed').length
-  return [dead ? `${dead} 个源规则异常` : '', failed ? `${failed} 个源连接失败` : ''].filter(Boolean).join('，')
+        <form
+          className={s.search}
+          role="search"
+          onSubmit={(event) => {
+            event.preventDefault()
+            handleSearchSubmit()
+          }}
+        >
+          <SearchIcon />
+          <input
+            type="search"
+            value={searchQuery}
+            placeholder={placeholder}
+            aria-label="搜索磁力"
+            enterKeyHint="search"
+            spellCheck={false}
+            onKeyDown={preventComposingSubmit}
+            onChange={(event) => onSearchQueryChange?.(event.target.value)}
+          />
+          <button type="submit" className={s.go}>
+            搜索
+          </button>
+        </form>
+
+        {variants.length > 1 ? (
+          <div className={s.hscroll}>
+            <div className={s.vars} role="group" aria-label="按标题语言搜索">
+              {variants.map((v) => (
+                <button
+                  key={v.kind}
+                  type="button"
+                  className={s.var}
+                  aria-pressed={activeVariant === v.kind}
+                  title={v.value}
+                  onClick={() => handleVariantClick(v.kind, v.value)}
+                >
+                  {VARIANT_LABEL[v.kind]}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <MagnetFansubStrip
+          cells={cells}
+          selected={fansub}
+          pending={isInitialLoading}
+          onPick={pickFansub}
+        />
+
+        <div className={s.filters} role="group" aria-label="字幕语言">
+          {SUB_FILTERS.map((f) => (
+            <button
+              key={f}
+              type="button"
+              className={s.chip}
+              aria-pressed={subFilter === f}
+              onClick={() => pickSub(f)}
+            >
+              {SUB_LABEL[f]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div ref={bodyRef} className={s.body}>
+        <p className={s.srOnly} role="status">
+          {statusText}
+        </p>
+        {engineDown || downloadNotice || pluginScope === 'episode' ? (
+          <div className={s.notices}>
+            {engineDown ? (
+              <p className={`${s.notice} ${s.noticeErr}`} role="alert">
+                磁力引擎不可用。
+                <RouteLink className={s.noticeLink} to="/settings#torrent">
+                  查看设置
+                </RouteLink>
+              </p>
+            ) : null}
+            {downloadNotice ? (
+              <p className={noticeClass} role="status">
+                {downloadNotice.text}{' '}
+                <RouteLink className={s.noticeLink} to="/torrents">
+                  查看下载
+                </RouteLink>
+              </p>
+            ) : null}
+            {pluginScope === 'episode' ? (
+              <p className={s.notice} role="status">
+                当前的 Nagare Source 只会按集号搜索，插件来源只列出了第 {pluginEpisode} 集的发布；升级插件后可列出整部作品。
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {bodyContent}
+      </div>
+    </>
+  )
 }
