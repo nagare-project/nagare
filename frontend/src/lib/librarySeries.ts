@@ -1,5 +1,7 @@
 import { clusterDisplayTitle } from './associations'
 import type { LibraryCluster, LibraryGroup, LibraryItem, PosterTones } from './endpoints'
+import { toSiteNumbers } from './episodeOffset'
+import type { EpisodeOffset } from './episodeOffset'
 
 /**
  * 按作品归组（移植自 animego「我的库」的 dedupeSeries：同一个作品 ID 的系列合并成一张卡）。
@@ -214,17 +216,76 @@ export function versionLabel(item: LibraryItem, cluster?: LibraryCluster): strin
   return [item.group || cluster?.title, item.resolution].filter(Boolean).join(' · ') || item.fileName
 }
 
+/** 只对正片应用集号偏移：特典、剧场版各有独立编号空间，不参与跨季平移 */
+const isMainEpisode = (item: LibraryItem): boolean => item.kind === 'main' || item.kind === ''
+
+/**
+ * 按单个分组的集号空间把跨季连续编号的正片换算成作品集号（不可变，不改原对象与 fileId）。
+ * 没有可用偏移或无需平移时直接返回原对象引用。
+ */
+export function remapClusterEpisodes(
+  cluster: LibraryCluster,
+  total: number | null | undefined,
+  episodeOffset: EpisodeOffset | null | undefined,
+): LibraryCluster {
+  if (episodeOffset == null) return cluster
+  const numbers: number[] = []
+  for (const group of cluster.groups) {
+    for (const item of group.items) {
+      if (isMainEpisode(item) && item.episode !== null) numbers.push(item.episode)
+    }
+  }
+  if (numbers.length === 0) return cluster
+  const mapping = toSiteNumbers(numbers, total, episodeOffset)
+  let changed = false
+  for (const [raw, site] of mapping) {
+    if (raw !== site) {
+      changed = true
+      break
+    }
+  }
+  if (!changed) return cluster
+  return {
+    ...cluster,
+    groups: cluster.groups.map(group => ({
+      ...group,
+      items: group.items.map(item => {
+        if (!isMainEpisode(item) || item.episode === null) return item
+        const mapped = mapping.get(item.episode)
+        return mapped === undefined || mapped === item.episode ? item : { ...item, episode: mapped }
+      }),
+    })),
+  }
+}
+
+export interface MergeSeriesOptions {
+  total?: number | null
+  offset?: EpisodeOffset | null
+}
+
 /**
  * 把一部作品的多个本地分组并成一份剧集列表。只有一个分组时原样返回（不拼）：
- * 单个分组按目录分区显示的既有版式不变。
+ * 单个分组按目录分区显示的既有版式不变。传入集号偏移时按各原始分组分别换算后再合并，
+ * owner 始终指向原始分组，保证后续关联操作不受影响。
  */
-export function mergeSeries(clusters: LibraryCluster[]): MergedSeries {
-  if (clusters.length === 1) {
-    const only = clusters[0]!
-    return { cluster: only, versions: new Map(), owner: logicalEpisodes([only]).owner }
+export function mergeSeries(clusters: LibraryCluster[], options?: MergeSeriesOptions): MergedSeries {
+  const originalByKey = new Map(clusters.map(c => [c.clusterKey, c]))
+  const normalized = options?.offset ? clusters.map(c => remapClusterEpisodes(c, options.total, options.offset)) : clusters
+  if (normalized.length === 1) {
+    const only = normalized[0]!
+    const owner = new Map<string, LibraryCluster>()
+    const raw = originalByKey.get(only.clusterKey) ?? only
+    for (const group of only.groups) {
+      for (const item of group.items) {
+        if (!owner.has(item.fileId)) owner.set(item.fileId, raw)
+      }
+    }
+    return { cluster: only, versions: new Map(), owner }
   }
-  const ordered = orderVersions(clusters)
-  const { episodes, extras, owner } = logicalEpisodes(ordered)
+  const ordered = orderVersions(normalized)
+  const { episodes, extras, owner: normalizedOwner } = logicalEpisodes(ordered)
+  const owner = new Map<string, LibraryCluster>()
+  for (const [fileId, c] of normalizedOwner) owner.set(fileId, originalByKey.get(c.clusterKey) ?? c)
   const versions = new Map<string, LibraryVersion[]>()
   const main: LibraryItem[] = []
   for (const { versions: candidates } of episodes) {

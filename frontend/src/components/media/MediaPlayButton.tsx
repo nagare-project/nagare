@@ -8,6 +8,8 @@ import { ApiError } from '../../lib/api'
 import { inFlight } from '../../lib/busy'
 import { fetchLibrary, playFile, stopPlayer } from '../../lib/endpoints'
 import type { LibraryCluster, LibraryData, LibraryItem } from '../../lib/endpoints'
+import { fetchEpisodeOffset } from '../../lib/episodeOffset'
+import type { EpisodeOffset } from '../../lib/episodeOffset'
 import { clusterDisplayTitle, setAssociation } from '../../lib/associations'
 import type { LibraryAssociation } from '../../lib/associations'
 import { errorText, formatEpisode } from '../../lib/format'
@@ -76,7 +78,27 @@ export function MediaPlayButton({ media, onOpenChange = () => {}, inline = false
   const [notice, setNotice] = useState<string | null>(null)
   const [via, setVia] = useState<LocalResolution['via']>()
   const [view, setView] = useState<EpisodeViewMode>('list')
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [episodeOffset, setEpisodeOffset] = useState<EpisodeOffset | undefined>(undefined)
+  const currentMedia = useRef(media.id)
+  currentMedia.current = media.id
+  const episodeOffsetRef = useRef<EpisodeOffset | undefined>(undefined)
+  episodeOffsetRef.current = episodeOffset
   useEffect(() => () => { requestVersion.current++ }, [])
+
+  useEffect(() => {
+    setEpisodeOffset(undefined)
+    if (!inline && !dialogOpen) return
+    const controller = new AbortController()
+    const targetId = media.id
+    fetchEpisodeOffset(targetId, controller.signal).then(
+      (data) => {
+        if (!controller.signal.aborted && currentMedia.current === targetId) setEpisodeOffset(data)
+      },
+      () => {},
+    )
+    return () => controller.abort()
+  }, [media.id, inline, dialogOpen])
 
   /**
    * 认定 cluster 就是这部作品。只发请求、不碰界面状态（调用方核对过请求版本再改界面）。
@@ -182,7 +204,7 @@ export function MediaPlayButton({ media, onOpenChange = () => {}, inline = false
       if (chosen.length > 0) {
         setSelectedKeys(keys)
         setVia(found.via === 'legacy' && cluster?.association ? 'manual' : found.via)
-        const merged = mergeSeries(chosen)
+        const merged = mergeSeries(chosen, { total: media.episodes, offset: episodeOffsetRef.current })
         const next = nextLibraryEpisode(merged.cluster)
         setResume(!!next?.progress?.positionSec && !next.progress.completed)
         // 自动认出的不算用户确认过：只代选，不自动播放。看的是下一集【所在的分组】认定过没有 ——
@@ -205,7 +227,7 @@ export function MediaPlayButton({ media, onOpenChange = () => {}, inline = false
   }, [inline, media.id])
 
   const chosen = useMemo(() => selectedKeys.map(key => library?.clusters.find(c => c.clusterKey === key)).filter((c): c is LibraryCluster => c !== undefined), [library, selectedKeys])
-  const merged = useMemo(() => (chosen.length > 0 ? mergeSeries(chosen) : undefined), [chosen])
+  const merged = useMemo(() => (chosen.length > 0 ? mergeSeries(chosen, { total: media.episodes, offset: episodeOffset }) : undefined), [chosen, media.episodes, episodeOffset])
   const selected = merged?.cluster
   /** 播放某个文件时要认定的是它所在的分组（合并显示时不一定是第一个） */
   const ownerOf = (item: LibraryItem) => merged?.owner.get(item.fileId) ?? chosen[0]!
@@ -258,13 +280,14 @@ export function MediaPlayButton({ media, onOpenChange = () => {}, inline = false
     {!inline && <button type="button" className="discover-card-play" ref={trigger} aria-label={`${resume ? '继续观看' : '播放'} ${media.title}`}
       onClick={() => {
         if (playing.current) return
+        setDialogOpen(true)
         dialog.current?.showModal()
         onOpenChange(true)
         setQuery(media.title)
         void load(true)
       }}><Icon name="play" size={24} style={{ fill: 'currentColor', strokeWidth: 0 }} />{resume ? '继续观看' : '播放'}</button>}
     <PlaybackSurface inline={inline} className="media-play-dialog" ref={dialog} aria-labelledby={inline ? undefined : headingId}
-      onClose={() => { requestVersion.current++; setPending(null); trigger.current?.focus(); onOpenChange(false) }}
+      onClose={() => { requestVersion.current++; setDialogOpen(false); setPending(null); trigger.current?.focus(); onOpenChange(false) }}
       onClick={event => { if (event.target === dialog.current) dialog.current.close() }}>
       <div className="media-play-body">
         {!inline && <button type="button" className="icon-button media-play-close" aria-label="关闭播放选集" onClick={() => dialog.current?.close()}><Icon name="close" /></button>}

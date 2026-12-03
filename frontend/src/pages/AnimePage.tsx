@@ -1,5 +1,5 @@
 import { Link, useParams } from '@tanstack/react-router'
-import { useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../components/ui/Icon'
 import { AssociationPanel } from '../components/library/AssociationPanel'
 import { EpisodeList } from '../components/library/EpisodeList'
@@ -13,8 +13,10 @@ import { usePlayerStatus } from '../hooks/usePlayerStatus'
 import { clusterDisplayTitle } from '../lib/associations'
 import { inFlight } from '../lib/busy'
 import { playFile } from '../lib/endpoints'
+import { fetchEpisodeOffset } from '../lib/episodeOffset'
+import type { EpisodeOffset } from '../lib/episodeOffset'
 import { errorText } from '../lib/format'
-import { clusterWork } from '../lib/librarySeries'
+import { clusterWork, remapClusterEpisodes } from '../lib/librarySeries'
 import { posterToneStyle } from '../lib/posterTones'
 import { mono } from '../theme'
 import '../components/library/library.css'
@@ -34,6 +36,31 @@ export function AnimePage() {
   const [pickRequest, setPickRequest] = useState(0)
   const [pendingFileId, setPendingFileId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [episodeOffset, setEpisodeOffset] = useState<EpisodeOffset | undefined>(undefined)
+
+  const rawCluster = library.state.phase === 'ready'
+    ? library.state.data.clusters.find((c) => c.clusterKey === clusterKey)
+    : undefined
+  const work = rawCluster ? clusterWork(rawCluster) : undefined
+  const workAnilistId = work?.anilistId
+
+  useEffect(() => {
+    setEpisodeOffset(undefined)
+    if (workAnilistId === undefined) return
+    const controller = new AbortController()
+    fetchEpisodeOffset(workAnilistId, controller.signal).then(
+      (data) => {
+        if (!controller.signal.aborted) setEpisodeOffset(data)
+      },
+      () => {},
+    )
+    return () => controller.abort()
+  }, [workAnilistId])
+
+  const cluster = useMemo(
+    () => (rawCluster ? remapClusterEpisodes(rawCluster, undefined, episodeOffset) : undefined),
+    [rawCluster, episodeOffset],
+  )
 
   async function handlePlay(fileId: string): Promise<void> {
     if (pendingFileId !== null) return
@@ -69,7 +96,6 @@ export function AnimePage() {
     )
   }
 
-  const cluster = library.state.data.clusters.find((c) => c.clusterKey === clusterKey)
   if (cluster === undefined) {
     return (
       <main className="lib-shell">
@@ -85,7 +111,6 @@ export function AnimePage() {
   const playing = player.status?.playing === true ? player.status : null
   const next = nextLibraryEpisode(cluster)
   const title = clusterDisplayTitle(cluster)
-  const work = clusterWork(cluster)
   // 没认出：没认定过、也没自动认出（标为「不是目录里的作品」的算认过）
   const unrecognized = cluster.association === undefined && cluster.matched === undefined
   const tones = posterToneStyle(cluster.posterTones)

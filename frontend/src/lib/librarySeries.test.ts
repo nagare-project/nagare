@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LibraryCluster, LibraryItem } from './endpoints'
-import { clusterWork, groupSeries, localEpisodeCount, mergeSeries, seriesProgress, versionLabel } from './librarySeries'
+import { clusterWork, groupSeries, localEpisodeCount, mergeSeries, remapClusterEpisodes, seriesProgress, versionLabel } from './librarySeries'
 
 const item = (fileId: string, episode: number | null, extra: Partial<LibraryItem> = {}): LibraryItem => ({
   fileId, fileName: `${fileId}.mkv`, episode, kind: 'main', resolution: '1080p', sizeBytes: 1, progress: null, ...extra,
@@ -112,6 +112,39 @@ describe('mergeSeries', () => {
     const merged = mergeSeries([cluster('a', [item('same', 1)]), cluster('b', [item('same', 1)])])
     expect(merged.cluster.groups[0]!.items.map(i => i.fileId)).toEqual(['same'])
     expect(merged.versions.size).toBe(0)
+  })
+
+  it('按分组应用集号偏移：单分组与跨版本都能对齐作品集号，特典与原文件 ID 不变', () => {
+    const off = { known: true, offset: 14, ruleOffsets: [14] }
+    const s2 = cluster('s2', [
+      item('k15', 15, { group: 'SweetSub' }),
+      item('k16', 16, { group: 'SweetSub' }),
+      item('k17', 17, { group: 'SweetSub' }),
+      item('sp16', 16, { kind: 'special' }),
+    ])
+    const remapped = remapClusterEpisodes(s2, 13, off)
+    expect(remapped.groups[0]!.items.map(i => [i.fileId, i.episode])).toEqual([
+      ['k15', 1], ['k16', 2], ['k17', 3], ['sp16', 16],
+    ])
+    // 不修改原对象
+    expect(s2.groups[0]!.items[0]!.episode).toBe(15)
+
+    // 单分组 mergeSeries 也应用偏移，且 owner 保留原始分组
+    const single = mergeSeries([s2], { total: 13, offset: off })
+    expect(single.cluster.groups[0]!.items.map(i => [i.fileId, i.episode])).toEqual([
+      ['k15', 1], ['k16', 2], ['k17', 3], ['sp16', 16],
+    ])
+    expect(single.owner.get('k16')).toBe(s2)
+
+    // 双分组：S02E01（集号 1）与 SweetSub（集号 15..17）合并后，第 1 集归为同一集的两个版本
+    const nf = cluster('nf', [item('nf1', 1, { group: 'ToonsHub' })], { season: 2 })
+    const merged = mergeSeries([nf, s2], { total: 13, offset: off })
+    expect(merged.cluster.groups[0]!.items.map(i => [i.fileId, i.episode])).toEqual([
+      ['k15', 1], ['k16', 2], ['k17', 3],
+    ])
+    expect(merged.versions.get('k15')?.map(v => v.item.fileId)).toEqual(['nf1'])
+    expect(merged.owner.get('nf1')).toBe(nf)
+    expect(merged.owner.get('k16')).toBe(s2)
   })
 })
 
