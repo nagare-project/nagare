@@ -72,12 +72,12 @@ export default function MagnetFansubStrip({ cells, selected, pending, onPick }: 
               className={s.cell}
               data-card={cell.key === null ? undefined : ''}
               aria-pressed={cell.key === selected}
-              aria-label={pending ? name : `${name}，${cell.count} 条`}
               title={name}
               onClick={() => onPick(cell.key)}
             >
               <b>{name}</b>
               <span aria-hidden="true">{count}</span>
+              {!pending ? <span className={s.srOnly}> {cell.count} 条</span> : null}
             </button>
           )
         })}

@@ -48,8 +48,6 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
   drawer?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const panelRef = useRef<HTMLDivElement>(null)
-  const scrimRef = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const downOnBackdrop = useRef(false)
   const headingId = useId()
@@ -229,7 +227,7 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
     dialog.current?.showModal()
     setOpenState(true)
     onOpenChange?.(true)
-    panelRef.current?.focus({ preventScroll: true })
+    dialog.current?.focus({ preventScroll: true })
     if (local.phase === 'idle') {
       void findReleases(defaultSearchTerm, true)
     } else if (pluginInterrupted.current && local.phase === 'ready') {
@@ -305,21 +303,11 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
   }
 
   const handleDialogPointerDown = (event: ReactPointerEvent<HTMLDialogElement>) => {
-    if (event.target === scrimRef.current) {
-      downOnBackdrop.current = true
-      return
-    }
-    if (dialog.current && isBackdropEvent(dialog.current, event)) {
-      downOnBackdrop.current = true
-      return
-    }
-    downOnBackdrop.current = false
+    downOnBackdrop.current = dialog.current !== null && isBackdropEvent(dialog.current, event)
   }
 
   const handleDialogClick = (event: ReactMouseEvent<HTMLDialogElement>) => {
-    const onScrim = event.target === scrimRef.current
-    const onDialogBackdrop = dialog.current !== null && isBackdropEvent(dialog.current, event)
-    if (downOnBackdrop.current && (onScrim || onDialogBackdrop)) {
+    if (downOnBackdrop.current && dialog.current && isBackdropEvent(dialog.current, event)) {
       close()
     }
     downOnBackdrop.current = false
@@ -363,9 +351,7 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
   if (inline) {
     return (
       <div className={s.root} data-inline="true" style={toneStyle}>
-        <div ref={panelRef} className={s.panel}>
-          {resultsView}
-        </div>
+        {resultsView}
       </div>
     )
   }
@@ -400,6 +386,7 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
         ref={dialog}
         className={s.root}
         style={toneStyle}
+        tabIndex={-1}
         aria-labelledby={`${kickerId} ${headingId}`}
         onKeyDown={handleDialogKeyDown}
         onCancel={(event) => {
@@ -423,18 +410,8 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
         onPointerDown={handleDialogPointerDown}
         onClick={handleDialogClick}
       >
-        <div ref={scrimRef} className={s.scrim} aria-hidden="true" />
-        <div
-          ref={panelRef}
-          className={s.panel}
-          tabIndex={-1}
-          onPointerDown={() => {
-            downOnBackdrop.current = false
-          }}
-        >
-          <div className={s.grab} aria-hidden="true" />
-          {resultsView}
-        </div>
+        <div className={s.grab} aria-hidden="true" />
+        {resultsView}
       </dialog>
     </>
   )
