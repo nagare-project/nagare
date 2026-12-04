@@ -12,7 +12,6 @@ import { ScanDrops } from '../components/library/ScanDrops'
 import { SyncAlert } from '../components/library/SyncAlert'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
 import { useLibrary } from '../hooks/useLibrary'
-import { useAutoRescan } from '../hooks/useAutoRescan'
 import { usePlayerStatus } from '../hooks/usePlayerStatus'
 import { useSettings } from '../hooks/useSettings'
 import { pausePlayer, playFile, stopPlayer } from '../lib/endpoints'
@@ -42,8 +41,8 @@ const INSTALL_MPV_LINK = { to: '/settings', label: '去设置安装 mpv →' } a
  * 这里只负责把 401 转成「走启动链接重新进入」的提示。
  */
 export function LibraryPage() {
-  // 只有媒体库页显示识别进度：识别期间定时刷新，封面一张张出来
-  const library = useLibrary({ watchIdentify: true })
+  // 只有媒体库页显示识别进度并启用可见态自动重扫：识别期间定时刷新，外部下载的新文件也会按节流自动出现
+  const library = useLibrary({ watchIdentify: true, autoRescan: true })
   const settings = useSettings()
   const player = usePlayerStatus()
 
@@ -51,12 +50,6 @@ export function LibraryPage() {
   const [pendingFileId, setPendingFileId] = useState<string | null>(null)
   const [rescanBusy, setRescanBusy] = useState(false)
   const [playerBusy, setPlayerBusy] = useState(false)
-
-  // 回到这一页时距上次扫描已久就静默重扫（新下载的集自动出现）；失败才说话
-  useAutoRescan(library.state, library.rescan, (err) => {
-    console.error('自动重新扫描失败', err)
-    setNotice({ tone: 'err', text: errorText(err, '自动重新扫描失败') })
-  })
 
   async function handlePlay(fileId: string): Promise<void> {
     if (pendingFileId !== null) return
@@ -232,7 +225,9 @@ function IdentifyLine({ state }: { state: LibraryState }) {
     ? identify.total > 0
       ? `正在识别作品 ${identify.done}/${identify.total}：认出来的会显示封面和作品名，同一部番的多个版本归到一起`
       : '正在识别作品…'
-    : `作品识别暂停：${identify.error ?? ''}`
+    : identify.waiting && !identify.error
+      ? '检测到刚写入的文件，稍候自动识别作品…'
+      : `作品识别暂停：${identify.error ?? ''}`
   return (
     <p className="result result--dim lib-status lib-identify" style={mono}>
       {text}

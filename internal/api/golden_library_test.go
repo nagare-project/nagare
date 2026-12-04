@@ -25,6 +25,13 @@ func libraryGoldenCases() []goldenCase {
 			env := newGoldenLibrary(t)
 			return env.call(t, http.StatusOK, http.MethodGet, "/api/library", "")
 		}},
+		{"library-waiting", func(t *testing.T) []byte {
+			env := newGoldenLibrary(t)
+			env.lib.SetIdentify(nil, func() IdentifyStatus {
+				return IdentifyStatus{Waiting: true}
+			})
+			return env.call(t, http.StatusOK, http.MethodGet, "/api/library", "")
+		}},
 		{"library-folder-add", func(t *testing.T) []byte {
 			env := newGoldenEnv(t, goldenOptions{})
 			root := filepath.Join(t.TempDir(), "anime")

@@ -166,8 +166,8 @@ type LibraryView struct {
 	// ContinueWatching 按最近观看倒序，最多 continueLimit 条。
 	ContinueWatching []ViewContinue `json:"continueWatching"`
 	ScannedAt        *int64         `json:"scannedAt"`
-	// Identify 是后台作品识别的进度：正在识别或上一轮被打断时才有，其余时候省略。
-	// 界面据此显示「正在识别作品」并在识别期间定时刷新（封面一张张出来）。
+	// Identify 是后台作品识别的进度：正在识别、等待刚写入文件静默期或上一轮被打断时才有，其余时候省略。
+	// 界面据此显示识别状态并在识别或等待期间定时刷新（封面一张张出来）。
 	Identify *IdentifyStatus `json:"identify,omitempty"`
 }
 
@@ -515,7 +515,7 @@ func (s *LibraryService) viewLocked() (LibraryView, PosterToneSource) {
 		view.Clusters = append(view.Clusters, vc)
 	}
 	view.ContinueWatching = s.continueWatching(resolved, prefix, progress, bindings, assocs)
-	if identify.Running || identify.Error != "" {
+	if identify.Running || identify.Waiting || identify.Error != "" {
 		view.Identify = &identify
 	}
 	return view, tones

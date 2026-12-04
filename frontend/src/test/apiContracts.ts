@@ -53,7 +53,7 @@ const continueItem = exact<ContinueItem>()(obj(
   { fileId: str, title: str, episode: nullable(int), episodeCount: int, positionSec: num, durationSec: num, updatedAt: int },
   { episodeTitle: str, cover: str, posterTones: nullable(posterTones) },
 ))
-const identify = exact<LibraryIdentify>()(obj({ running: bool, done: int, total: int }, { error: str }))
+const identify = exact<LibraryIdentify>()(obj({ running: bool, done: int, total: int }, { error: str, waiting: bool }))
 export const libraryData = exact<LibraryData>()(obj(
   { folders: arr(folder), clusters: arr(cluster), continueWatching: arr(continueItem), scannedAt: nullable(int) },
   { identify },

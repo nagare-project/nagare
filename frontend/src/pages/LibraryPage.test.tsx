@@ -11,7 +11,7 @@ import { mount } from '../test/harness'
 import { accessibleName, getAllByRole, getAllByText, getByRole, getByText, queryByRole, queryByText } from '../test/queries'
 import { installLocalStorage } from '../test/storage'
 import { SKIP_FOLDERS_KEY } from '../components/library/onboardingSkip'
-import { AUTO_RESCAN_AFTER_MS, resetAutoRescanForTest } from '../hooks/useAutoRescan'
+import { AUTO_RESCAN_MIN_INTERVAL_MS, resetAutoRescanForTest } from '../hooks/useLibrary'
 
 const LIBRARY: LibraryData = {
   continueWatching: [],
@@ -274,6 +274,26 @@ describe('LibraryPage（整页冒烟）', () => {
     await unmount()
   })
 
+  it('静默等待期（waiting）显示等待识别文案，不误报「作品识别暂停」', async () => {
+    const library = { ...structuredClone(LIBRARY), identify: { running: false, done: 0, total: 0, waiting: true } }
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    const identify = getByText(container, '检测到刚写入的文件，稍候自动识别作品…')
+    expect(identify.closest('[aria-live], [role="status"]')).toBeNull()
+    expect(container.textContent).not.toContain('作品识别暂停')
+    await unmount()
+  })
+
+  it('识别因错误暂停时仍显示「作品识别暂停」与原因', async () => {
+    const library = { ...structuredClone(LIBRARY), identify: { running: false, done: 0, total: 0, error: 'animego 暂时连不上' } }
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    expect(getByText(container, '作品识别暂停：animego 暂时连不上')).toBeDefined()
+    await unmount()
+  })
+
   it('后台还在认作品：没认出的先以灰色占位留在网格里，说「认作品中…」，不收进折叠的那一节', async () => {
     const library = { ...structuredClone(LIBRARY), identify: { running: true, done: 0, total: 1 } }
     stubFetch(SETTINGS, library)
@@ -320,7 +340,7 @@ describe('LibraryPage（整页冒烟）', () => {
   })
 
   it('距上次扫描已久时，打开媒体库页会静默重扫一次', async () => {
-    const library = { ...structuredClone(LIBRARY), scannedAt: Date.now() - AUTO_RESCAN_AFTER_MS - 1000 }
+    const library = { ...structuredClone(LIBRARY), scannedAt: Date.now() - AUTO_RESCAN_MIN_INTERVAL_MS - 1000 }
     const fetchMock = stubFetch(SETTINGS, library)
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url

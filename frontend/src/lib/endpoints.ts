@@ -142,13 +142,15 @@ export interface ContinueItem {
   posterTones?: PosterTones | null
 }
 
-/** 后台作品识别的进度：正在识别（或重扫后已排上队）、或上一轮暂停时才有 */
+/** 后台作品识别的进度：正在识别（或重扫后已排上队）、处于静默等待期、或上一轮暂停时才有 */
 export interface LibraryIdentify {
   running: boolean
   done: number
   total: number
   /** 上一轮因为 animego 不可用而暂停的原因（后端到点自动重试） */
   error?: string
+  /** 刚写入的文件还在 60 秒静默等待期，后端已定好时稍后自动识别 */
+  waiting?: boolean
 }
 
 /** GET /api/library 的 data 载荷 */

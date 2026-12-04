@@ -48,8 +48,12 @@ const (
 	// identifyRetry：问过的文件多久之后可以再问。上游的番剧库会更新，但不会天天变。
 	identifyRetry = 7 * 24 * time.Hour
 	// identifyQuiet：最近这么久内还在被写入的文件先不读。BT 客户端乱序写入，下载中的文件
-	// 首 16MB 可能还是空洞，算出来的指纹是错的（animego 网页端的 QUIET_PERIOD 同理）。
-	identifyQuiet = 2 * time.Minute
+	// 首 16MB 可能还是空洞，算出来的指纹是错的（与 animego 网页端的 QUIET_PERIOD_MS 一致）。
+	identifyQuiet = 60 * time.Second
+	// identifyFutureSkew：容忍文件修改时间落在未来多久以内仍按「刚写入」保护。
+	// NAS/SMB 服务器时钟略快一两分钟时，写入中的文件也会带轻微未来的 mtime；再往未来则
+	// 视作异常时间戳（如 exFAT 时区、复制保留的错误时间），直接放行以免永远卡住。
+	identifyFutureSkew = 2 * time.Minute
 	// identifyPerCluster：一个分组在 identifyRetry 之内最多问几个文件。代表集没认出来时
 	// 换一集再试一次就够了，再多就是在为一个上游没有的冷门番反复读盘。
 	identifyPerCluster = 2
@@ -78,6 +82,8 @@ type IdentifyStatus struct {
 	Total int `json:"total"`
 	// Error 是上一轮因为 animego 不可用而暂停时给用户看的原因；到点会自动重试，跑完就清掉。
 	Error string `json:"error,omitempty"`
+	// Waiting：有刚写入的文件仍在静默期内，后台已定时等待静默期结束后自动识别。
+	Waiting bool `json:"waiting,omitempty"`
 }
 
 // identifyJob 是一个要识别的作品分组。
@@ -196,7 +202,7 @@ func (id *Identifier) pass(ctx context.Context) time.Duration {
 	}
 	jobs, wait := id.lib.identifyJobs(id.st.Snapshot(), id.deferred, now)
 	if len(jobs) == 0 {
-		id.finish(IdentifyStatus{}, time.Time{})
+		id.finish(IdentifyStatus{Waiting: wait > 0}, time.Time{})
 		return wait
 	}
 
@@ -217,7 +223,7 @@ func (id *Identifier) pass(ctx context.Context) time.Duration {
 	}
 	log.Printf("library: 作品识别完成：%d 个分组，认出 %d 个，问过没认出 %d 个文件，暂缓 %d 个文件",
 		len(jobs), tally.identified, tally.missed, tally.deferred)
-	id.finish(IdentifyStatus{}, time.Time{})
+	id.finish(IdentifyStatus{Waiting: wait > 0}, time.Time{})
 	return wait
 }
 
@@ -613,11 +619,12 @@ func identifyCandidates(items []library.Item, snap store.Data, deferred map[stri
 	return numbered, soonest
 }
 
-// settled：文件的修改时间已经过去 identifyQuiet 了。修改时间在未来（exFAT 时区、时钟漂移）
-// 的文件当作静置已久 —— 否则它要等到那个未来时刻才会被识别。
+// settled：文件的修改时间已经过去 identifyQuiet，或者超出未来偏移容忍上限（identifyFutureSkew）。
+// NAS/SMB 时钟略快（几分钟内的未来 mtime）仍受静默期保护，避免边写边读；更远未来的
+// 修改时间（exFAT 时区、下载工具保留的错误时间戳）视作静置已久，以免一直卡在等待里。
 func settled(mtime, now time.Time) bool {
 	age := now.Sub(mtime)
-	return age < 0 || age >= identifyQuiet
+	return age >= identifyQuiet || age <= -identifyFutureSkew
 }
 
 // itemEpisode 取文件的集号；认不出来返回 0（与播放器的取法一致）。
