@@ -4,6 +4,7 @@ import { Icon } from '../ui/Icon'
 import { formatEpisode } from '../../lib/format'
 import { posterToneStyle } from '../../lib/posterTones'
 import type { ContinueItem } from '../../lib/endpoints'
+import './continue-stage.css'
 
 /** 继续观看最多几条（DESIGN.md「媒体库 ①」）：再多就成了第二个媒体库 */
 export const MAX_CONTINUE = 3
@@ -16,22 +17,42 @@ interface Props {
 }
 
 /**
- * 媒体库顶上的「继续观看」：最多三条，16:9 缩略图 + --accent 进度条 +「第 N 集 · 还剩 M 分钟」。
+ * 媒体库顶上的「继续观看」非对称影院舞台（Proposal A）：最多三条。
+ * 1 条时为单张宽幅主卡；2–3 条时左侧为大图主卡（1.9fr），右侧竖排堆叠其余条目（1fr）。
  *
- * 素材只有竖版海报（匹配接口不给横幅，也没有分集缩略图），所以缩略图是把海报按 16:9 裁切 ——
- * object-position 偏上，海报的构图重心通常在上半部分，居中裁会把脸切掉。
+ * 素材只有竖版海报（匹配接口不给横幅，也没有分集缩略图），所以封面按横向裁切 ——
+ * object-position 偏上（center 25%），海报的构图重心通常在上半部分，居中裁会把脸切掉。
  * 封面缺失是常态（只有匹配过的条目才有图）：所有用到图的地方都有无图版式。
  */
 export function ContinueSection({ items, onPlay, activeFileId, pendingFileId }: Props) {
   if (items.length === 0) return null
+  const visible = items.slice(0, MAX_CONTINUE)
+  const [hero, ...rest] = visible
   return (
     <section className="cont" aria-labelledby="continue-heading">
       <h2 id="continue-heading" className="lib-section-title">继续观看</h2>
-      <ul className="cont-row">
-        {items.slice(0, MAX_CONTINUE).map((item) => (
-          <ContinueCard key={item.fileId} item={item} onPlay={onPlay} isActive={item.fileId === activeFileId} isPending={item.fileId === pendingFileId} />
-        ))}
-      </ul>
+      <div className={rest.length === 0 ? 'cont-stage cont-stage--single' : 'cont-stage'}>
+        <HeroCard
+          key={hero.fileId}
+          item={hero}
+          onPlay={onPlay}
+          isActive={hero.fileId === activeFileId}
+          isPending={hero.fileId === pendingFileId}
+        />
+        {rest.length > 0 && (
+          <div className="cont-stack">
+            {rest.map((item) => (
+              <SubCard
+                key={item.fileId}
+                item={item}
+                onPlay={onPlay}
+                isActive={item.fileId === activeFileId}
+                isPending={item.fileId === pendingFileId}
+              />
+            ))}
+          </div>
+        )}
+      </div>
     </section>
   )
 }
@@ -43,38 +64,97 @@ interface CardProps {
   isPending: boolean
 }
 
-/** 「第 2 集 · 还剩 14 分钟」：没有集号就只说还剩多久，时长未知就只说第几集 */
+/** 「第 02 集 · 还剩 14 分钟」：没有集号就只说还剩多久，时长未知就只说第几集 */
 export function continueMeta(item: ContinueItem): string {
   const episode = item.episode !== null ? `第 ${formatEpisode(item.episode)} 集` : null
   const left = item.durationSec > 0 ? Math.max(1, Math.round((item.durationSec - item.positionSec) / 60)) : null
   return [episode, left !== null ? `还剩 ${left} 分钟` : null].filter(Boolean).join(' · ')
 }
 
-function ContinueCard({ item, onPlay, isActive, isPending }: CardProps) {
-  const [failed, setFailed] = useState(false)
-  const pct = item.durationSec > 0 ? Math.min(100, (item.positionSec / item.durationSec) * 100) : 0
+/** 主舞台卡片元信息：「第 02 集 · 分集标题 · 还剩 14 分钟」 */
+function heroMeta(item: ContinueItem): string {
+  const episode = item.episode !== null ? `第 ${formatEpisode(item.episode)} 集` : null
+  const left = item.durationSec > 0 ? Math.max(1, Math.round((item.durationSec - item.positionSec) / 60)) : null
+  return [episode, item.episodeTitle || null, left !== null ? `还剩 ${left} 分钟` : null].filter(Boolean).join(' · ')
+}
+
+function progressPct(item: ContinueItem): number {
+  return item.durationSec > 0 ? Math.min(100, (item.positionSec / item.durationSec) * 100) : 0
+}
+
+function StageCover({ cover, blankClassName }: { cover?: string; blankClassName: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
+  if (cover !== undefined && failedUrl !== cover) {
+    return <img src={cover} alt="" onError={() => setFailedUrl(cover)} />
+  }
+  return <span className={blankClassName} aria-hidden="true">流</span>
+}
+
+function HeroCard({ item, onPlay, isActive, isPending }: CardProps) {
+  const pct = progressPct(item)
+  const meta = heroMeta(item)
+  return (
+    <button
+      type="button"
+      className={isActive ? 'cont-hero cont-hero--active' : 'cont-hero'}
+      style={posterToneStyle(item.posterTones)}
+      {...inFlight(isPending, () => onPlay(item.fileId))}
+    >
+      <StageCover cover={item.cover} blankClassName="cont-hero-blank" />
+      <span className="cont-hero-scrim" aria-hidden="true" />
+      <span className="cont-hero-body">
+        <span className="cont-hero-text">
+          <span className="visually-hidden">继续播放 </span>
+          <span className="cont-hero-title">{item.title}</span>
+          {(meta || isActive) && (
+            <span className="cont-hero-meta">
+              {meta ? ` ${meta}` : null}
+              {isActive && <span className="cont-stage-state">（正在播放）</span>}
+            </span>
+          )}
+        </span>
+        <span className="cont-hero-cta" aria-hidden="true">
+          <Icon name="play" size={14} style={{ fill: 'currentColor', strokeWidth: 0 }} />
+          {isActive ? '正在播放' : '继续播放'}
+        </span>
+      </span>
+      <span className="cont-progress" aria-hidden="true">
+        <span className="cont-progress-fill" style={{ width: `${pct}%` }} />
+      </span>
+    </button>
+  )
+}
+
+function SubCard({ item, onPlay, isActive, isPending }: CardProps) {
+  const pct = progressPct(item)
   const meta = continueMeta(item)
   return (
-    <li className={isActive ? 'cont-card cont-card--active' : 'cont-card'} style={posterToneStyle(item.posterTones)}>
-      <button type="button" className="cont-card-hit" {...inFlight(isPending, () => onPlay(item.fileId))}>
-        <span className="cont-thumb">
-          {item.cover !== undefined && !failed ? (
-            <img src={item.cover} alt="" onError={() => setFailed(true)} />
-          ) : (
-            <span className="cont-thumb-blank" aria-hidden="true">流</span>
-          )}
-          <span className="cont-play" aria-hidden="true"><Icon name="play" size={22} /></span>
-          {/* 进度条压在图的下缘：与卡片内容不争空间，又一眼看得出看到哪了 */}
-          <span className="cont-bar" aria-hidden="true"><span className="cont-bar-fill" style={{ width: `${pct}%` }} /></span>
-        </span>
-        <span className="cont-card-text">
+    <button
+      type="button"
+      className={isActive ? 'cont-sub cont-sub--active' : 'cont-sub'}
+      style={posterToneStyle(item.posterTones)}
+      {...inFlight(isPending, () => onPlay(item.fileId))}
+    >
+      <StageCover cover={item.cover} blankClassName="cont-sub-blank" />
+      <span className="cont-sub-scrim" aria-hidden="true" />
+      <span className="cont-sub-body">
+        <span className="cont-sub-text">
           <span className="visually-hidden">继续播放 </span>
-          <span className="cont-card-title">{item.title}</span>{' '}
-          <span className="cont-card-meta">{meta}</span>
-          {item.episodeTitle !== undefined && <>{' '}<span className="cont-card-episode">{item.episodeTitle}</span></>}
-          {isActive && <span className="cont-card-state">（正在播放）</span>}
+          <span className="cont-sub-title">{item.title}</span>
+          {(meta || isActive) && (
+            <span className="cont-sub-meta">
+              {meta ? ` ${meta}` : null}
+              {isActive && <span className="cont-stage-state">（正在播放）</span>}
+            </span>
+          )}
         </span>
-      </button>
-    </li>
+        <span className="cont-sub-play" aria-hidden="true">
+          <Icon name="play" size={13} style={{ fill: 'currentColor', strokeWidth: 0 }} />
+        </span>
+      </span>
+      <span className="cont-progress" aria-hidden="true">
+        <span className="cont-progress-fill" style={{ width: `${pct}%` }} />
+      </span>
+    </button>
   )
 }

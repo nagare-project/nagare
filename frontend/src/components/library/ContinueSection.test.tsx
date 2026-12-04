@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ContinueItem, PosterTones } from '../../lib/endpoints'
 import { mount } from '../../test/harness'
 import { getAllByRole, getByRole, getByText, queryByRole } from '../../test/queries'
-import { ContinueSection, continueMeta } from './ContinueSection'
+import { ContinueSection, MAX_CONTINUE, continueMeta } from './ContinueSection'
 
 const ITEM: ContinueItem = {
   fileId: 'f1',
@@ -18,9 +18,33 @@ const ITEM: ContinueItem = {
   updatedAt: 1_788_000_000_000,
 }
 
+const ITEM_2: ContinueItem = {
+  fileId: 'f2',
+  title: '冰之城墙 第二季',
+  episodeTitle: '走走停停',
+  episode: 2,
+  episodeCount: 13,
+  cover: '/art/cap/f2',
+  positionSec: 448,
+  durationSec: 1400,
+  updatedAt: 1_788_000_000_100,
+}
+
+const ITEM_3: ContinueItem = {
+  fileId: 'f3',
+  title: '咒术回战 死灭回游 前篇',
+  episodeTitle: '东京第1结界',
+  episode: 7,
+  episodeCount: 12,
+  cover: '/art/cap/f3',
+  positionSec: 756,
+  durationSec: 1400,
+  updatedAt: 1_788_000_000_200,
+}
+
 const TONES: PosterTones = { hue: 30, tone: '#e0b49a', quiet: '#c29a82', mid: '#8a6450', low: '#2b1d15', onTone: '#120a06' }
 
-/** 卡片就是一个按钮，名字以「继续播放 作品名」开头 */
+/** 卡片本身就是按钮（无嵌套按钮），名字以「继续播放 作品名」开头 */
 const card = (container: HTMLElement, title = ITEM.title) => getByRole(container, 'button', { name: new RegExp(`^继续播放 ${title}`) })
 
 describe('ContinueSection', () => {
@@ -33,51 +57,76 @@ describe('ContinueSection', () => {
     await unmount()
   })
 
-  it('渲染区块标题、卡片与进度：名字说出作品、第几集、还剩多久', async () => {
+  it('1 条时渲染单卡主舞台（.cont-stage--single + .cont-hero），无右栏堆叠且不嵌套按钮', async () => {
     const { container, unmount } = await mount(
       <ContinueSection items={[ITEM]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
     )
     const section = getByRole(container, 'region', { name: '继续观看' })
     expect(getByRole(section, 'heading', { level: 2 }).textContent).toBe('继续观看')
-    // 1400 - 420 = 980 秒 ≈ 16 分钟
-    expect(getAllByRole(section, 'button').map((b) => b.textContent)).toEqual(['继续播放 葬送的芙莉莲 第 01 集 · 还剩 16 分钟 第1话 冒险的终点'])
-    // 进度条只是视觉（读屏念的是「还剩 16 分钟」）：420 / 1400 = 30%
-    const widths = [...card(container).querySelectorAll<HTMLElement>('[aria-hidden="true"] [style]')].map((el) => el.style.width).filter(Boolean)
+
+    const stage = section.querySelector('.cont-stage')
+    expect(stage?.classList.contains('cont-stage--single')).toBe(true)
+    expect(section.querySelector('.cont-stack')).toBeNull()
+    expect(section.querySelectorAll('.cont-hero')).toHaveLength(1)
+    expect(section.querySelectorAll('.cont-sub')).toHaveLength(0)
+
+    const hero = card(container)
+    expect(hero.classList.contains('cont-hero')).toBe(true)
+    expect(hero.querySelector('button')).toBeNull()
+    expect(hero.querySelector('.cont-hero-meta')?.textContent?.trim()).toBe('第 01 集 · 第1话 冒险的终点 · 还剩 16 分钟')
+    expect(hero.querySelector('.cont-hero-cta')?.textContent).toBe('继续播放')
+
+    // 进度条只是视觉：420 / 1400 = 30%
+    const widths = [...hero.querySelectorAll<HTMLElement>('[aria-hidden="true"] [style]')].map((el) => el.style.width).filter(Boolean)
     expect(widths).toEqual(['30%'])
     await unmount()
   })
 
-  it('最多三条（DESIGN.md「媒体库 ①」）', async () => {
-    const items = [1, 2, 3, 4].map((n) => ({ ...ITEM, fileId: `f${n}`, title: `作品 ${n}` }))
-    const { container, unmount } = await mount(
-      <ContinueSection items={items} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
-    )
-    expect(getAllByRole(container, 'button').map((b) => b.textContent?.startsWith('继续播放 作品 '))).toEqual([true, true, true])
-    expect(container.textContent).not.toContain('作品 4')
-    await unmount()
-  })
-
-  it('时长未知时只说第几集', () => {
-    expect(continueMeta({ ...ITEM, durationSec: 0 })).toBe('第 01 集')
-    expect(continueMeta({ ...ITEM, episode: null })).toBe('还剩 16 分钟')
-  })
-
-  it('点卡片回调 fileId', async () => {
+  it('2 条时渲染左主卡 + 右侧 1 张堆叠卡，点击分别回调对应 fileId', async () => {
     const onPlay = vi.fn()
     const { container, unmount } = await mount(
-      <ContinueSection items={[ITEM]} onPlay={onPlay} activeFileId={null} pendingFileId={null} />,
+      <ContinueSection items={[ITEM, ITEM_2]} onPlay={onPlay} activeFileId={null} pendingFileId={null} />,
     )
-    await act(async () => card(container).click())
-    expect(onPlay).toHaveBeenCalledWith('f1')
+    const stage = container.querySelector('.cont-stage')
+    expect(stage?.classList.contains('cont-stage--single')).toBe(false)
+    expect(container.querySelectorAll('.cont-hero')).toHaveLength(1)
+    expect(container.querySelectorAll('.cont-stack .cont-sub')).toHaveLength(1)
+
+    const sub = card(container, ITEM_2.title)
+    expect(sub.classList.contains('cont-sub')).toBe(true)
+    expect(sub.querySelector('.cont-sub-meta')?.textContent?.trim()).toBe('第 02 集 · 还剩 16 分钟')
+
+    await act(async () => card(container, ITEM.title).click())
+    await act(async () => sub.click())
+    expect(onPlay).toHaveBeenNthCalledWith(1, 'f1')
+    expect(onPlay).toHaveBeenNthCalledWith(2, 'f2')
     await unmount()
+  })
+
+  it('3 条时渲染左主卡 + 右侧 2 张堆叠卡，超过 MAX_CONTINUE 条截断', async () => {
+    expect(MAX_CONTINUE).toBe(3)
+    const fourth: ContinueItem = { ...ITEM, fileId: 'f4', title: '第 4 部作品' }
+    const { container, unmount } = await mount(
+      <ContinueSection items={[ITEM, ITEM_2, ITEM_3, fourth]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
+    )
+    expect(getAllByRole(container, 'button')).toHaveLength(3)
+    expect(container.querySelectorAll('.cont-hero')).toHaveLength(1)
+    expect(container.querySelectorAll('.cont-stack .cont-sub')).toHaveLength(2)
+    expect(container.textContent).not.toContain('第 4 部作品')
+    await unmount()
+  })
+
+  it('时长未知或集号缺失时 continueMeta 正常退化', () => {
+    expect(continueMeta({ ...ITEM, durationSec: 0 })).toBe('第 01 集')
+    expect(continueMeta({ ...ITEM, episode: null })).toBe('还剩 16 分钟')
   })
 
   it('请求在途时不可用（aria-disabled，焦点留在卡片上），防连点', async () => {
     const onPlay = vi.fn()
     const { container, unmount } = await mount(
-      <ContinueSection items={[ITEM]} onPlay={onPlay} activeFileId={null} pendingFileId="f1" />,
+      <ContinueSection items={[ITEM, ITEM_2]} onPlay={onPlay} activeFileId={null} pendingFileId="f2" />,
     )
-    const btn = card(container) as HTMLButtonElement
+    const btn = card(container, ITEM_2.title) as HTMLButtonElement
     expect(btn.getAttribute('aria-disabled')).toBe('true')
     expect(btn.disabled).toBe(false)
     await act(async () => btn.click())
@@ -85,40 +134,61 @@ describe('ContinueSection', () => {
     await unmount()
   })
 
-  it('正在播放的那条：名字里说出「正在播放」', async () => {
-    const { container, unmount } = await mount(
-      <ContinueSection items={[ITEM]} onPlay={vi.fn()} activeFileId="f1" pendingFileId={null} />,
+  it('正在播放的那条：主卡与副卡均标出「（正在播放）」，主卡 CTA 变为「正在播放」', async () => {
+    const heroActive = await mount(
+      <ContinueSection items={[ITEM, ITEM_2]} onPlay={vi.fn()} activeFileId="f1" pendingFileId={null} />,
     )
-    expect(card(container).textContent).toContain('（正在播放）')
-    await unmount()
+    const heroBtn = card(heroActive.container, ITEM.title)
+    expect(heroBtn.classList.contains('cont-hero--active')).toBe(true)
+    expect(heroBtn.textContent).toContain('（正在播放）')
+    expect(heroBtn.querySelector('.cont-hero-cta')?.textContent).toBe('正在播放')
+    await heroActive.unmount()
+
+    const subActive = await mount(
+      <ContinueSection items={[ITEM, ITEM_2]} onPlay={vi.fn()} activeFileId="f2" pendingFileId={null} />,
+    )
+    const subBtn = card(subActive.container, ITEM_2.title)
+    expect(subBtn.classList.contains('cont-sub--active')).toBe(true)
+    expect(subBtn.textContent).toContain('（正在播放）')
+    expect(card(subActive.container, ITEM.title).querySelector('.cont-hero-cta')?.textContent).toBe('继续播放')
+    await subActive.unmount()
   })
 
-  it('海报色写在卡片根元素自己身上（悬停描边用）；没有色阶时不写，落回中性值', async () => {
+  it('海报色写在卡片按钮自身上；没有色阶时不写，落回中性值', async () => {
     const toned = await mount(
       <ContinueSection items={[{ ...ITEM, posterTones: TONES }]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
     )
-    expect(card(toned.container).closest('li')!.style.getPropertyValue('--poster-tone-mid')).toBe('#8a6450')
+    expect(card(toned.container).style.getPropertyValue('--poster-tone')).toBe('#e0b49a')
+    expect(card(toned.container).style.getPropertyValue('--poster-tone-mid')).toBe('#8a6450')
     await toned.unmount()
+
     const plain = await mount(
       <ContinueSection items={[{ ...ITEM, posterTones: null }]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
     )
-    expect(card(plain.container).closest('li')!.getAttribute('style')).toBeNull()
+    expect(card(plain.container).getAttribute('style')).toBeNull()
     await plain.unmount()
   })
 
-  it('封面加载失败时退回无图版式，不留破图', async () => {
-    // 封面缺失/失败是常态：只有播放过的条目才匹配过、才有图。
+  it('封面加载失败时主卡与副卡均退回无图版式，不留破图', async () => {
     const { container, unmount } = await mount(
-      <ContinueSection items={[ITEM]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
+      <ContinueSection items={[ITEM, ITEM_2]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
     )
-    const img = card(container).querySelector('img')
-    expect(img?.getAttribute('src')).toBe('/art/cap/f1')
+    const heroBtn = card(container, ITEM.title)
+    const subBtn = card(container, ITEM_2.title)
+    const heroImg = heroBtn.querySelector('img')
+    const subImg = subBtn.querySelector('img')
+    expect(heroImg?.getAttribute('src')).toBe('/art/cap/f1')
+    expect(subImg?.getAttribute('src')).toBe('/art/cap/f2')
+
     await act(async () => {
-      img?.dispatchEvent(new Event('error'))
+      heroImg?.dispatchEvent(new Event('error'))
+      subImg?.dispatchEvent(new Event('error'))
     })
-    expect(card(container).querySelector('img')).toBeNull()
-    // 无图版式：一个装饰用的「流」字（读屏不念）
-    expect(getByText(card(container), '流', { hidden: true }).getAttribute('aria-hidden')).toBe('true')
+
+    expect(heroBtn.querySelector('img')).toBeNull()
+    expect(subBtn.querySelector('img')).toBeNull()
+    expect(getByText(heroBtn, '流', { hidden: true }).getAttribute('aria-hidden')).toBe('true')
+    expect(getByText(subBtn, '流', { hidden: true }).getAttribute('aria-hidden')).toBe('true')
     await unmount()
   })
 

@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { ContinueSection } from '../components/library/ContinueSection'
 import { LibraryCollection } from '../components/library/LibraryCollection'
+import { QuickPlaySheet } from '../components/library/QuickPlaySheet'
 import { Icon } from '../components/ui/Icon'
 import { AddFolderForm } from '../components/library/AddFolderForm'
 import { FolderErrors } from '../components/library/FolderErrors'
@@ -21,6 +22,7 @@ import type { Platform } from '../lib/endpoints'
 import type { SettingsState } from '../hooks/useSettings'
 import { inFlight } from '../lib/busy'
 import { errorText, formatClock } from '../lib/format'
+import { groupSeries } from '../lib/librarySeries'
 import { mono } from '../theme'
 import '../components/library/library.css'
 import '../components/library/library-page.css'
@@ -152,7 +154,7 @@ export function LibraryPage() {
         <MpvChip state={settings.state} />
         <span className="page-head-spacer" />
         <div className="page-head-actions">
-          <Link to="/settings" hash="folders" className="icon-button" aria-label="管理文件夹" title="管理文件夹"><Icon name="folder" /></Link>
+          <Link to="/settings" hash="folders" className="btn btn--sm" aria-label="管理文件夹" title="管理文件夹"><Icon name="folder" size={16} />管理文件夹</Link>
           {!noFolders && (
             <button
               type="button"
@@ -197,7 +199,7 @@ export function LibraryPage() {
         onRetry={() => void library.reload()}
         onAdd={library.addFolder}
         onReloadSettings={settings.reload}
-        onPlay={(fileId) => void handlePlay(fileId)}
+        onPlay={handlePlay}
         activeFileId={playing?.fileId ?? null}
         pendingFileId={pendingFileId}
       />
@@ -280,7 +282,7 @@ interface LibraryBodyProps {
   onAdd: ReturnType<typeof useLibrary>['addFolder']
   /** 引导屏里重新检测 mpv 之后刷新设置 */
   onReloadSettings: () => Promise<void>
-  onPlay: (fileId: string) => void
+  onPlay: (fileId: string) => Promise<void>
   activeFileId: string | null
   pendingFileId: string | null
 }
@@ -325,6 +327,13 @@ function LibraryBody({
   pendingFileId,
 }: LibraryBodyProps) {
   const [skipFolders, setSkipFolders] = useState(readSkipFolders)
+  const [quickPlayKey, setQuickPlayKey] = useState<string | null>(null)
+  const quickPlayOpener = useRef<HTMLElement | null>(null)
+
+  const quickPlaySeries = useMemo(() => {
+    if (quickPlayKey === null || state.phase !== 'ready') return null
+    return groupSeries(state.data.clusters).find((s) => s.key === quickPlayKey) ?? null
+  }, [quickPlayKey, state])
 
   function chooseSkip(skip: boolean): void {
     writeSkipFolders(skip)
@@ -401,11 +410,26 @@ function LibraryBody({
     <>
       <ContinueSection
         items={continueWatching}
-        onPlay={onPlay}
+        onPlay={(fileId) => void onPlay(fileId)}
         activeFileId={activeFileId}
         pendingFileId={pendingFileId}
       />
-      <LibraryCollection clusters={clusters} identifying={state.data.identify?.running === true} />
+      <LibraryCollection
+        clusters={clusters}
+        identifying={state.data.identify?.running === true}
+        onOpenQuickPlay={(series, opener) => {
+          quickPlayOpener.current = opener
+          setQuickPlayKey(series.key)
+        }}
+      />
+      <QuickPlaySheet
+        series={quickPlaySeries}
+        opener={quickPlayOpener.current}
+        activeFileId={activeFileId}
+        pendingFileId={pendingFileId}
+        onPlay={onPlay}
+        onClose={() => setQuickPlayKey(null)}
+      />
     </>
   )
 }

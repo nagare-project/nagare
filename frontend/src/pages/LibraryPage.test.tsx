@@ -142,14 +142,31 @@ function stubFetch(
   return mock
 }
 
+const origShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
+const origClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close')
+
 beforeEach(() => {
   resetAutoRescanForTest()
   // apiFetch 会读 sessionStorage 里的 token（形状必须合法）
   window.sessionStorage.setItem(TOKEN_STORAGE_KEY, '9f86d081884c7d659a2feaa0c55ad015')
   // 媒体库在 /library（第一屏 / 是发现页）
   window.history.replaceState(null, '', '/library')
-  // jsdom 没实现 scrollTo，TanStack Router 挂载时会调一次；打桩消掉告警噪音
+  // jsdom 没实现 scrollTo 与 <dialog> showModal/close，打桩消掉告警并跑通弹窗交互
   vi.stubGlobal('scrollTo', vi.fn())
+  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+    configurable: true,
+    value: function (this: HTMLDialogElement) {
+      this.setAttribute('open', '')
+    },
+  })
+  Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+    configurable: true,
+    value: function (this: HTMLDialogElement) {
+      if (!this.open) return
+      this.removeAttribute('open')
+      this.dispatchEvent(new Event('close'))
+    },
+  })
   // 根布局的 UpdateBanner 会读 localStorage（Node 自带的全局壳在测试里不可用）
   installLocalStorage()
 })
@@ -157,12 +174,16 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   window.sessionStorage.clear()
+  if (origShowModal) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', origShowModal)
+  else Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal')
+  if (origClose) Object.defineProperty(HTMLDialogElement.prototype, 'close', origClose)
+  else Reflect.deleteProperty(HTMLDialogElement.prototype, 'close')
 })
 
-/** 作品网格（列表名「媒体库」）里的每张卡：链接的名字就是卡片上的可见文字，作品名打头 */
+/** 作品网格（列表名「媒体库」）里的每张卡：已识别且无冲突的为弹窗按钮，其余为直达分组页的链接 */
 const works = (container: HTMLElement) => {
   const grid = queryByRole(container, 'list', { name: '媒体库' })
-  return grid === null ? [] : (getAllByRole(grid, 'link') as HTMLAnchorElement[])
+  return grid === null ? [] : ([...grid.querySelectorAll(':scope > li > :is(a, button)')] as HTMLElement[])
 }
 /** 「还没认出的 N 组」：默认折叠的那一节（标题就是它的 summary） */
 const unrecognized = (container: HTMLElement) => queryByText(container, /^还没认出的 \d+ 组$/)?.closest('details') ?? null
@@ -250,7 +271,7 @@ describe('LibraryPage（整页冒烟）', () => {
     await unmount()
   })
 
-  it('自动认出的同一部作品的几个版本并成一张海报，链到作品详情页；识别进行中状态行说出进度', async () => {
+  it('自动认出的同一部作品的几个版本并成一张海报，点击打开快速选集弹窗；识别进行中状态行说出进度', async () => {
     const library = structuredClone(LIBRARY)
     const base = library.clusters[0]!
     const ani = { ...structuredClone(base), clusterKey: 'ani', title: 'Re：從零開始的異世界生活 第四季', matched: { anilistId: 189046, title: 'Re：从零开始的异世界生活 第四季' }, cover: '/art/cap/ani' }
@@ -258,19 +279,83 @@ describe('LibraryPage（整页冒烟）', () => {
     for (const item of loli.groups[0]!.items) item.fileId = `loli-${item.fileId}`
     library.clusters = [ani, loli]
     library.identify = { running: true, done: 1, total: 2 }
-    stubFetch(SETTINGS, library)
+    const fetchMock = stubFetch(SETTINGS, library)
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const path = new URL(url, 'http://127.0.0.1').pathname
+      if (path === '/api/play') {
+        return new Response(JSON.stringify({ success: true, data: { title: 'Re：从零开始的异世界生活 第四季 第 2 集', danmaku: { state: 'none' } } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      const data = path === '/api/library'
+        ? library
+        : path === '/api/settings'
+          ? SETTINGS
+          : path === '/api/player/status'
+            ? PLAYER
+            : path === '/api/update'
+              ? UPDATE
+              : path.startsWith('/api/anime/')
+                ? { known: true, offset: 0 }
+                : undefined
+      void init
+      if (data === undefined) {
+        return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
     const { container, unmount } = await mount(<RouterProvider router={router} />)
 
     const posters = works(container)
     expect(posters).toHaveLength(1)
+    expect(posters[0]!.tagName).toBe('BUTTON')
+    expect(posters[0]!.getAttribute('aria-haspopup')).toBe('dialog')
     expect(accessibleName(posters[0]!)).toMatch(/^Re：从零开始的异世界生活 第四季/)
     expect(posters[0]!.textContent).toContain('2 个版本')
     expect(posters[0]!.querySelector('img')?.getAttribute('src')).toBe('/art/cap/ani')
-    expect(posters[0]!.getAttribute('href')).toBe('/entry?id=189046')
     expect(getByRole(container, 'heading', { level: 2, name: '作品 1' })).toBeDefined()
     // 识别进度单独一行，不在 live region 里（每几秒变一次，读屏不该一条条念）
     const identify = getByText(container, /^正在识别作品 1\/2/)
     expect(identify.closest('[aria-live], [role="status"]')).toBeNull()
+
+    // 点海报卡片打开 QuickPlaySheet，内有「查看作品详情」直达 /entry?id=189046 与快速选集芯片
+    await act(async () => {
+      posters[0]!.focus()
+      posters[0]!.click()
+    })
+    await settle()
+    const sheet = getByRole(container, 'dialog', { name: 'Re：从零开始的异世界生活 第四季' })
+    expect(getByRole(sheet, 'link', { name: '查看作品详情' }).getAttribute('href')).toBe('/entry?id=189046')
+    const chip2 = getByRole(getByRole(sheet, 'group', { name: '快速选集' }), 'button', { name: /02/ })
+    await act(async () => { chip2.click() })
+    await settle()
+
+    const playCalls = fetchMock.mock.calls.filter(([input]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      return new URL(url, 'http://127.0.0.1').pathname === '/api/play'
+    })
+    expect(playCalls).toHaveLength(1)
+    expect(JSON.parse(String((playCalls[0]![1] as RequestInit).body))).toEqual({ fileId: 'file-2' })
+    expect(queryByRole(container, 'dialog', { name: 'Re：从零开始的异世界生活 第四季' })).toBeNull()
+    expect(document.activeElement).toBe(posters[0])
+    await unmount()
+  })
+
+  it('同作品不同季数冲突（ambiguous）的卡片仍直达 /anime/$clusterKey，不弹 QuickPlaySheet', async () => {
+    const library = structuredClone(LIBRARY)
+    const base = library.clusters[0]!
+    const s1 = { ...structuredClone(base), clusterKey: 's1', title: '某作品 第一季', season: 1, matched: { anilistId: 42, title: '某作品' } }
+    const s2 = { ...structuredClone(base), clusterKey: 's2', title: '某作品 第二季', season: 2, matched: { anilistId: 42, title: '某作品' } }
+    for (const item of s2.groups[0]!.items) item.fileId = `s2-${item.fileId}`
+    library.clusters = [s1, s2]
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    const posters = works(container)
+    expect(posters).toHaveLength(2)
+    expect(posters[0]!.tagName).toBe('BUTTON')
+    expect(posters[1]!.tagName).toBe('A')
+    expect(posters[1]!.getAttribute('href')).toBe('/anime/s2')
+    expect(posters[1]!.textContent).toContain('待确认')
     await unmount()
   })
 

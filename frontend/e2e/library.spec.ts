@@ -24,7 +24,9 @@ for (const width of WIDTHS) {
       const grid = page.getByRole('list', { name: '媒体库' })
       const toggle = unrecognizedToggle(page)
       await expect(cont.getByRole('button', { name: /^继续播放 星屑的旅人/ })).toBeVisible()
-      await expect(grid.getByRole('link')).toHaveCount(2)
+      // 两条均已识别且无冲突：在媒体库网格里渲染为打开 QuickPlaySheet 的按钮
+      await expect(grid.getByRole('button')).toHaveCount(2)
+      await expect(grid.getByRole('link')).toHaveCount(0)
       await expect(toggle).toBeVisible()
 
       // 自上而下：继续观看 → 网格 → 还没认出
@@ -32,13 +34,13 @@ for (const width of WIDTHS) {
       expect([...tops].sort((a, b) => a - b)).toEqual(tops)
 
       // 网格卡片高度不溢出容器（防止 WebKit 撑高遮挡下方区块）
-      const [contRowBox, contItemBox, tileGridBox, tileItemBox] = await Promise.all([
-        cont.locator('.cont-row').boundingBox(),
-        cont.locator('.cont-row > li').first().boundingBox(),
+      const [contStageBox, contItemBox, tileGridBox, tileItemBox] = await Promise.all([
+        cont.locator('.cont-stage').boundingBox(),
+        cont.locator('.cont-stage button').first().boundingBox(),
         grid.boundingBox(),
         grid.locator(':scope > li').first().boundingBox(),
       ])
-      expect(contItemBox!.height).toBeLessThanOrEqual(contRowBox!.height + 2)
+      expect(contItemBox!.height).toBeLessThanOrEqual(contStageBox!.height + 2)
       expect(tileItemBox!.height).toBeLessThanOrEqual(tileGridBox!.height + 2)
 
       expect(await grid.evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length)).toBe(COLUMNS[width])
@@ -101,6 +103,41 @@ test.describe('宽屏（1440px）', () => {
     await expect(banner).toContainText('/Volumes/外接盘/番剧')
     await expect(banner.getByRole('link', { name: /检查文件夹/ })).toHaveAttribute('href', '/settings#folders')
     expect(await blockingViolations(page)).toEqual([])
+  })
+
+  test('点击已识别海报卡打开 QuickPlaySheet：可点选集播放、进作品详情页，Esc 关闭并还原焦点', async ({ page }) => {
+    const problems = watchProblems(page)
+    await openApp(page, '/library')
+    const grid = page.getByRole('list', { name: '媒体库' })
+    const stardustCard = grid.getByRole('button', { name: /^星屑的旅人/ })
+    await stardustCard.focus()
+    await page.keyboard.press('Enter')
+
+    const sheet = page.getByRole('dialog', { name: '星屑的旅人' })
+    await expect(sheet).toBeVisible()
+    await expect(sheet.getByRole('button', { name: '继续播放第 02 集' })).toBeVisible()
+    await expect(sheet.getByRole('link', { name: '查看作品详情' })).toHaveAttribute('href', '/entry?id=1001')
+    expect(await blockingViolations(page), 'QuickPlaySheet 打开时整页').toEqual([])
+
+    // Esc 关闭并把焦点还回触发的卡片按钮
+    await page.keyboard.press('Escape')
+    await expect(sheet).toBeHidden()
+    await expect(stardustCard).toBeFocused()
+
+    // 再次打开并点击第 03 集芯片，触发 POST /api/play
+    await stardustCard.click()
+    await expect(sheet).toBeVisible()
+    const played = page.waitForRequest((req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/play')
+    await sheet.getByRole('group', { name: '快速选集' }).getByRole('button', { name: /03/ }).click()
+    expect((await played).postDataJSON()).toMatchObject({ fileId: 'file-3' })
+    await expect(sheet).toBeHidden()
+
+    // 点击「查看作品详情」直达 /entry?id=1001
+    await stardustCard.click()
+    await expect(sheet).toBeVisible()
+    await sheet.getByRole('link', { name: '查看作品详情' }).click()
+    await expect(page).toHaveURL((url) => url.pathname === '/entry' && url.searchParams.get('id') === '1001')
+    expect(problems.errors).toEqual([])
   })
 
   test('只用键盘：展开「还没认出」→ 进分组页 → 认作品对话框，Esc 关掉后焦点回到「认作品」', async ({ page }) => {

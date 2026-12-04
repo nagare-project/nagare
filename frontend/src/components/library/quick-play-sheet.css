@@ -1,0 +1,331 @@
+/* 快速播放选集弹窗（参考 animego SeriesDetailSheet + EpisodeGrid，遵循 DESIGN.md 令牌与对比度规则） */
+
+dialog.quick-sheet {
+  position: fixed;
+  inset: 0;
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(86dvh, calc(100dvh - 48px));
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--toast-border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  color: var(--text);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+
+dialog.quick-sheet::backdrop {
+  background: var(--overlay);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+.quick-sheet-inner {
+  position: relative;
+  max-height: min(86dvh, calc(100dvh - 48px));
+  overflow-y: auto;
+}
+
+/* 顶部轻微海报色调环境光，纯装饰不参与可读性对比 */
+.quick-sheet-glow {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 200px;
+  background: radial-gradient(ellipse at 20% 0%, var(--poster-tone), transparent 68%);
+  opacity: 0.14;
+  pointer-events: none;
+}
+
+.quick-sheet-close {
+  position: absolute;
+  top: var(--sp-md);
+  right: var(--sp-md);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-full);
+  background: var(--glass-light);
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color var(--dur-short) var(--ease-standard);
+}
+
+.quick-sheet-close:hover {
+  background: var(--glass-heavy);
+}
+
+.quick-sheet-close:focus-visible,
+.quick-sheet-detail:focus-visible,
+.ep-chip:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.quick-sheet-hero {
+  position: relative;
+  display: grid;
+  grid-template-columns: 144px minmax(0, 1fr);
+  align-items: end;
+  gap: 22px;
+  padding: 26px 26px 22px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.quick-sheet-poster {
+  position: relative;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.quick-sheet-poster img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.quick-sheet-blank {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: var(--text-tertiary);
+  font-size: 32px;
+}
+
+.quick-sheet-info {
+  min-width: 0;
+}
+
+.quick-sheet-title {
+  margin: 0 0 var(--sp-sm);
+  padding-right: 40px;
+  font-size: clamp(20px, 2.6vw, 22px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.quick-sheet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin: 0 0 18px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-sheet-tag {
+  padding: 2px var(--sp-sm);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--bg-fill);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.quick-sheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.quick-sheet-actions .btn--primary {
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 10px;
+}
+
+/* 次要玻璃按钮：直达作品详情页（弹窗内唯一实心按钮留给主播放动作） */
+.quick-sheet-detail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 var(--sp-md);
+  border: 1px solid var(--glass-heavy-border);
+  border-radius: 10px;
+  background: var(--glass-light);
+  color: var(--text);
+  font-size: var(--type-label-size);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color var(--dur-short) var(--ease-standard);
+}
+
+.quick-sheet-detail:hover {
+  background: var(--glass-heavy);
+}
+
+.quick-sheet-error {
+  margin-top: 12px;
+  color: var(--error-on-elevated);
+  font-size: var(--type-caption-size);
+}
+
+.quick-sheet-episodes {
+  padding: 20px 26px 26px;
+}
+
+.quick-sheet-ep-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-sm);
+  margin-bottom: 14px;
+}
+
+.quick-sheet-ep-title {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--type-label-size);
+  font-weight: 600;
+}
+
+.quick-sheet-ep-count {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-sheet-ep-empty {
+  color: var(--text-secondary);
+  font-size: var(--type-label-size);
+}
+
+.ep-chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+  gap: var(--sp-sm);
+}
+
+.ep-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  padding: 0 var(--sp-xs);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-short) var(--ease-standard),
+    border-color var(--dur-short) var(--ease-standard);
+}
+
+.ep-chip:hover:not(:disabled, [aria-disabled='true']) {
+  background: var(--bg-fill-hover);
+  border-color: var(--glass-heavy-border);
+}
+
+.ep-chip:is(:disabled, [aria-disabled='true']) {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.ep-chip--watched {
+  background: var(--success-dim);
+  border-color: var(--success-line);
+  color: var(--text-secondary);
+}
+
+.ep-chip--next {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ep-chip--playing {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--text);
+  font-weight: 700;
+}
+
+.ep-chip--playing::after {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+}
+
+.ep-chip--movie {
+  grid-column: span 2;
+  padding: 0 12px;
+}
+
+.ep-chip--wide {
+  grid-column: 1 / -1;
+  justify-content: flex-start;
+  min-width: 0;
+  padding: 0 12px;
+}
+
+.ep-chip--wide .ep-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .quick-sheet-hero {
+    grid-template-columns: 100px minmax(0, 1fr);
+    gap: var(--sp-md);
+    padding: 20px;
+  }
+
+  .quick-sheet-episodes {
+    padding: var(--sp-md) 20px 22px;
+  }
+}
+
+@media (pointer: coarse) {
+  .quick-sheet-close {
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+  }
+
+  .quick-sheet-actions .btn--primary,
+  .quick-sheet-detail,
+  .ep-chip {
+    min-height: var(--touch-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-sheet-close,
+  .quick-sheet-detail,
+  .ep-chip {
+    transition: none;
+  }
+}
