@@ -164,6 +164,20 @@
   min-height: 6rem;
 }
 
+.torrent-download-dir-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-sm);
+}
+
+.torrent-download-dir-row .input {
+  flex: 1 1 16rem;
+}
+
+.torrent-download-dir-row .btn {
+  height: var(--touch-min);
+}
+
 /* 内置 tracker 列表：只读，等宽、可横向滚动 */
 .torrent-default-trackers {
   display: flex;
