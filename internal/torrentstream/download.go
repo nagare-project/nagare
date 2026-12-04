@@ -99,8 +99,11 @@ type downloadTask struct {
 	// 以下由 Downloader.mu 保护
 	writeErr   error
 	sampleAt   time.Time
-	sampleDone int64
+	sampleRead int64
 	rate       int64
+	// maxDone 是已上报过的最高完成字节数：anacrolix 的 BytesCompleted 含未通过 SHA-1
+	// 校验的脏块，分片校验失败重下时会突然扣掉整片大小，用高水位避免进度条倒退。
+	maxDone int64
 }
 
 const (
@@ -108,6 +111,16 @@ const (
 	metaFileName = ".meta.torrent"
 	// boltFileName 是 anacrolix bbolt 分片完成记录的文件名（storage.NewBoltPieceCompletion 定的）。
 	boltFileName = ".torrent.bolt.db"
+
+	// 下载器并发与管道参数：
+	//   - 默认 MaxUnverifiedBytes=64MiB 在 16MiB 大分片种子里只能同时拉 4 片，
+	//     慢 peer 拖住其中一片就会堵住整条管道；提到 256MiB 允许并行拉取更多分片。
+	//   - 适度抬高单种连接数、半开连接与并发校验数，加快公网做种方的冷启动与满速。
+	downloadMaxUnverifiedBytes = 256 << 20
+	downloadEstablishedConns   = 80
+	downloadHalfOpenConns      = 40
+	downloadTotalHalfOpenConns = 120
+	downloadPieceHashers       = 4
 )
 
 // newDownloadClient 是下载 client 的构造点；做成变量让测试注入不出网的 client。
@@ -116,7 +129,7 @@ var newDownloadClient = newDownloadTorrentClient
 func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
 	tc := torrent.NewDefaultClientConfig()
 	// 每个任务自带存储（见 start），默认存储不会被用到；显式给一个，免得 anacrolix 按 DataDir 在工作目录建文件
-	tc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
+	tc.DefaultStorage = newCompatFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir:   os.TempDir(),
 		PieceCompletion: storage.NewMapPieceCompletion(),
 	})
@@ -124,9 +137,17 @@ func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
 	// 端口交给系统分配：固定端口归边下边播那个 client
 	tc.ListenPort = 0
 	tc.NoDefaultPortForwarding = !portForwarding
+	tc.MaxUnverifiedBytes = downloadMaxUnverifiedBytes
+	tc.EstablishedConnsPerTorrent = downloadEstablishedConns
+	tc.HalfOpenConnsPerTorrent = downloadHalfOpenConns
+	tc.TotalHalfOpenConns = downloadTotalHalfOpenConns
+	tc.PieceHashersPerTorrent = downloadPieceHashers
 	tc.DisableWebseeds = true
 	tc.DisableWebtorrent = true
-	tc.Slogger = slog.New(slog.DiscardHandler)
+	// 按每个 peer 的实际速度限制请求队列长度，避免慢节点囤积大量块拖死整片（见 pacer.go）
+	installRequestPacer(tc)
+	// 只保留分片校验失败与分片存储告警（不放行 tracker/peer 地址，遵循 client.go 防凭证落盘约定）
+	tc.Slogger = slog.New(newDownloadLogHandler(log.Printf))
 	client, err := torrent.NewClient(tc)
 	if err != nil {
 		return nil, errs.Wrap(errs.CategoryTorrent, "torrentstream.download-client",
@@ -326,7 +347,7 @@ func (d *Downloader) start(rec store.Download, meta *metainfo.MetaInfo) error {
 		return errs.Wrap(errs.CategoryStorage, "torrentstream.download",
 			"无法在下载目录里记录进度", "确认下载目录可写；同一个目录不要被两个 nagare 同时使用", err)
 	}
-	st := storage.NewFileOpts(storage.NewFileClientOpts{
+	st := newCompatFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir:   staging,
 		PieceCompletion: completion,
 		UsePartFiles:    generics.Some(false),
@@ -422,6 +443,7 @@ func (d *Downloader) run(ctx context.Context, task *downloadTask) {
 		log.Printf("download: 记录下载状态失败：%v", err)
 	}
 	tor.DownloadAll()
+	d.sample(task)
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -580,18 +602,22 @@ func (d *Downloader) writeFailure(task *downloadTask) error {
 		"磁盘写入失败，已停止下载", "确认磁盘还有空间、下载目录可写，然后删掉这条重新下", err)
 }
 
-// sample 每秒记一次已完成字节，算下载速度。
+// sample 每秒采一次网络接收字节与进度，算下载速度（与边下边播 status.go 同口径）。
+// 不用 BytesCompleted 差值算速：分片校验失败时 BytesCompleted 会回退，导致正在下载却显示 0 B/s。
 func (d *Downloader) sample(task *downloadTask) {
-	done := task.tor.BytesCompleted()
+	stats := task.tor.Stats()
+	read := stats.BytesReadData.Int64()
+	var done, total int64
+	complete := false
+	if info := task.tor.Info(); info != nil {
+		done = task.tor.BytesCompleted()
+		total = info.TotalLength()
+		complete = task.tor.Complete().Bool()
+	}
 	now := time.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !task.sampleAt.IsZero() {
-		if elapsed := now.Sub(task.sampleAt).Seconds(); elapsed > 0 {
-			task.rate = int64(float64(max(done-task.sampleDone, 0)) / elapsed)
-		}
-	}
-	task.sampleAt, task.sampleDone = now, done
+	task.recordSample(now, read, done, total, complete)
 }
 
 func (d *Downloader) view(rec store.Download) DownloadView {
@@ -601,25 +627,207 @@ func (d *Downloader) view(rec store.Download) DownloadView {
 	}
 	d.mu.Lock()
 	task := d.tasks[rec.ID]
-	var rate int64
-	if task != nil {
-		rate = task.rate
-	}
 	d.mu.Unlock()
 	if task == nil {
 		return v
 	}
+	// tor.Stats / BytesCompleted 会拿 anacrolix 的 client 锁，不能在持有 d.mu 时调用
 	stats := task.tor.Stats()
 	v.Peers = stats.ActivePeers
 	v.Seeders = stats.ConnectedSeeders
-	v.DownRate = rate
-	if task.tor.Info() != nil {
-		v.BytesDone = task.tor.BytesCompleted()
+	var done, total int64
+	info := task.tor.Info()
+	complete := false
+	if info != nil {
+		done = task.tor.BytesCompleted()
+		total = info.TotalLength()
+		complete = task.tor.Complete().Bool()
 		if v.Size == 0 {
-			v.Size = task.tor.Length()
+			v.Size = total
 		}
 	}
+	d.mu.Lock()
+	v.DownRate = task.rate
+	if info != nil {
+		v.BytesDone = task.recordDone(done, total, complete)
+	}
+	d.mu.Unlock()
 	return v
+}
+
+// clampDone 把单次采样的已完成字节收进合法范围：未通过全量校验前最多到 total-1，
+// 避免最后一片还在校验或校验失败重下时界面提前显示 100%。
+func clampDone(done, total int64, complete bool) int64 {
+	if done < 0 {
+		done = 0
+	}
+	if total <= 0 {
+		return done
+	}
+	if complete {
+		return min(done, total)
+	}
+	return min(done, total-1)
+}
+
+// recordDone 在 d.mu 保护下更新单调高水位并返回对外展示的已完成字节数。
+func (t *downloadTask) recordDone(done, total int64, complete bool) int64 {
+	clamped := clampDone(done, total, complete)
+	if clamped > t.maxDone {
+		t.maxDone = clamped
+	}
+	return t.maxDone
+}
+
+// recordSample 在 d.mu 保护下记录一次速度与进度采样（与 status.go 一致，间隔不足 minSampleSeconds 不覆盖基准）。
+func (t *downloadTask) recordSample(now time.Time, readBytes, done, total int64, complete bool) {
+	if total > 0 || done > 0 {
+		t.recordDone(done, total, complete)
+	}
+	if t.sampleAt.IsZero() {
+		t.sampleAt, t.sampleRead = now, readBytes
+		return
+	}
+	if elapsed := now.Sub(t.sampleAt).Seconds(); elapsed >= minSampleSeconds {
+		t.rate = int64(float64(max(readBytes-t.sampleRead, 0)) / elapsed)
+		t.sampleAt, t.sampleRead = now, readBytes
+	}
+}
+
+// downloadLogHandler 过滤 anacrolix/torrent 日志：仅放行分片校验失败与分片存储告警，
+// 并跳过 peer 等地址属性，避免 tracker/peer 敏感信息落盘，同时保留排查线索。
+type downloadLogHandler struct {
+	printf      func(format string, args ...any)
+	attrs       []slog.Attr
+	groupPrefix string
+}
+
+func newDownloadLogHandler(printf func(format string, args ...any)) *downloadLogHandler {
+	return &downloadLogHandler{printf: printf}
+}
+
+func (h *downloadLogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelInfo
+}
+
+func shouldLogDownloadRecord(level slog.Level, msg string) bool {
+	if level < slog.LevelInfo {
+		return false
+	}
+	if strings.Contains(msg, "failed hash") {
+		return true
+	}
+	return level >= slog.LevelWarn && strings.Contains(msg, "piece")
+}
+
+func isSensitiveLogKey(key string) bool {
+	return key == "peer" || key == "failedPeers"
+}
+
+func (h *downloadLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if h.printf == nil || !shouldLogDownloadRecord(r.Level, r.Message) {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString(r.Message)
+	var appendAttr func(prefix string, a slog.Attr)
+	appendAttr = func(prefix string, a slog.Attr) {
+		if isSensitiveLogKey(a.Key) {
+			return
+		}
+		a.Value = a.Value.Resolve()
+		if a.Equal(slog.Attr{}) {
+			return
+		}
+		if a.Value.Kind() == slog.KindGroup {
+			groupAttrs := a.Value.Group()
+			if len(groupAttrs) == 0 {
+				return
+			}
+			nextPrefix := prefix
+			if a.Key != "" {
+				if nextPrefix != "" {
+					nextPrefix += "." + a.Key
+				} else {
+					nextPrefix = a.Key
+				}
+			}
+			for _, child := range groupAttrs {
+				appendAttr(nextPrefix, child)
+			}
+			return
+		}
+		key := a.Key
+		if prefix != "" && key != "" {
+			key = prefix + "." + key
+		}
+		b.WriteByte(' ')
+		if key != "" {
+			b.WriteString(key)
+			b.WriteByte('=')
+		}
+		b.WriteString(a.Value.String())
+	}
+	for _, a := range h.attrs {
+		appendAttr("", a)
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		appendAttr(h.groupPrefix, a)
+		return true
+	})
+	h.printf("download/torrent [%s]: %s", r.Level, b.String())
+	return nil
+}
+
+func (h *downloadLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
+	next := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
+	next = append(next, h.attrs...)
+	for _, a := range attrs {
+		next = appendPrefixedAttr(next, h.groupPrefix, a)
+	}
+	return &downloadLogHandler{printf: h.printf, attrs: next, groupPrefix: h.groupPrefix}
+}
+
+func appendPrefixedAttr(dst []slog.Attr, prefix string, a slog.Attr) []slog.Attr {
+	if isSensitiveLogKey(a.Key) {
+		return dst
+	}
+	if a.Value.Kind() == slog.KindGroup {
+		groupAttrs := a.Value.Group()
+		if len(groupAttrs) == 0 {
+			return dst
+		}
+		nextPrefix := prefix
+		if a.Key != "" {
+			if nextPrefix != "" {
+				nextPrefix += "." + a.Key
+			} else {
+				nextPrefix = a.Key
+			}
+		}
+		for _, child := range groupAttrs {
+			dst = appendPrefixedAttr(dst, nextPrefix, child)
+		}
+		return dst
+	}
+	if prefix != "" && a.Key != "" {
+		a.Key = prefix + "." + a.Key
+	}
+	return append(dst, a)
+}
+
+func (h *downloadLogHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	prefix := name
+	if h.groupPrefix != "" {
+		prefix = h.groupPrefix + "." + name
+	}
+	return &downloadLogHandler{printf: h.printf, attrs: h.attrs, groupPrefix: prefix}
 }
 
 // dropIncompleteParent 在 .nagare-incomplete 空了以后把它删掉，下载目录里不留空的隐藏目录。

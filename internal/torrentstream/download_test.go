@@ -2,6 +2,7 @@ package torrentstream
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -28,16 +29,18 @@ import (
 
 func offlineDownloadClient(bool) (*torrent.Client, error) {
 	tc := torrent.NewDefaultClientConfig()
-	tc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
+	tc.DefaultStorage = newCompatFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir:   os.TempDir(),
 		PieceCompletion: storage.NewMapPieceCompletion(),
 	})
 	tc.ListenPort = 0
 	tc.NoDefaultPortForwarding = true
+	tc.MaxUnverifiedBytes = downloadMaxUnverifiedBytes
 	tc.NoDHT = true
 	tc.DisableTrackers = true
 	tc.DisablePEX = true
 	tc.DisableIPv6 = true // 同 startSeeder：只走 127.0.0.1
+	installRequestPacer(tc)
 	tc.Slogger = slog.New(slog.DiscardHandler)
 	return torrent.NewClient(tc)
 }
@@ -345,4 +348,94 @@ func TestDownloadRejectsBadInput(t *testing.T) {
 	_, err = d.Add(context.Background(), DownloadRequest{Magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"})
 	require.Error(t, err)
 	assert.Empty(t, d.List())
+}
+
+func TestDownloadProgressMonotonicAndNetworkRate(t *testing.T) {
+	const total int64 = 100 << 20 // 100 MiB
+	task := &downloadTask{}
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	// 初始采样：还没有速率差值
+	task.recordSample(t0, 0, 10<<20, total, false)
+	assert.Equal(t, int64(10<<20), task.maxDone)
+	assert.Zero(t, task.rate)
+
+	// 1 秒后收到 4 MiB，BytesCompleted 上涨到 14 MiB
+	task.recordSample(t0.Add(time.Second), 4<<20, 14<<20, total, false)
+	assert.Equal(t, int64(14<<20), task.maxDone)
+	assert.Equal(t, int64(4<<20), task.rate)
+
+	// 模拟一片 16 MiB 校验失败：BytesCompleted 回退到 6 MiB，但网络仍新收了 2 MiB
+	// 进度不能倒退，下载速度也不应掉成 0 B/s
+	task.recordSample(t0.Add(2*time.Second), 6<<20, 6<<20, total, false)
+	assert.Equal(t, int64(14<<20), task.maxDone, "分片校验失败时进度高水位不回退")
+	assert.Equal(t, int64(2<<20), task.rate, "速度按网络接收字节算，不因分片作废掉成 0")
+	assert.Equal(t, int64(14<<20), task.recordDone(6<<20, total, false))
+
+	// 最后一片尚未通过校验（complete=false）时，即使 BytesCompleted 暂时等于 total 也只给到 total-1
+	assert.Equal(t, total-1, task.recordDone(total, total, false))
+	assert.Equal(t, total-1, task.recordDone(total+100, total, false))
+
+	// 全量校验完成后允许到达 total（100%），且迟到的 complete=false 旧快照不会把高水位拉回 total-1
+	assert.Equal(t, total, task.recordDone(total, total, true))
+	assert.Equal(t, total, task.recordDone(total, total, false))
+}
+
+func TestDownloadProgressBoundaries(t *testing.T) {
+	task := &downloadTask{}
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+
+	assert.Equal(t, int64(0), clampDone(-5, 100, false))
+	assert.Equal(t, int64(0), clampDone(10, 1, false))
+	assert.Equal(t, int64(1), clampDone(10, 1, true))
+	assert.Equal(t, int64(42), clampDone(42, 0, false))
+
+	// 同时间戳或间隔不足 minSampleSeconds 时跳过采样且不丢弃中间字节
+	task.recordSample(t0, 1000, 0, 100, false)
+	task.recordSample(t0, 2000, 0, 100, false)
+	assert.Zero(t, task.rate)
+	task.recordSample(t0.Add(time.Second), 3000, 0, 100, false)
+	assert.Equal(t, int64(2000), task.rate, "跳过同时间戳采样后，下一秒仍应计入全部新增字节")
+	// readBytes 倒退不产生负速率
+	task.recordSample(t0.Add(2*time.Second), 500, 0, 100, false)
+	assert.Zero(t, task.rate)
+}
+
+func TestDownloadLogHandlerFiltering(t *testing.T) {
+	var lines []string
+	h := newDownloadLogHandler(func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	logger := slog.New(h)
+
+	assert.False(t, h.Enabled(context.Background(), slog.LevelDebug))
+	assert.True(t, h.Enabled(context.Background(), slog.LevelInfo))
+
+	logger.Debug("piece failed hash at debug")
+	logger.Info("routine tracker announce")
+	logger.Warn("tracker announce error", "url", "https://tracker.example/?passkey=secret")
+	assert.Empty(t, lines, "Debug、常规 Info 与非分片告警（防 tracker passkey 落盘）均不输出")
+
+	logger.Info("piece failed hash. banning peer", "piece", 7, "peer", "1.2.3.4:5678", slog.Group("peer", "ip", "5.6.7.8"), "failedPeers", "9.9.9.9")
+	logger.With(slog.Group("torrent", "ih", "abc"), slog.Group("empty")).
+		WithGroup("storage").
+		Warn("error flushing completed piece", slog.Group("", "piece", 3))
+	logger.Error("error marking piece complete", "err", "io error")
+
+	require.Len(t, lines, 3)
+	assert.Contains(t, lines[0], "piece failed hash. banning peer")
+	assert.Contains(t, lines[0], "piece=7")
+	assert.NotContains(t, lines[0], "1.2.3.4", "不输出 peer 地址")
+	assert.NotContains(t, lines[0], "5.6.7.8", "不输出 peer 组属性")
+	assert.NotContains(t, lines[0], "9.9.9.9", "不输出 failedPeers 地址")
+	assert.Contains(t, lines[1], "torrent.ih=abc")
+	assert.NotContains(t, lines[1], "empty")
+	assert.Contains(t, lines[1], "storage.piece=3")
+	assert.Contains(t, lines[2], "error marking piece complete")
+	assert.Contains(t, lines[2], "err=io error")
+
+	// nil printf 不 panic
+	assert.NotPanics(t, func() {
+		slog.New(newDownloadLogHandler(nil)).Error("error marking piece complete")
+	})
 }
