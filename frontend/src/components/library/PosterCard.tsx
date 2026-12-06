@@ -9,6 +9,7 @@ import type { PosterBadge } from './PosterTile'
 export interface PosterCardProps {
   series: LibrarySeries
   identifying?: boolean
+  isFresh?: boolean
   onOpenQuickPlay?: (series: LibrarySeries, opener: HTMLElement) => void
 }
 
@@ -19,7 +20,7 @@ export interface PosterCardProps {
  * identifying：后台还在认作品、这个分组还没认出来 —— 灰色占位 +「认作品中…」，认出后原地换成海报。
  * 海报色写在卡片根元素自己身上（只用于悬停边框）；没有色阶时落回中性值。
  */
-export function PosterCard({ series, identifying = false, onOpenQuickPlay }: PosterCardProps) {
+export function PosterCard({ series, identifying = false, isFresh = false, onOpenQuickPlay }: PosterCardProps) {
   const { work, ambiguous, title, cover, clusters, episodeCount, season } = series
   const primary = clusters[0]!
   // 看完了几集：多个版本的同一集只算一次
@@ -33,11 +34,21 @@ export function PosterCard({ series, identifying = false, onOpenQuickPlay }: Pos
   if (clusters.length > 1) badges.push({ text: `${clusters.length} 个版本`, hint: '同一部作品在媒体库里有多个版本（不同字幕组或文件夹）' })
   const meta = [season !== null ? `第 ${season} 季` : null, `${episodeCount} 集`, watched > 0 ? `已看 ${watched}` : null, identifying ? '认作品中…' : null]
     .filter(Boolean).join(' · ')
-  const body = <PosterTile cover={identifying ? undefined : cover} title={title} meta={meta} badges={badges} />
+  const body = (
+    <>
+      <PosterTile cover={identifying ? undefined : cover} title={title} meta={meta} badges={badges} />
+      {isFresh && <span className="poster-tile-badge poster-tile-badge--new">刚入库</span>}
+    </>
+  )
   const recognized = work !== undefined && !ambiguous
+  const tileClass = [
+    'poster-tile',
+    identifying ? 'poster-tile--pending' : null,
+    isFresh ? 'poster-tile--fresh' : null,
+  ].filter(Boolean).join(' ')
 
   return (
-    <li className={identifying ? 'poster-tile poster-tile--pending' : 'poster-tile'} style={identifying ? undefined : posterToneStyle(series.posterTones)}>
+    <li className={tileClass} style={identifying ? undefined : posterToneStyle(series.posterTones)}>
       {recognized && onOpenQuickPlay ? (
         <button
           type="button"

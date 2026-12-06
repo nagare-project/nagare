@@ -8,6 +8,8 @@ import { UnauthorizedNotice } from './UnauthorizedNotice'
 import { useSettings } from '../hooks/useSettings'
 import { CollectionProvider } from './media/CollectionContext'
 import { SourcePlaybackProvider } from './media/SourcePlaybackContext'
+import { DownloadsProvider } from './torrent/DownloadsContext'
+import { DownloadToast } from './torrent/DownloadToast'
 import { TorrentPlayProvider } from './torrent/TorrentPlayContext'
 
 /**
@@ -30,7 +32,7 @@ export function RootLayout() {
   return (
     <UpdateContext.Provider value={update}>
       <SelfUpdateContext.Provider value={selfUpdate}>
-        <CollectionProvider><TorrentPlayProvider><SourcePlaybackProvider><AppHeader />
+        <CollectionProvider><TorrentPlayProvider><DownloadsProvider><SourcePlaybackProvider><AppHeader />
           <div className="app-main">
             <UpdateBanner
               view={update.state.phase === 'ready' ? update.state.data : null}
@@ -42,7 +44,8 @@ export function RootLayout() {
             />
             {unauthorized ? <UnauthorizedNotice /> : <Outlet />}
           </div>
-        </SourcePlaybackProvider></TorrentPlayProvider></CollectionProvider>
+          <DownloadToast />
+        </SourcePlaybackProvider></DownloadsProvider></TorrentPlayProvider></CollectionProvider>
       </SelfUpdateContext.Provider>
     </UpdateContext.Provider>
   )

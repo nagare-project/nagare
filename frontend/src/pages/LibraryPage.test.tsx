@@ -4,7 +4,8 @@
 import { RouterProvider } from '@tanstack/react-router'
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { LibraryData, PlayerStatus, SettingsData, UpdateView } from '../lib/endpoints'
+import type { DownloadsData, LibraryData, PlayerStatus, SettingsData, UpdateView } from '../lib/endpoints'
+import { SEEN_COMPLETED_AT_KEY } from '../components/torrent/DownloadsContext'
 import { TOKEN_STORAGE_KEY } from '../lib/token'
 import { router } from '../routes'
 import { mount } from '../test/harness'
@@ -99,6 +100,8 @@ const MPV_BUNDLED: SettingsData = {
 
 const PLAYER: PlayerStatus = { playing: false }
 
+const DOWNLOADS_EMPTY: DownloadsData = { dir: '/Users/you/Downloads/nagare', downloads: [] }
+
 const UPDATE: UpdateView = {
   enabled: true,
   current: '0.1.0',
@@ -115,6 +118,7 @@ function stubFetch(
   settings: SettingsData = SETTINGS,
   library: LibraryData = LIBRARY,
   player: PlayerStatus = PLAYER,
+  downloads: DownloadsData = DOWNLOADS_EMPTY,
 ): ReturnType<typeof vi.fn> {
   const impl = async (input: RequestInfo | URL): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -123,6 +127,7 @@ function stubFetch(
       '/api/library': library,
       '/api/settings': settings,
       '/api/player/status': player,
+      '/api/downloads': downloads,
       '/api/update': UPDATE,
     }
     const data = payload[path]
@@ -292,6 +297,8 @@ describe('LibraryPage（整页冒烟）', () => {
           ? SETTINGS
           : path === '/api/player/status'
             ? PLAYER
+            : path === '/api/downloads'
+              ? DOWNLOADS_EMPTY
             : path === '/api/update'
               ? UPDATE
               : path.startsWith('/api/anime/')
@@ -430,7 +437,17 @@ describe('LibraryPage（整页冒烟）', () => {
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const path = new URL(url, 'http://127.0.0.1').pathname
-      const data = path === '/api/library/rescan' ? { stats: { videos: 2, clusters: 1 } } : path === '/api/library' ? library : path === '/api/settings' ? SETTINGS : path === '/api/update' ? UPDATE : PLAYER
+      const data = path === '/api/library/rescan'
+        ? { stats: { videos: 2, clusters: 1 } }
+        : path === '/api/library'
+          ? library
+          : path === '/api/settings'
+            ? SETTINGS
+            : path === '/api/downloads'
+              ? DOWNLOADS_EMPTY
+              : path === '/api/update'
+                ? UPDATE
+                : PLAYER
       void init
       return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     })
@@ -569,6 +586,8 @@ describe('LibraryPage（整页冒烟）', () => {
                 ? pluginReady
                   ? { config: { enabled: true, executable: '/x', root: '/y' }, status: { phase: 'ready' }, sources: [{ id: 'garden', name: 'Anime Garden', kind: 'bt', enabled: true }] }
                   : { config: { enabled: false, executable: '', root: '' }, status: { phase: 'disabled' }, sources: [] }
+                : path === '/api/downloads'
+                  ? DOWNLOADS_EMPTY
                 : path === '/api/update'
                   ? UPDATE
                   : PLAYER
@@ -800,7 +819,15 @@ describe('LibraryPage（整页冒烟）', () => {
         status = { playing: false }
         data = { synced: 1, remaining: 0 }
       } else {
-        data = path === '/api/library' ? LIBRARY : path === '/api/settings' ? SETTINGS : path === '/api/update' ? UPDATE : status
+        data = path === '/api/library'
+          ? LIBRARY
+          : path === '/api/settings'
+            ? SETTINGS
+            : path === '/api/downloads'
+              ? DOWNLOADS_EMPTY
+              : path === '/api/update'
+                ? UPDATE
+                : status
       }
       void init
       return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -952,5 +979,283 @@ describe('LibraryPage（整页冒烟）', () => {
     const tags = getAllByText(guide, /^(必需|可选)$/).map((tag) => tag.textContent)
     expect(tags).toEqual(['必需', '可选', '可选', '可选'])
     await unmount()
+  })
+
+  it('默认按「最近新增」降序排列（同时间戳保序），切到「名称」与「集数最多」依然生效', async () => {
+    const library = structuredClone(LIBRARY)
+    const base = library.clusters[0]!
+    const makeItem = (fileId: string, ep: number) => ({
+      ...structuredClone(base.groups[0]!.items[0]!),
+      fileId,
+      fileName: `${fileId}.mkv`,
+      episode: ep,
+      progress: null,
+    })
+    const oldOne = {
+      ...structuredClone(base),
+      clusterKey: 'old',
+      title: '旧番',
+      episodeCount: 3,
+      latestMtimeMs: 1_000,
+      matched: { anilistId: 101, title: '旧番' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('o1', 1), makeItem('o2', 2), makeItem('o3', 3)] }],
+    }
+    const tieA = {
+      ...structuredClone(base),
+      clusterKey: 'tie-a',
+      title: '并列甲',
+      episodeCount: 1,
+      latestMtimeMs: 2_000,
+      matched: { anilistId: 102, title: '并列甲' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('ta1', 1)] }],
+    }
+    const tieB = {
+      ...structuredClone(base),
+      clusterKey: 'tie-b',
+      title: '并列乙',
+      episodeCount: 2,
+      latestMtimeMs: 2_000,
+      matched: { anilistId: 103, title: '并列乙' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('tb1', 1), makeItem('tb2', 2)] }],
+    }
+    const newest = {
+      ...structuredClone(base),
+      clusterKey: 'newest',
+      title: '阿最新番',
+      episodeCount: 1,
+      latestMtimeMs: 5_000,
+      matched: { anilistId: 104, title: '阿最新番' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('n1', 1)] }],
+    }
+    library.clusters = [oldOne, tieA, tieB, newest]
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    const sortSelect = getByRole(container, 'combobox', { name: '媒体库排序' }) as HTMLSelectElement
+    expect(sortSelect.value).toBe('newest')
+    expect(sortSelect.options[0]?.textContent).toBe('最近新增')
+    // 默认按 latestMtimeMs 降序，同时间戳的 并列甲 / 并列乙 保持原有相对顺序
+    const titles = () => works(container).map((el) => el.querySelector('.poster-tile-title')?.textContent)
+    expect(titles()).toEqual(['阿最新番', '并列甲', '并列乙', '旧番'])
+
+    // 切换到「名称」
+    await act(async () => {
+      sortSelect.value = 'title'
+      sortSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(titles()).toEqual(['阿最新番', '并列甲', '并列乙', '旧番'].sort((a, b) => a!.localeCompare(b!, 'zh-CN')))
+
+    // 切换到「集数最多」
+    await act(async () => {
+      sortSelect.value = 'episodes'
+      sortSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(titles().slice(0, 2)).toEqual(['旧番', '并列乙'])
+    await unmount()
+  })
+
+  it('刚完成的下载在对应海报卡显示「刚入库」徽标（保留原有「2 个版本」），点底部提示「立即播放」打开该作品的快速选集', async () => {
+    // 已有水位线 1000，让 completedAt: 5000 的任务识别为刚完成
+    window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '1000')
+    const library = structuredClone(LIBRARY)
+    const base = library.clusters[0]!
+    const frierenV1 = {
+      ...structuredClone(base),
+      clusterKey: 'frieren-v1',
+      title: '葬送的芙莉莲',
+      latestMtimeMs: 5_000,
+      matched: { anilistId: 201, title: '葬送的芙莉莲' },
+    }
+    const frierenV2 = {
+      ...structuredClone(base),
+      clusterKey: 'frieren-v2',
+      title: 'Frieren',
+      latestMtimeMs: 4_000,
+      matched: { anilistId: 201, title: '葬送的芙莉莲' },
+      groups: [{
+        ...structuredClone(base.groups[0]!),
+        items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'frieren-v2-1', fileName: '[LoliHouse] Frieren [01].mkv' }],
+      }],
+    }
+    const other = {
+      ...structuredClone(base),
+      clusterKey: 'other',
+      title: '迷宫饭',
+      latestMtimeMs: 6_000,
+      matched: { anilistId: 202, title: '迷宫饭' },
+      groups: [{
+        ...structuredClone(base.groups[0]!),
+        items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'other-1', fileName: '[ANi] Dungeon Meshi - 01.mkv' }],
+      }],
+    }
+    library.clusters = [frierenV1, frierenV2, other]
+    const downloads: DownloadsData = {
+      dir: '/Users/you/Downloads/nagare',
+      downloads: [
+        {
+          id: 'dl-frieren',
+          title: '[Sakurato] Sousou no Frieren [01][1080p]',
+          root: '/Users/you/Downloads/nagare',
+          state: 'done',
+          addedAt: 4_000,
+          completedAt: 5_000,
+          bytesDone: 100,
+          size: 100,
+          peers: 0,
+          seeders: 0,
+          downRate: 0,
+          paths: ['/Users/you/Downloads/nagare/[Sakurato] Sousou no Frieren [01][1080p].mkv'],
+        },
+      ],
+    }
+    const fetchMock = stubFetch(SETTINGS, library, PLAYER, downloads)
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const path = new URL(url, 'http://127.0.0.1').pathname
+      const payload: Record<string, unknown> = {
+        '/api/library': library,
+        '/api/settings': SETTINGS,
+        '/api/player/status': PLAYER,
+        '/api/downloads': downloads,
+        '/api/update': UPDATE,
+      }
+      const data = path.startsWith('/api/anime/') ? { known: true, offset: 0 } : payload[path]
+      if (data === undefined) {
+        return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+    await settle()
+
+    const posters = works(container)
+    expect(posters).toHaveLength(2)
+    // 迷宫饭时间戳 6000 排第一、没有「刚入库」；葬送的芙莉莲命中 basename，同时保留「刚入库」与「2 个版本」
+    const dungeonCard = posters.find((p) => p.textContent?.includes('迷宫饭'))!
+    const frierenCard = posters.find((p) => p.textContent?.includes('葬送的芙莉莲'))!
+    expect(dungeonCard.querySelector('.poster-tile-badge--new')).toBeNull()
+    expect(frierenCard.querySelector('.poster-tile-badge--new')?.textContent).toBe('刚入库')
+    expect(frierenCard.closest('li')?.classList.contains('poster-tile--fresh')).toBe(true)
+    expect(frierenCard.textContent).toContain('2 个版本')
+
+    // 点底部 DownloadToast 上的「立即播放」：直接打开匹配的「葬送的芙莉莲」快速选集弹窗（而非排第一的迷宫饭）
+    const playNowBtn = getByRole(container, 'button', { name: '立即播放' })
+    await act(async () => { playNowBtn.click() })
+    await settle()
+    expect(getByRole(container, 'dialog', { name: '葬送的芙莉莲' })).toBeDefined()
+    await unmount()
+  })
+
+  it('在媒体库页停留期间有下载完成时自动重载媒体库，且未命中具体作品时「立即播放」回退到最新一部', async () => {
+    vi.useFakeTimers()
+    try {
+      window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '1000')
+      const base = LIBRARY.clusters[0]!
+      const oldWork = {
+        ...structuredClone(base),
+        clusterKey: 'old-work',
+        title: '旧作品',
+        latestMtimeMs: 1_000,
+        matched: { anilistId: 301, title: '旧作品' },
+        groups: [{
+          ...structuredClone(base.groups[0]!),
+          items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'old-1', fileName: 'old-01.mkv' }],
+        }],
+      }
+      const newWork = {
+        ...structuredClone(base),
+        clusterKey: 'brand-new',
+        title: '刚入库的新番',
+        latestMtimeMs: 9_000,
+        matched: { anilistId: 302, title: '刚入库的新番' },
+        groups: [{
+          ...structuredClone(base.groups[0]!),
+          items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'new-1', fileName: 'brand-new-01.mkv' }],
+        }],
+      }
+      let currentLibrary: LibraryData = { ...structuredClone(LIBRARY), clusters: [oldWork] }
+      let currentDownloads: DownloadsData = {
+        dir: '/Users/you/Downloads/nagare',
+        downloads: [
+          {
+            id: 'dl-live',
+            title: '完全无法匹配标题的种子包',
+            root: '/Users/you/Downloads/nagare',
+            state: 'downloading',
+            addedAt: 8_000,
+            bytesDone: 50,
+            size: 100,
+            peers: 2,
+            seeders: 1,
+            downRate: 1024,
+          },
+        ],
+      }
+      let libraryFetchCount = 0
+      const fetchMock = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        const path = new URL(url, 'http://127.0.0.1').pathname
+        if (path === '/api/library') libraryFetchCount += 1
+        const payload: Record<string, unknown> = {
+          '/api/library': currentLibrary,
+          '/api/settings': SETTINGS,
+          '/api/player/status': PLAYER,
+          '/api/downloads': currentDownloads,
+          '/api/update': UPDATE,
+        }
+        const data = path.startsWith('/api/anime/') ? { known: true, offset: 0 } : payload[path]
+        if (data === undefined) {
+          return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { container, unmount } = await mount(<RouterProvider router={router} />)
+      await settle()
+      expect(works(container)).toHaveLength(1)
+      const initialFetchCount = libraryFetchCount
+
+      // 模拟下载完成并落盘到媒体库
+      currentLibrary = { ...structuredClone(LIBRARY), clusters: [oldWork, newWork] }
+      currentDownloads = {
+        dir: '/Users/you/Downloads/nagare',
+        downloads: [
+          {
+            id: 'dl-live',
+            title: '完全无法匹配标题的种子包',
+            root: '/Users/you/Downloads/nagare',
+            state: 'done',
+            addedAt: 8_000,
+            completedAt: 9_000,
+            bytesDone: 100,
+            size: 100,
+            peers: 0,
+            seeders: 0,
+            downRate: 0,
+            paths: ['/tmp/unmatched-filename.mkv'],
+          },
+        ],
+      }
+      // 推进 DownloadsProvider 的 2 秒活跃轮询
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100)
+      })
+      await settle()
+
+      // 媒体库自动重新拉取，新作品排到第一位
+      expect(libraryFetchCount).toBeGreaterThan(initialFetchCount)
+      const titles = works(container).map((el) => el.querySelector('.poster-tile-title')?.textContent)
+      expect(titles).toEqual(['刚入库的新番', '旧作品'])
+
+      // 点「立即播放」未命中路径/标题时回退打开最新作品的 QuickPlaySheet
+      const playNowBtn = getByRole(container, 'button', { name: '立即播放' })
+      await act(async () => { playNowBtn.click() })
+      await settle()
+      expect(getByRole(container, 'dialog', { name: '刚入库的新番' })).toBeDefined()
+      await unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

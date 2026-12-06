@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LibraryCluster, LibraryItem } from './endpoints'
-import { clusterWork, groupSeries, localEpisodeCount, mergeSeries, remapClusterEpisodes, seriesProgress, versionLabel } from './librarySeries'
+import { clusterWork, groupSeries, localEpisodeCount, matchSeriesForDownload, mergeSeries, remapClusterEpisodes, seriesProgress, versionLabel } from './librarySeries'
 
 const item = (fileId: string, episode: number | null, extra: Partial<LibraryItem> = {}): LibraryItem => ({
   fileId, fileName: `${fileId}.mkv`, episode, kind: 'main', resolution: '1080p', sizeBytes: 1, progress: null, ...extra,
@@ -60,6 +60,16 @@ describe('groupSeries', () => {
     expect(series[0]!.clusters.map(c => c.clusterKey)).toEqual(['mine', 'auto'])
     expect(series[0]!.title).toBe('认定的名字')
     expect(series[0]!.work?.confirmed).toBe(true)
+  })
+
+  it('latestMtimeMs 取同一作品所有分组的最大值；缺失时为 0', () => {
+    const series = groupSeries([
+      cluster('older', [item('a1', 1)], { matched: { anilistId: 10, title: '作品甲' }, latestMtimeMs: 1000 }),
+      cluster('newer', [item('a2', 2)], { matched: { anilistId: 10, title: '作品甲' }, latestMtimeMs: 5000 }),
+      cluster('none', [item('b1', 1)], { matched: { anilistId: 11, title: '作品乙' } }),
+    ])
+    expect(series[0]!.latestMtimeMs).toBe(5000)
+    expect(series[1]!.latestMtimeMs).toBe(0)
   })
 })
 
@@ -203,5 +213,49 @@ describe('seriesProgress', () => {
     const b = cluster('b', [item('b1', 1), item('b2', 2, { progress: half })])
     expect(seriesProgress([a, b])).toEqual({ total: 2, completed: 1, started: 2 })
     expect(seriesProgress([cluster('m', [item('movie', null, { kind: 'movie', progress: done })])])).toEqual({ total: 1, completed: 1, started: 1 })
+  })
+})
+
+describe('matchSeriesForDownload', () => {
+  it('优先按下载路径 basename 匹配本地文件名（兼容 Unix/Windows 路径与大小写）', () => {
+    const series = groupSeries([
+      cluster('frieren', [item('f1', 1, { fileName: '[Sakurato] Sousou no Frieren [01][1080p].mkv' })], {
+        matched: { anilistId: 1, title: '葬送的芙莉莲' },
+        latestMtimeMs: 1000,
+      }),
+      cluster('dungeon', [item('d1', 1, { fileName: '[ANi] Dungeon Meshi - 01.mkv' })], {
+        matched: { anilistId: 2, title: '迷宫饭' },
+        latestMtimeMs: 2000,
+      }),
+    ])
+    expect(
+      matchSeriesForDownload(
+        { title: '迷宫饭（故意干扰标题）', paths: ['/Users/you/Downloads/[sakurato] sousou no frieren [01][1080p].mkv'] },
+        series,
+      )?.key,
+    ).toBe('a1')
+    expect(
+      matchSeriesForDownload(
+        { title: '其他', paths: ['D:\\Anime\\[ANi] Dungeon Meshi - 01.mkv'] },
+        series,
+      )?.key,
+    ).toBe('a2')
+  })
+
+  it('路径未命中时回退到规范化大小写无关的标题包含匹配，优先匹配更具体标题', () => {
+    const series = groupSeries([
+      cluster('s1', [item('a1', 1)], { matched: { anilistId: 1, title: '葬送的芙莉莲' }, latestMtimeMs: 1000 }),
+      cluster('s2', [item('b1', 1)], { matched: { anilistId: 2, title: '葬送的芙莉莲 第二季' }, latestMtimeMs: 2000 }),
+      cluster('romaji', [item('c1', 1)], { title: 'Dungeon Meshi', matched: { anilistId: 3, title: '迷宫饭' }, latestMtimeMs: 1500 }),
+    ])
+    expect(
+      matchSeriesForDownload({ title: '[ANi] 葬送的芙莉莲 第二季 - 01 [1080P]', paths: [] }, series)?.key,
+    ).toBe('a2')
+    expect(
+      matchSeriesForDownload({ title: 'dungeon meshi s01e05', paths: ['/tmp/other.mkv'] }, series)?.key,
+    ).toBe('a3')
+    expect(
+      matchSeriesForDownload({ title: '完全不相关的作品', paths: ['/tmp/unrelated.mkv'] }, series),
+    ).toBeNull()
   })
 })

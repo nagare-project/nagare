@@ -51,6 +51,8 @@ export interface LibrarySeries {
   clusters: LibraryCluster[]
   /** 本地有的集数：同一集的多个版本只算一次 */
   episodeCount: number
+  /** 所有本地分组中最新的文件修改时间（毫秒时间戳；缺失时为 0） */
+  latestMtimeMs: number
   season: number | null
 }
 
@@ -164,6 +166,7 @@ export function groupSeries(clusters: LibraryCluster[]): LibrarySeries[] {
       title: clusterDisplayTitle(cluster),
       clusters: [cluster],
       episodeCount: 0,
+      latestMtimeMs: 0,
       season: cluster.season,
     }
     if (work && !ambiguous) byWork.set(work.anilistId, series)
@@ -174,6 +177,7 @@ export function groupSeries(clusters: LibraryCluster[]): LibrarySeries[] {
     const works = ordered.map(clusterWork).filter((w): w is ClusterWork => w !== undefined)
     const work = works.find(w => w.confirmed) ?? works[0]
     const withCover = ordered.find(c => c.cover !== undefined)
+    const latestMtimeMs = ordered.reduce((max, c) => Math.max(max, c.latestMtimeMs ?? 0), 0)
     return {
       ...series,
       ...(work ? { work } : {}),
@@ -181,6 +185,7 @@ export function groupSeries(clusters: LibraryCluster[]): LibrarySeries[] {
       ...(withCover === undefined ? {} : { cover: withCover.cover, posterTones: withCover.posterTones ?? null }),
       clusters: ordered,
       episodeCount: localEpisodeCount(ordered),
+      latestMtimeMs,
       season: ordered[0]!.season,
     }
   })
@@ -306,4 +311,67 @@ export function mergeSeries(clusters: LibraryCluster[], options?: MergeSeriesOpt
     groups,
   }
   return { cluster, versions, owner }
+}
+
+function normalizeMatchTitle(text: string): string {
+  return text.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+function pathBaseName(filePath: string): string {
+  const trimmed = filePath.trim().replace(/[\\/]+$/, '')
+  const sep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  return sep >= 0 ? trimmed.slice(sep + 1) : trimmed
+}
+
+/**
+ * 把刚下载完成的任务对应到媒体库作品：
+ * 优先按下载文件路径的 basename 精确比对本地分组中的 fileName，
+ * 找不到时回退到规范化大小写无关的标题包含匹配（优先匹配更长、更新的作品）。
+ */
+export function matchSeriesForDownload(
+  notice: { title: string; paths: string[] },
+  seriesList: LibrarySeries[],
+): LibrarySeries | null {
+  if (seriesList.length === 0) return null
+  const noticeBasenames = new Set(
+    notice.paths
+      .map(pathBaseName)
+      .filter((name) => name.length > 0)
+      .map((name) => name.toLocaleLowerCase()),
+  )
+  if (noticeBasenames.size > 0) {
+    for (const series of seriesList) {
+      for (const cluster of series.clusters) {
+        for (const group of cluster.groups) {
+          for (const item of group.items) {
+            if (noticeBasenames.has(pathBaseName(item.fileName).toLocaleLowerCase())) {
+              return series
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const normNotice = normalizeMatchTitle(notice.title)
+  if (normNotice.length === 0) return null
+  let best: { series: LibrarySeries; score: number } | null = null
+  for (const series of seriesList) {
+    const candidates = [series.title, ...series.clusters.flatMap((c) => [c.title, clusterDisplayTitle(c)])]
+    for (const raw of candidates) {
+      const norm = normalizeMatchTitle(raw)
+      if (norm.length === 0) continue
+      if (normNotice.includes(norm) || norm.includes(normNotice)) {
+        const score = Math.min(norm.length, normNotice.length)
+        if (
+          best === null
+          || score > best.score
+          || (score === best.score && series.latestMtimeMs > best.series.latestMtimeMs)
+        ) {
+          best = { series, score }
+        }
+      }
+    }
+  }
+  return best?.series ?? null
 }

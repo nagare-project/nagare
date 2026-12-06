@@ -3,6 +3,7 @@
 import { RouterProvider, createMemoryHistory } from '@tanstack/react-router'
 import { act } from 'react'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SEEN_COMPLETED_AT_KEY } from '../torrent/DownloadsContext'
 import { createAppRouter } from '../../routes'
 import { mount } from '../../test/harness'
 import { installLocalStorage } from '../../test/storage'
@@ -104,6 +105,57 @@ describe('顶栏', () => {
     await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true })) })
     expect(container.querySelector('header input')).not.toBeNull()
     await unmount()
+  })
+
+  it('下载入口常驻顶栏：无活动任务或 401 时指向 /torrents 且不显示状态点', async () => {
+    const { container, unmount } = await mountAt('/library')
+    await settle()
+    const downloadLink = container.querySelector<HTMLAnchorElement>('header a.app-header-torrent')
+    expect(downloadLink?.getAttribute('href')).toBe('/torrents')
+    expect(downloadLink?.getAttribute('aria-label')).toBe('磁力下载')
+    expect(downloadLink?.querySelector('.app-header-torrent-dot')).toBeNull()
+    await unmount()
+  })
+
+  it('下载状态点：进行中显示蓝点，新完成显示绿点', async () => {
+    const mockFetch = (downloads: unknown[]) => vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/downloads') {
+        return new Response(JSON.stringify({ success: true, data: { dir: '/dl', downloads } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ success: false, error: '缺少或错误的鉴权 token' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+
+    // 进行中 -> 蓝点
+    vi.stubGlobal('fetch', mockFetch([
+      { id: 'a'.repeat(40), title: '芙莉莲', root: '/dl', state: 'downloading', addedAt: 1, bytesDone: 10, peers: 1, seeders: 1, downRate: 100 },
+    ]))
+    const activeView = await mountAt('/schedule')
+    await settle()
+    const activeLink = activeView.container.querySelector<HTMLAnchorElement>('header a.app-header-torrent')!
+    expect(activeLink.getAttribute('aria-label')).toBe('磁力下载（进行中）')
+    const activeDot = activeLink.querySelector('.app-header-torrent-dot')
+    expect(activeDot).not.toBeNull()
+    expect(activeDot?.classList.contains('app-header-torrent-dot--done')).toBe(false)
+    await activeView.unmount()
+
+    // 有新完成 -> 绿点
+    window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '1000')
+    vi.stubGlobal('fetch', mockFetch([
+      { id: 'b'.repeat(40), title: '芙莉莲', name: '葬送的芙莉莲', root: '/dl', state: 'done', addedAt: 1, completedAt: 5000, paths: ['/dl/1.mkv'], bytesDone: 10, peers: 0, seeders: 0, downRate: 0 },
+    ]))
+    const doneView = await mountAt('/schedule')
+    await settle()
+    const doneLink = doneView.container.querySelector<HTMLAnchorElement>('header a.app-header-torrent')!
+    expect(doneLink.getAttribute('aria-label')).toBe('磁力下载（有新完成）')
+    expect(doneLink.querySelector('.app-header-torrent-dot--done')).not.toBeNull()
+    await doneView.unmount()
   })
 })
 

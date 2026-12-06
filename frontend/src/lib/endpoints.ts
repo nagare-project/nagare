@@ -113,6 +113,8 @@ export interface LibraryCluster {
   /** 归簇置信度 0–1；低于阈值且没认过作品时界面标「待确认」 */
   confidence: number
   episodeCount: number
+  /** 簇内所有视频文件中最新的修改时间（毫秒时间戳）；旧后端未返回或空簇时缺省 */
+  latestMtimeMs?: number
   /**
    * 可直接放进 <img src> 的本机封面地址；缺省表示【还没有图】。
    * 封面来自 animego 匹配：扫描后后台识别会给每个分组补上，识别完成之前、
@@ -510,6 +512,21 @@ export interface DirListing {
 /** 本机目录浏览：添加媒体库文件夹时逐层点选，不必手敲绝对路径 */
 export function browseDirs(path: string, signal?: AbortSignal): Promise<DirListing> {
   return apiFetch<DirListing>(`/api/fs/dirs?path=${encodeURIComponent(path)}`, { signal })
+}
+
+/** POST /api/fs/pick-dir 的 data 载荷 */
+export interface PickDirResult {
+  /** 当前平台是否支持系统原生文件夹选择框；false 时回退到内嵌目录浏览 */
+  supported: boolean
+  /** 用户是否取消了选择 */
+  cancelled: boolean
+  /** 选中的文件夹绝对路径；取消或不支持时缺省 */
+  path?: string
+}
+
+/** 调起系统原生文件夹选择框（macOS）；不支持的平台返回 supported: false */
+export async function pickDir(opts?: { initialDir?: string; prompt?: string }): Promise<PickDirResult> {
+  return requestJson<PickDirResult>('/api/fs/pick-dir', 'POST', opts ?? {})
 }
 
 /** 重新探测 mpv（用户装完后不用重启）；返回与 settings.mpv 同构的结果 */

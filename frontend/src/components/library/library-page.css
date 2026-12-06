@@ -37,6 +37,16 @@
 .library-collection .poster-tile-title { margin: 10px 0 4px; font-size: var(--type-label-size); font-weight: 600; line-height: 1.35; }
 .library-collection .poster-tile-meta { margin: 0; font-size: 12.5px; color: var(--text-secondary); }
 
+/* 刚下载入库的作品卡：左上角「刚入库」信息徽标（DESIGN.md 颜色规则 6）、微高亮描边与轻淡入上浮 */
+@keyframes poster-fresh-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.poster-tile--fresh { animation: poster-fresh-in var(--dur-medium) var(--ease-emphasized) both; }
+.library-collection .poster-tile--fresh .poster-tile-art { box-shadow: 0 0 0 1.5px rgba(90, 200, 250, 0.55); }
+.poster-tile-badge--new { position: absolute; top: var(--sp-sm); left: var(--sp-sm); z-index: 1; pointer-events: none; background: var(--badge-scrim); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); color: var(--teal); }
+.poster-tile--fresh .poster-tile-badges { justify-content: flex-end; }
+
 /* ---------- ③ 还没认出的分组：默认折叠 ---------- */
 
 .unrec { border-top: 1px solid var(--hairline); padding-top: var(--sp-md); }
@@ -81,4 +91,5 @@
 @media (prefers-reduced-motion: reduce) {
   .collection-filter, .library-collection .poster-tile-art, .unrec-hit, .unrec-summary::before { transition: none; }
   .library-collection .poster-tile-hit:hover .poster-tile-art { transform: none; }
+  .poster-tile--fresh { animation: none; }
 }

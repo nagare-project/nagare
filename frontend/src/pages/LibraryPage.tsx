@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { ContinueSection } from '../components/library/ContinueSection'
 import { LibraryCollection } from '../components/library/LibraryCollection'
@@ -11,6 +11,7 @@ import { readSkipFolders, writeSkipFolders } from '../components/library/onboard
 import { NowPlayingBar } from '../components/library/NowPlayingBar'
 import { ScanDrops } from '../components/library/ScanDrops'
 import { SyncAlert } from '../components/library/SyncAlert'
+import { useDownloadsOptional } from '../components/torrent/DownloadsContext'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
 import { useLibrary } from '../hooks/useLibrary'
 import { usePlayerStatus } from '../hooks/usePlayerStatus'
@@ -22,7 +23,7 @@ import type { Platform } from '../lib/endpoints'
 import type { SettingsState } from '../hooks/useSettings'
 import { inFlight } from '../lib/busy'
 import { errorText, formatClock } from '../lib/format'
-import { groupSeries } from '../lib/librarySeries'
+import { groupSeries, matchSeriesForDownload } from '../lib/librarySeries'
 import { mono } from '../theme'
 import '../components/library/library.css'
 import '../components/library/library-page.css'
@@ -47,6 +48,29 @@ export function LibraryPage() {
   const library = useLibrary({ watchIdentify: true, autoRescan: true })
   const settings = useSettings()
   const player = usePlayerStatus()
+  const downloads = useDownloadsOptional()
+
+  // 在媒体库页停留期间若有新的下载完成记录，立即刷新媒体库，让新作品第一时间排到首位
+  const seenDoneIdsRef = useRef<Set<string>>(
+    new Set((downloads?.recentDone ?? []).map((item) => item.id)),
+  )
+  const reloadLibrary = library.reload
+  useEffect(() => {
+    const recent = downloads?.recentDone
+    if (!recent) return
+    let hasNew = false
+    const nextIds = new Set<string>()
+    for (const item of recent) {
+      nextIds.add(item.id)
+      if (!seenDoneIdsRef.current.has(item.id)) {
+        hasNew = true
+      }
+    }
+    seenDoneIdsRef.current = nextIds
+    if (hasNew) {
+      void reloadLibrary()
+    }
+  }, [downloads?.recentDone, reloadLibrary])
 
   const [notice, setNotice] = useState<Notice | null>(null)
   const [pendingFileId, setPendingFileId] = useState<string | null>(null)
@@ -329,11 +353,45 @@ function LibraryBody({
   const [skipFolders, setSkipFolders] = useState(readSkipFolders)
   const [quickPlayKey, setQuickPlayKey] = useState<string | null>(null)
   const quickPlayOpener = useRef<HTMLElement | null>(null)
+  const downloads = useDownloadsOptional()
+
+  const series = useMemo(
+    () => (state.phase === 'ready' ? groupSeries(state.data.clusters) : []),
+    [state],
+  )
+  const seriesRef = useRef(series)
+  seriesRef.current = series
+
+  const freshKeys = useMemo(() => {
+    const keys = new Set<string>()
+    const recent = downloads?.recentDone
+    if (!recent || recent.length === 0 || series.length === 0) return keys
+    for (const notice of recent) {
+      const matched = matchSeriesForDownload(notice, series)
+      if (matched) keys.add(matched.key)
+    }
+    return keys
+  }, [downloads?.recentDone, series])
+
+  const registerLibraryPlay = downloads?.registerLibraryPlay
+  useEffect(() => {
+    if (!registerLibraryPlay) return
+    registerLibraryPlay((notice) => {
+      const current = seriesRef.current
+      if (current.length === 0) return false
+      const matched = matchSeriesForDownload(notice, current)
+      const target = matched ?? [...current].sort((a, b) => b.latestMtimeMs - a.latestMtimeMs)[0]!
+      quickPlayOpener.current = null
+      setQuickPlayKey(target.key)
+      return true
+    })
+    return () => registerLibraryPlay(null)
+  }, [registerLibraryPlay])
 
   const quickPlaySeries = useMemo(() => {
-    if (quickPlayKey === null || state.phase !== 'ready') return null
-    return groupSeries(state.data.clusters).find((s) => s.key === quickPlayKey) ?? null
-  }, [quickPlayKey, state])
+    if (quickPlayKey === null) return null
+    return series.find((s) => s.key === quickPlayKey) ?? null
+  }, [quickPlayKey, series])
 
   function chooseSkip(skip: boolean): void {
     writeSkipFolders(skip)
@@ -417,9 +475,10 @@ function LibraryBody({
       <LibraryCollection
         clusters={clusters}
         identifying={state.data.identify?.running === true}
-        onOpenQuickPlay={(series, opener) => {
+        {...(freshKeys.size > 0 ? { freshKeys } : {})}
+        onOpenQuickPlay={(targetSeries, opener) => {
           quickPlayOpener.current = opener
-          setQuickPlayKey(series.key)
+          setQuickPlayKey(targetSeries.key)
         }}
       />
       <QuickPlaySheet

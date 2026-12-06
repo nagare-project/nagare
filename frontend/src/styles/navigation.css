@@ -140,11 +140,14 @@ html:has(.nav-drawer[open]) { overflow: hidden; scrollbar-gutter: stable; }
   position: absolute;
   top: 8px;
   right: 8px;
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: var(--radius-full);
   background: var(--accent);
-  box-shadow: 0 0 0 2px var(--bg);
+  box-shadow: 0 0 0 1.5px var(--bg);
+}
+.app-header-torrent-dot--done {
+  background: var(--success);
 }
 
 /* ---------- 搜索：放大镜向左展开 ---------- */

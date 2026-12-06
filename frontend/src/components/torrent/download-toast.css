@@ -1,0 +1,148 @@
+/* ============================================================
+   全局下载完成提示胶囊（DESIGN.md「全局提示」）。
+   颜色、圆角、阴影、动效一律取 tokens.css。
+   ============================================================ */
+
+.download-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: min(40rem, calc(100vw - 32px));
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--toast-border);
+  border-radius: var(--radius-full);
+  background: var(--toast);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  box-shadow: var(--shadow-toast);
+  color: var(--text);
+  font-size: var(--type-label-size);
+  line-height: 1.4;
+  transform: translateX(-50%);
+  animation: download-toast-in var(--dur-toast-in) var(--ease-emphasized);
+}
+
+.download-toast-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--success);
+}
+
+.download-toast-body {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-sm);
+  min-width: 0;
+}
+
+.download-toast-title {
+  max-width: 15rem;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.download-toast-text {
+  flex: none;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.download-toast-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--bg-fill);
+  color: var(--accent-on-elevated);
+  font: inherit;
+  font-size: var(--type-label-size);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-short) var(--ease-standard);
+}
+
+.download-toast-action:hover {
+  background: var(--bg-fill-hover);
+}
+
+.download-toast-close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    color var(--dur-short) var(--ease-standard),
+    background-color var(--dur-short) var(--ease-standard);
+}
+
+.download-toast-close:hover {
+  color: var(--text);
+  background: var(--bg-fill-hover);
+}
+
+@keyframes download-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%);
+  }
+}
+
+@media (max-width: 600px) {
+  .download-toast {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 8px 8px 14px;
+    border-radius: var(--radius-lg);
+  }
+
+  /* 窄屏先省略作品名，动作文字不省略（DESIGN.md「全局提示」） */
+  .download-toast-title {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .download-toast-action,
+  .download-toast-close {
+    min-height: var(--touch-min);
+  }
+
+  .download-toast-close {
+    min-width: var(--touch-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .download-toast {
+    animation: none;
+  }
+
+  .download-toast-action,
+  .download-toast-close {
+    transition: none;
+  }
+}

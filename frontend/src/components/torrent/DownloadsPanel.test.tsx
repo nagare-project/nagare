@@ -1,80 +1,311 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../lib/api'
 import { getByRole } from '../../test/queries'
 import { mount } from '../../test/harness'
-import { fetchDownloads, removeDownload } from '../../lib/endpoints'
-import type { DownloadTask } from '../../lib/endpoints'
+import { installLocalStorage } from '../../test/storage'
+import {
+  browseDirs,
+  fetchDownloads,
+  fetchLibrary,
+  fetchSettings,
+  pickDir,
+  removeDownload,
+  updateTorrentConfig,
+} from '../../lib/endpoints'
+import type { DirListing, DownloadTask, LibraryData, PickDirResult, SettingsData } from '../../lib/endpoints'
+import { DownloadsProvider, SEEN_COMPLETED_AT_KEY } from './DownloadsContext'
 import { DownloadsPanel } from './DownloadsPanel'
 
 vi.mock('../../lib/endpoints', async original => ({
   ...await original<typeof import('../../lib/endpoints')>(),
-  fetchDownloads: vi.fn(), removeDownload: vi.fn(),
+  fetchDownloads: vi.fn(),
+  removeDownload: vi.fn(),
+  fetchLibrary: vi.fn(),
+  fetchSettings: vi.fn(),
+  updateTorrentConfig: vi.fn(),
+  pickDir: vi.fn(),
+  browseDirs: vi.fn(),
 }))
 
 const task = (extra: Partial<DownloadTask>): DownloadTask => ({
-  id: 'a'.repeat(40), title: '[LoliHouse] 葬送的芙莉莲 [01-28 合集]', root: '/dl', state: 'downloading',
-  addedAt: 1, bytesDone: 0, peers: 0, seeders: 0, downRate: 0, ...extra,
+  id: 'a'.repeat(40),
+  title: '[LoliHouse] 葬送的芙莉莲 [01-28 合集]',
+  root: '/dl',
+  state: 'downloading',
+  addedAt: 1,
+  bytesDone: 0,
+  peers: 0,
+  seeders: 0,
+  downRate: 0,
+  ...extra,
 })
+
+const SETTINGS_STUB: SettingsData = {
+  version: '0.1.0',
+  platform: 'darwin',
+  arch: 'arm64',
+  dataDir: '/data',
+  logPath: '/log',
+  mpv: { found: true },
+  animego: { loggedIn: false, baseUrl: 'https://animego.example' },
+  player: { anime4k: 'off' },
+  background: { mode: 'dock' },
+  torrent: {
+    enabled: true,
+    seeding: false,
+    trackers: ['udp://custom.invalid:80'],
+    useDefaultTrackers: true,
+    defaultTrackers: ['udp://default.invalid:80'],
+    portForwarding: true,
+    listenPort: 6881,
+    cacheDir: '/cache',
+    cacheBytes: 0,
+    downloadDir: '/Users/you/Downloads/nagare',
+    downloadDirIsDefault: true,
+    restartRequired: false,
+  },
+}
+
+const EMPTY_LIBRARY: LibraryData = {
+  folders: [],
+  clusters: [],
+  continueWatching: [],
+  scannedAt: null,
+}
 
 beforeEach(() => {
   vi.useFakeTimers()
+  installLocalStorage()
   vi.mocked(fetchDownloads).mockReset()
   vi.mocked(removeDownload).mockReset().mockResolvedValue(undefined)
+  vi.mocked(fetchLibrary).mockReset().mockResolvedValue(EMPTY_LIBRARY)
+  vi.mocked(fetchSettings).mockReset().mockResolvedValue(SETTINGS_STUB)
+  vi.mocked(updateTorrentConfig).mockReset().mockResolvedValue(SETTINGS_STUB.torrent!)
+  vi.mocked(pickDir).mockReset().mockResolvedValue({ supported: false, cancelled: false } satisfies PickDirResult)
+  vi.mocked(browseDirs).mockReset().mockResolvedValue({ path: '', parent: '', dirs: [], truncated: false } satisfies DirListing)
 })
+
 afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('磁力任务页的下载列表', () => {
-  it('列出在下的、下完的、失败的：进度、速度、落点、原因都看得见', async () => {
-    vi.mocked(fetchDownloads).mockResolvedValue({ dir: '/Users/you/Downloads/nagare', downloads: [
-      task({ name: '葬送的芙莉莲', size: 4 * 2 ** 30, bytesDone: 2 ** 30, downRate: 2 * 2 ** 20, peers: 12 }),
-      task({ id: 'b'.repeat(40), state: 'metadata', title: '[老番] 某作品 01-26' }),
-      task({ id: 'c'.repeat(40), state: 'done', name: '剧场版', size: 3 * 2 ** 30, bytesDone: 3 * 2 ** 30, paths: ['/Users/you/Downloads/nagare/剧场版.mkv'] }),
-      task({ id: 'd'.repeat(40), state: 'failed', error: '这是私有站（PT）的种子，nagare 不下载' }),
-    ] })
+describe('磁力下载页主列表（DownloadsPanel）', () => {
+  it('列出下载中、找分享者、已完成、失败任务，支持筛选与 ETA/封面匹配展示', async () => {
+    vi.mocked(fetchLibrary).mockResolvedValue({
+      ...EMPTY_LIBRARY,
+      clusters: [
+        {
+          clusterKey: 'frieren',
+          title: '葬送的芙莉莲',
+          season: 1,
+          confidence: 1,
+          episodeCount: 28,
+          cover: '/api/art/frieren.jpg',
+          groups: [],
+        },
+      ],
+    })
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/Users/you/Downloads/nagare',
+      downloads: [
+        task({
+          name: '葬送的芙莉莲',
+          size: 4 * 2 ** 30,
+          bytesDone: 2 ** 30,
+          downRate: 2 * 2 ** 20,
+          peers: 12,
+        }),
+        task({ id: 'b'.repeat(40), state: 'metadata', title: '[老番] 某作品 01-26' }),
+        task({
+          id: 'c'.repeat(40),
+          state: 'done',
+          name: '剧场版',
+          size: 3 * 2 ** 30,
+          bytesDone: 3 * 2 ** 30,
+          completedAt: new Date(2026, 11, 6, 14, 30).getTime(),
+          paths: ['/Users/you/Downloads/nagare/剧场版.mkv'],
+        }),
+        task({ id: 'd'.repeat(40), state: 'failed', error: '这是私有站（PT）的种子，nagare 不下载' }),
+      ],
+    })
+
     const { container, unmount } = await mount(<DownloadsPanel />)
-    const items = [...container.querySelectorAll('.download-item')]
-    expect(container.textContent).toContain('下载目录：/Users/you/Downloads/nagare')
-    expect(items).toHaveLength(4)
-    expect(items[0]?.textContent).toContain('下载中 25%')
-    expect(items[0]?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('25')
-    expect(items[0]?.textContent).toContain('分享者 12')
-    expect(items[1]?.textContent).toContain('正在找分享者')
-    expect(items[1]?.textContent).toContain('还没连上分享这个种子的人')
-    expect(items[2]?.textContent).toContain('已完成')
-    expect(items[2]?.textContent).toContain('/Users/you/Downloads/nagare/剧场版.mkv')
-    // 下完的任务给一个去媒体库的入口（媒体库在 /library）
-    const toLibrary = [...(items[2]?.querySelectorAll('a') ?? [])].find((a) => a.textContent === '去媒体库')
+    const rows = [...container.querySelectorAll('.task-row')]
+    expect(container.querySelector('.dir-chip-path')?.textContent).toBe('/Users/you/Downloads/nagare')
+    expect(rows).toHaveLength(4)
+
+    // 第一条：匹配到封面，显示 7×7 状态点、进度条、百分比、速度、剩余时间、分享者
+    expect(rows[0]?.querySelector('.task-thumb-img')?.getAttribute('src')).toBe('/api/art/frieren.jpg')
+    expect(rows[0]?.querySelector('.task-thumb-dot')).not.toBeNull()
+    expect(rows[0]?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('25')
+    expect(rows[0]?.querySelector('.task-pct')?.textContent).toBe('25%')
+    expect(rows[0]?.textContent).toContain('剩余')
+    expect(rows[0]?.textContent).toContain('分享者 12')
+
+    // 第二条：无封面回退到状态图标块 + 正在找分享者胶囊
+    expect(rows[1]?.querySelector('.task-tile')).not.toBeNull()
+    expect(rows[1]?.textContent).toContain('正在找分享者')
+    expect(rows[1]?.textContent).toContain('还没连上分享这个种子的人')
+
+    // 第三条：已完成 + 完成时刻 + 路径 + 去媒体库入口
+    expect(rows[2]?.textContent).toContain('完成于 14:30')
+    expect(rows[2]?.textContent).toContain('/Users/you/Downloads/nagare/剧场版.mkv')
+    const toLibrary = [...(rows[2]?.querySelectorAll('a') ?? [])].find((a) => a.textContent === '去媒体库')
     expect(toLibrary?.getAttribute('href')).toBe('/library')
-    expect(items[3]?.textContent).toContain('私有站')
+
+    // 第四条：失败原因
+    expect(rows[3]?.textContent).toContain('失败')
+    expect(rows[3]?.textContent).toContain('私有站')
+
+    // 分段筛选：下载中 2、已完成 1
+    const activeTab = getByRole(container, 'button', { name: /^下载中/ })
+    await act(async () => activeTab.click())
+    expect(container.querySelectorAll('.task-row')).toHaveLength(2)
+
+    const doneTab = getByRole(container, 'button', { name: /^已完成/ })
+    await act(async () => doneTab.click())
+    expect(container.querySelectorAll('.task-row')).toHaveLength(1)
+
     await unmount()
   })
 
-  it('没有下载时说明怎么下；取消正在下的那条会删掉已下载部分并刷新列表', async () => {
+  it('媒体库接口失败时静默回退到状态图标块，不阻断下载列表', async () => {
+    vi.mocked(fetchLibrary).mockRejectedValue(new Error('library offline'))
+    vi.mocked(fetchDownloads).mockResolvedValue({ dir: '/dl', downloads: [task({ size: 100, bytesDone: 50 })] })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    expect(container.querySelectorAll('.task-row')).toHaveLength(1)
+    expect(container.querySelector('.task-tile')).not.toBeNull()
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    await unmount()
+  })
+
+  it('没有下载时展示空态；取消下载与清空已完成记录正常工作', async () => {
     vi.mocked(fetchDownloads).mockResolvedValueOnce({ dir: '/dl', downloads: [] })
     const empty = await mount(<DownloadsPanel />)
-    expect(empty.container.textContent).toContain('还没有下载')
+    expect(empty.container.textContent).toContain('还没有下载任务')
+    expect(empty.container.querySelector('.downloads-toolbar')).toBeNull()
     await empty.unmount()
 
-    vi.mocked(fetchDownloads).mockResolvedValueOnce({ dir: '/dl', downloads: [task({ size: 10, bytesDone: 5 })] })
+    vi.mocked(fetchDownloads)
+      .mockResolvedValueOnce({
+        dir: '/dl',
+        downloads: [
+          task({ id: 'a'.repeat(40), size: 10, bytesDone: 5 }),
+          task({ id: 'c'.repeat(40), state: 'done', name: '第一部' }),
+        ],
+      })
+      .mockResolvedValueOnce({
+        dir: '/dl',
+        downloads: [task({ id: 'c'.repeat(40), state: 'done', name: '第一部' })],
+      })
       .mockResolvedValue({ dir: '/dl', downloads: [] })
+
     const { container, unmount } = await mount(<DownloadsPanel />)
-    // 名字以看得见的字开头，后面补上是哪一条（读屏逐个按钮念时听得出来）
     const cancel = getByRole(container, 'button', { name: /^取消并删除已下载部分：/ })
     await act(async () => cancel.click())
-    expect(removeDownload).toHaveBeenCalledExactlyOnceWith('a'.repeat(40))
-    expect(container.querySelector('.download-item')).toBeNull()
+    expect(removeDownload).toHaveBeenCalledWith('a'.repeat(40))
+    expect(container.querySelectorAll('.task-row')).toHaveLength(1)
+
+    const clearDone = getByRole(container, 'button', { name: '清空已完成记录' })
+    await act(async () => clearDone.click())
+    expect(removeDownload).toHaveBeenCalledWith('c'.repeat(40))
+    expect(container.querySelector('.task-row')).toBeNull()
     await unmount()
   })
 
-  it('有在下的任务时 2 秒刷新一次', async () => {
+  it('点页头「更改」：原生选择器选定后保存配置并刷新；不支持时展开内嵌 FolderBrowser', async () => {
+    vi.mocked(fetchDownloads)
+      .mockResolvedValueOnce({ dir: '/Users/you/Downloads/nagare', downloads: [] })
+      .mockResolvedValue({ dir: '/Volumes/SSD/Anime', downloads: [] })
+    vi.mocked(pickDir).mockResolvedValueOnce({
+      supported: true,
+      cancelled: false,
+      path: '/Volumes/SSD/Anime',
+    } satisfies PickDirResult)
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    await act(async () => getByRole(container, 'button', { name: '更改' }).click())
+
+    expect(pickDir).toHaveBeenCalledExactlyOnceWith({
+      initialDir: '/Users/you/Downloads/nagare',
+      prompt: '选择下载目录',
+    })
+    expect(fetchSettings).toHaveBeenCalledTimes(1)
+    expect(updateTorrentConfig).toHaveBeenCalledExactlyOnceWith({
+      seeding: false,
+      portForwarding: true,
+      listenPort: 6881,
+      trackers: ['udp://custom.invalid:80'],
+      useDefaultTrackers: true,
+      downloadDir: '/Volumes/SSD/Anime',
+    })
+    expect(container.querySelector('.dir-chip-path')?.textContent).toBe('/Volumes/SSD/Anime')
+
+    // 再次点击，这次返回 409 报错
+    vi.mocked(pickDir).mockRejectedValueOnce(new ApiError('文件夹选择窗口已打开，请先完成或取消当前选择', 409))
+    await act(async () => getByRole(container, 'button', { name: '更改' }).click())
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('文件夹选择窗口已打开，请先完成或取消当前选择')
+    expect(container.querySelector('.folder-browser')).toBeNull()
+
+    // 再次点击，这次不支持原生选择器 -> 展开内嵌目录浏览并选定保存
+    vi.mocked(pickDir).mockResolvedValueOnce({ supported: false, cancelled: false } satisfies PickDirResult)
+    vi.mocked(browseDirs)
+      .mockResolvedValueOnce({
+        path: '',
+        parent: '',
+        dirs: [{ name: '下载', path: '/Users/you/Downloads' }],
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        path: '/Users/you/Downloads',
+        parent: '/Users/you',
+        dirs: [],
+        truncated: false,
+      })
+
+    await act(async () => getByRole(container, 'button', { name: '更改' }).click())
+    expect(container.querySelector('.folder-browser')).not.toBeNull()
+    const item = container.querySelector<HTMLButtonElement>('.folder-browser-item')!
+    await act(async () => item.click())
+    await act(async () => getByRole(container, 'button', { name: '选择这个文件夹' }).click())
+
+    expect(updateTorrentConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ downloadDir: '/Users/you/Downloads' }),
+    )
+    expect(container.querySelector('.folder-browser')).toBeNull()
+    await unmount()
+  })
+
+  it('独立挂载且有下载中任务时每 2 秒刷新一次', async () => {
     vi.mocked(fetchDownloads).mockResolvedValue({ dir: '/dl', downloads: [task({})] })
     const { unmount } = await mount(<DownloadsPanel />)
     expect(fetchDownloads).toHaveBeenCalledTimes(1)
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
     expect(fetchDownloads).toHaveBeenCalledTimes(2)
+    await unmount()
+  })
+
+  it('挂在 DownloadsProvider 内时标出「刚完成」胶囊并在进入时清零未读', async () => {
+    window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '1000')
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/dl',
+      downloads: [
+        task({ id: 'c'.repeat(40), state: 'done', name: '刚下完的新番', completedAt: 5000 }),
+      ],
+    })
+
+    const { container, unmount } = await mount(
+      <DownloadsProvider>
+        <DownloadsPanel />
+      </DownloadsProvider>,
+    )
+    expect(container.querySelector('.task-pill--recent')?.textContent).toBe('刚完成')
+    expect(window.localStorage.getItem(SEEN_COMPLETED_AT_KEY)).toBe('5000')
     await unmount()
   })
 })

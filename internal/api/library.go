@@ -69,6 +69,8 @@ type ViewCluster struct {
 	Season       *int    `json:"season"`
 	Confidence   float64 `json:"confidence"`
 	EpisodeCount int     `json:"episodeCount"`
+	// LatestMtimeMs 是簇内全部视频文件中最新的修改时间（毫秒时间戳），供前端按最近更新排序。
+	LatestMtimeMs int64 `json:"latestMtimeMs,omitempty"`
 	// Cover 是可以直接放进 <img src> 的本机地址，空串表示还没有图。
 	// 「还没有图」是常态而非异常：封面来自播放前的 animego 匹配，
 	// 一部从未播过的番就是没有。界面必须有无图版式，不能把空串当错误。
@@ -455,11 +457,16 @@ func (s *LibraryService) viewLocked() (LibraryView, PosterToneSource) {
 			vc.Season = c.Representative.ParsedSeason
 		}
 		mainCount := 0
+		var latestMtimeMs int64
 		for _, it := range c.Items {
 			if it.ParsedKind == "main" {
 				mainCount++
 			}
+			if it.MTimeMs > latestMtimeMs {
+				latestMtimeMs = it.MTimeMs
+			}
 		}
+		vc.LatestMtimeMs = latestMtimeMs
 		if mainCount > 0 {
 			vc.EpisodeCount = mainCount
 		} else {

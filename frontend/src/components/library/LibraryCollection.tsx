@@ -16,6 +16,8 @@ const isUnrecognized = (s: LibrarySeries) => s.work === undefined && s.clusters.
 export interface LibraryCollectionProps {
   clusters: LibraryCluster[]
   identifying?: boolean
+  /** 刚下载完成入库的作品 key 集合，用于在海报卡上显示「刚入库」徽标 */
+  freshKeys?: ReadonlySet<string>
   onOpenQuickPlay?: (series: LibrarySeries, opener: HTMLElement) => void
 }
 
@@ -25,10 +27,10 @@ export interface LibraryCollectionProps {
  * 留在网格里（「认作品中…」），认出后原地换成海报，不跳位。
  * 只筛选已扫描的真实文件，筛选与排序不修改库或播放进度。
  */
-export function LibraryCollection({ clusters, identifying = false, onOpenQuickPlay }: LibraryCollectionProps) {
+export function LibraryCollection({ clusters, identifying = false, freshKeys, onOpenQuickPlay }: LibraryCollectionProps) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
-  const [sort, setSort] = useState('default')
+  const [sort, setSort] = useState('newest')
   const series = useMemo(() => groupSeries(clusters), [clusters])
   const visible = useMemo(() => {
     const q = query.trim().toLocaleLowerCase()
@@ -43,6 +45,7 @@ export function LibraryCollection({ clusters, identifying = false, onOpenQuickPl
       if (filter === 'completed') return progress.total > 0 && progress.completed === progress.total
       return true
     })
+    if (sort === 'newest') matches.sort((a, b) => b.latestMtimeMs - a.latestMtimeMs)
     if (sort === 'title') matches.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'))
     if (sort === 'episodes') matches.sort((a, b) => b.episodeCount - a.episodeCount)
     return matches
@@ -81,7 +84,7 @@ export function LibraryCollection({ clusters, identifying = false, onOpenQuickPl
             <input className="input" type="text" inputMode="search" aria-label="筛选媒体库" placeholder="搜索媒体库…" value={query} onChange={(e) => setQuery(e.target.value)} />
           </label>
           <select className="input collection-sort" aria-label="媒体库排序" value={sort} onChange={(e) => setSort(e.target.value)}>
-            <option value="default">默认排序</option><option value="title">名称</option><option value="episodes">集数最多</option>
+            <option value="newest">最近新增</option><option value="title">名称</option><option value="episodes">集数最多</option>
           </select>
         </div>
       </div>
@@ -89,6 +92,7 @@ export function LibraryCollection({ clusters, identifying = false, onOpenQuickPl
         <PosterGrid
           series={grid}
           {...(pendingKeys === undefined ? {} : { pendingKeys })}
+          {...(freshKeys === undefined ? {} : { freshKeys })}
           onOpenQuickPlay={onOpenQuickPlay}
         />
       )}

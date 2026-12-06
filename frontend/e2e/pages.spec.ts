@@ -183,6 +183,7 @@ test.describe('宽屏（1440px）', () => {
 
   test('新手引导（一个文件夹都没有）：四项准备、可用键盘打开「浏览…」，整页无 serious / critical 问题', async ({ page }) => {
     await stubJson(page, 'GET', '/api/library', { folders: [], clusters: [], continueWatching: [], scannedAt: null })
+    await stubJson(page, 'POST', '/api/fs/pick-dir', { supported: false, cancelled: false })
     await stubJson(page, 'GET', '/api/fs/dirs', { path: '', parent: '', dirs: [{ name: '主目录', path: '/Users/you' }, { name: '影片', path: '/Users/you/Movies' }], truncated: false })
     const problems = watchProblems(page)
     await openApp(page, '/library')

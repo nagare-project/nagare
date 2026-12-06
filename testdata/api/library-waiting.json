@@ -35,6 +35,7 @@
         "season": null,
         "confidence": 0.7,
         "episodeCount": 2,
+        "latestMtimeMs": 1788249600000,
         "cover": "/art/cap-art/assoc/20a0c072?v=154587-1792047600000",
         "association": {
           "mode": "manual",
@@ -123,6 +124,7 @@
         "season": null,
         "confidence": 0.5,
         "episodeCount": 1,
+        "latestMtimeMs": 1788249600000,
         "cover": "/art/cap-art/%5BANi%5D%20Bocchi%20the%20Rock%21%20-%2001%20%5B1080P%5D%5BBaha%5D%5BWEB-DL%5D%5BAAC%20AVC%5D%5BCHT%5D.mp4%7C2097152%7C1788249600000?v=1792062000000",
         "matched": {
           "anilistId": 130003,
@@ -167,6 +169,7 @@
         "season": null,
         "confidence": 0.5,
         "episodeCount": 1,
+        "latestMtimeMs": 1788249600000,
         "association": {
           "mode": "none",
           "setAt": 1792051200000
