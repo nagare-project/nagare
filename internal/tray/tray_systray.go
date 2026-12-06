@@ -26,6 +26,7 @@ func Run(ctx context.Context, opts Options) {
 		return
 	}
 	onReady := func() {
+		setPickDirLoopRunning(true)
 		systray.SetTooltip("tomoru v" + opts.Version + " · " + opts.Address)
 		applyIcon()
 		if leftClickOpens(opts) {
@@ -45,13 +46,18 @@ func Run(ctx context.Context, opts Options) {
 			}
 		}
 	}
+	onExit := func() {
+		setPickDirLoopRunning(false)
+	}
 	if opts.Loop != nil {
 		// 消息循环归调用方（Windows 桌面窗口）：Register 在这个线程上建好托盘的隐藏窗口，Loop 处理它的消息
-		systray.Register(onReady, nil)
+		systray.Register(onReady, onExit)
+		defer setPickDirLoopRunning(false)
 		opts.Loop()
 		return
 	}
-	systray.Run(onReady, nil)
+	defer setPickDirLoopRunning(false)
+	systray.Run(onReady, onExit)
 }
 
 // menuChans 是菜单里会产生事件的那几项；不产生事件的（版本、地址）只是显示。
@@ -129,12 +135,14 @@ func dispatch(ctx context.Context, opts Options, m menuChans, terminateCh <-chan
 				opts.OnAbout()
 			}
 		case <-m.quit:
+			setPickDirLoopRunning(false)
 			if opts.OnQuit != nil {
 				opts.OnQuit()
 			}
 			quit()
 			return
 		case <-terminateCh:
+			setPickDirLoopRunning(false)
 			if opts.OnQuit != nil {
 				opts.OnQuit()
 			}
@@ -142,6 +150,7 @@ func dispatch(ctx context.Context, opts Options, m menuChans, terminateCh <-chan
 			replyTerminate()
 			return
 		case <-ctx.Done():
+			setPickDirLoopRunning(false)
 			quit()
 			return
 		}

@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { TorrentConfigData, TorrentSettings } from '../../lib/endpoints'
+import type { DirListing, PickDirResult, TorrentConfigData, TorrentSettings } from '../../lib/endpoints'
+import { ApiError } from '../../lib/api'
 import { getByRole, queryByRole } from '../../test/queries'
 import { mount } from '../../test/harness'
 
 const endpoints = vi.hoisted(() => ({
   updateTorrentConfig: vi.fn(),
   clearTorrentCache: vi.fn(),
+  browseDirs: vi.fn(),
+  pickDir: vi.fn(),
 }))
 vi.mock('../../lib/endpoints', () => endpoints)
 
@@ -95,6 +98,8 @@ const status = (container: HTMLElement): string =>
 beforeEach(() => {
   endpoints.updateTorrentConfig.mockResolvedValue(configResult())
   endpoints.clearTorrentCache.mockResolvedValue({ cacheBytes: 0 })
+  endpoints.browseDirs.mockResolvedValue({ path: '', parent: '', dirs: [], truncated: false } satisfies DirListing)
+  endpoints.pickDir.mockResolvedValue({ supported: false, cancelled: false } satisfies PickDirResult)
 })
 
 afterEach(async () => {
@@ -236,6 +241,183 @@ describe('TorrentCard · 下载目录', () => {
     expect(input.value).toBe('/Volumes/Anime')
     expect(container.textContent).not.toContain('有未保存的改动')
   })
+
+  it('系统原生选择器可用时：选定目录直接回填并标脏；取消时保持不变', async () => {
+    endpoints.pickDir
+      .mockResolvedValueOnce({ supported: true, cancelled: false, path: '/Volumes/SSD/Anime' } satisfies PickDirResult)
+      .mockResolvedValueOnce({ supported: true, cancelled: true } satisfies PickDirResult)
+
+    const { container } = await mountCard()
+    const browse = button(container, '浏览…')
+    const input = field<HTMLInputElement>(container, 'torrent-download-dir')
+
+    await act(async () => {
+      browse.click()
+    })
+    expect(endpoints.pickDir).toHaveBeenNthCalledWith(1, {
+      initialDir: SETTINGS.downloadDir,
+      prompt: '选择下载目录',
+    })
+    expect(input.value).toBe('/Volumes/SSD/Anime')
+    expect(container.textContent).toContain('有未保存的改动')
+    expect(container.querySelector('.folder-browser')).toBeNull()
+
+    await act(async () => {
+      browse.click()
+    })
+    expect(endpoints.pickDir).toHaveBeenNthCalledWith(2, {
+      initialDir: '/Volumes/SSD/Anime',
+      prompt: '选择下载目录',
+    })
+    expect(input.value).toBe('/Volumes/SSD/Anime')
+    expect(container.querySelector('.folder-browser')).toBeNull()
+  })
+
+  it('原生选择器返回 409 时展示中文错误且不打开内嵌浏览；其他错误回退到内嵌浏览', async () => {
+    endpoints.pickDir
+      .mockRejectedValueOnce(new ApiError('文件夹选择窗口已打开，请先完成或取消当前选择', 409))
+      .mockRejectedValueOnce(new ApiError('接口不可用', 404))
+
+    const { container } = await mountCard()
+    const browse = button(container, '浏览…')
+
+    await act(async () => {
+      browse.click()
+    })
+    expect(container.querySelector('.result--err[role="status"]')?.textContent).toBe(
+      '文件夹选择窗口已打开，请先完成或取消当前选择',
+    )
+    expect(container.querySelector('.folder-browser')).toBeNull()
+
+    await act(async () => {
+      browse.click()
+    })
+    expect(container.querySelector('.folder-browser')).not.toBeNull()
+  })
+
+  it('原生选择器打开期间连点「浏览…」不会重复发起请求', async () => {
+    let finish: (res: PickDirResult) => void = () => {}
+    endpoints.pickDir.mockImplementation(
+      () => new Promise<PickDirResult>((resolve) => { finish = resolve }),
+    )
+
+    const { container } = await mountCard()
+    const browse = button(container, '浏览…')
+
+    await act(async () => {
+      browse.click()
+      browse.click()
+    })
+    expect(endpoints.pickDir).toHaveBeenCalledTimes(1)
+    expect(browse.getAttribute('aria-disabled')).toBe('true')
+
+    await act(async () => {
+      finish({ supported: true, cancelled: true })
+    })
+    expect(browse.getAttribute('aria-disabled')).toBeNull()
+  })
+
+  it('点「浏览…」在原生选择器不支持时回退到逐层点选下载目录，选定后回填输入框、收起面板并还原焦点', async () => {
+    endpoints.browseDirs
+      .mockResolvedValueOnce({
+        path: '',
+        parent: '',
+        dirs: [{ name: '下载', path: '/Users/you/Downloads' }],
+        truncated: false,
+      } satisfies DirListing)
+      .mockResolvedValueOnce({
+        path: '/Users/you/Downloads',
+        parent: '/Users/you',
+        dirs: [{ name: 'Anime', path: '/Users/you/Downloads/Anime' }],
+        truncated: false,
+      } satisfies DirListing)
+      .mockResolvedValueOnce({
+        path: '/Users/you/Downloads/Anime',
+        parent: '/Users/you/Downloads',
+        dirs: [],
+        truncated: false,
+      } satisfies DirListing)
+    endpoints.updateTorrentConfig.mockResolvedValue(
+      configResult({ downloadDir: '/Users/you/Downloads/Anime', downloadDirIsDefault: false }),
+    )
+
+    const { container } = await mountCard()
+    const browse = button(container, '浏览…')
+    expect(browse.getAttribute('aria-expanded')).toBe('false')
+
+    await act(async () => {
+      browse.click()
+    })
+    expect(browse.getAttribute('aria-expanded')).toBe('true')
+    expect(container.querySelector('.folder-browser')).not.toBeNull()
+    expect(container.textContent).toContain('先点进要保存下载文件的文件夹')
+
+    const enter = (name: string) => {
+      const item = Array.from(container.querySelectorAll<HTMLButtonElement>('.folder-browser-item')).find((b) =>
+        b.textContent?.includes(name),
+      )
+      if (item === undefined) throw new Error(`找不到文件夹「${name}」`)
+      return item
+    }
+
+    await act(async () => {
+      enter('下载').click()
+    })
+    await act(async () => {
+      enter('Anime').click()
+    })
+    await act(async () => {
+      button(container, '选择这个文件夹').click()
+    })
+
+    expect(container.querySelector('.folder-browser')).toBeNull()
+    expect(browse.getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(browse)
+    expect(field<HTMLInputElement>(container, 'torrent-download-dir').value).toBe('/Users/you/Downloads/Anime')
+    expect(container.textContent).toContain('有未保存的改动')
+
+    await submit(container)
+    expect(endpoints.updateTorrentConfig).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ downloadDir: '/Users/you/Downloads/Anime' }),
+    )
+  })
+
+  it('在目录浏览器里点「取消」或按 Esc 只收起面板并还原焦点，不改动下载目录', async () => {
+    endpoints.browseDirs.mockResolvedValue({
+      path: '',
+      parent: '',
+      dirs: [{ name: '下载', path: '/Users/you/Downloads' }],
+      truncated: false,
+    } satisfies DirListing)
+
+    const { container } = await mountCard({
+      ...SETTINGS,
+      downloadDir: '/Volumes/Media',
+      downloadDirIsDefault: false,
+    })
+    const browse = button(container, '浏览…')
+
+    await act(async () => {
+      browse.click()
+    })
+    await act(async () => {
+      button(container, '取消').click()
+    })
+    expect(container.querySelector('.folder-browser')).toBeNull()
+    expect(document.activeElement).toBe(browse)
+    expect(field<HTMLInputElement>(container, 'torrent-download-dir').value).toBe('/Volumes/Media')
+
+    await act(async () => {
+      browse.click()
+    })
+    const panel = container.querySelector<HTMLElement>('.folder-browser')!
+    await act(async () => {
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(container.querySelector('.folder-browser')).toBeNull()
+    expect(document.activeElement).toBe(browse)
+    expect(field<HTMLInputElement>(container, 'torrent-download-dir').value).toBe('/Volumes/Media')
+  })
 })
 
 describe('TorrentCard · 重启提示', () => {
@@ -303,6 +485,8 @@ describe('TorrentCard · 引擎不可用', () => {
     expect(toggle(container, '自动端口映射').disabled).toBe(true)
     expect(field<HTMLInputElement>(container, 'torrent-listen-port').disabled).toBe(true)
     expect(field<HTMLTextAreaElement>(container, 'torrent-trackers').disabled).toBe(true)
+    expect(field<HTMLInputElement>(container, 'torrent-download-dir').disabled).toBe(true)
+    expect(button(container, '浏览…').disabled).toBe(true)
     expect(button(container, '保存').disabled).toBe(true)
     expect(button(container, '清空缓存').disabled).toBe(true)
   })

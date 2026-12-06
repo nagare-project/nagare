@@ -6,10 +6,15 @@ import { accessibleName, getAllByRole, getByRole, getByText, queryByRole, queryB
 import { ApiError } from '../../lib/api'
 import { fetchLibrary, playFile, stopPlayer } from '../../lib/endpoints'
 import type { LibraryCluster, LibraryData, PlayData } from '../../lib/endpoints'
+import { fetchEpisodeOffset } from '../../lib/episodeOffset'
 import { setAssociation } from '../../lib/associations'
 import { MediaPlayButton, nextLibraryEpisode } from './MediaPlayButton'
 
 vi.mock('../../lib/endpoints', () => ({ fetchLibrary: vi.fn(), playFile: vi.fn(), stopPlayer: vi.fn() }))
+vi.mock('../../lib/episodeOffset', async (original) => ({
+  ...(await original<typeof import('../../lib/episodeOffset')>()),
+  fetchEpisodeOffset: vi.fn(),
+}))
 vi.mock('../../lib/associations', async (original) => ({
   ...(await original<typeof import('../../lib/associations')>()),
   setAssociation: vi.fn(),
@@ -57,6 +62,7 @@ const close = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'clos
 
 beforeEach(() => {
   vi.mocked(fetchLibrary).mockReset().mockResolvedValue(data)
+  vi.mocked(fetchEpisodeOffset).mockReset().mockResolvedValue({ known: false, offset: 0 })
   vi.mocked(playFile).mockReset().mockResolvedValue(started)
   vi.mocked(stopPlayer).mockReset().mockResolvedValue(undefined)
   vi.mocked(setAssociation).mockReset().mockResolvedValue({ mode: 'manual', anilistId: 900, setAt: 2 })
@@ -435,6 +441,53 @@ describe('Discover 播放入口', () => {
     expect(listBtn.getAttribute('aria-pressed')).toBe('true')
     expect(container.querySelector('.ep-grid--list')).not.toBeNull()
     expect(playFile).not.toHaveBeenCalled()
+    await unmount()
+  })
+
+  it('跨季连续编号与分季编号混排时，按集号偏移映射到作品集号并匹配逐集标题', async () => {
+    const s2Media = {
+      id: 213805,
+      title: '冰之城墙 第二季',
+      episodes: 13,
+      watched: 1,
+      genres: [],
+      episodeTitles: [
+        { episode: 1, title: '曇雨天', airDate: '2026-10-01' },
+        { episode: 2, title: '走走停停', airDate: '2026-10-08' },
+        { episode: 3, title: '本心', airDate: '2026-10-15' },
+      ],
+    }
+    const nf: LibraryCluster = {
+      clusterKey: 'nf-s2', title: 'The.Ramparts.of.Ice', season: 2, episodeCount: 1, confidence: 0.9,
+      matched: { anilistId: 213805, title: '冰之城墙 第二季' },
+      groups: [{ groupKey: '__root__/s02e01', label: 's02e01', sortMode: 'episode', items: [
+        { fileId: 's02e01', fileName: 'The.Ramparts.of.Ice.S02E01.mkv', episode: 1, kind: 'main', resolution: '1080p', sizeBytes: 100, progress: { positionSec: 1400, durationSec: 1440, completed: true } },
+      ] }],
+    }
+    const sweet: LibraryCluster = {
+      clusterKey: 'sweet-s2', title: 'Koori no Jouheki', season: null, episodeCount: 2, confidence: 0.9,
+      matched: { anilistId: 213805, title: '冰之城墙 第二季' },
+      groups: [{ groupKey: '__root__/ep16', label: 'ep16', sortMode: 'episode', items: [
+        { fileId: 'koori-16', fileName: '[SweetSub] Koori no Jouheki - 16.mkv', episode: 16, kind: 'main', resolution: '1080p', group: 'SweetSub', sizeBytes: 100, progress: null },
+        { fileId: 'koori-17', fileName: '[SweetSub] Koori no Jouheki - 17.mp4', episode: 17, kind: 'main', resolution: '1080p', group: 'SweetSub', sizeBytes: 100, progress: null },
+      ] }],
+    }
+    vi.mocked(fetchLibrary).mockResolvedValue(withClusters(nf, sweet))
+    vi.mocked(fetchEpisodeOffset).mockResolvedValue({ known: true, offset: 14, ruleOffsets: [14] })
+    const reported = vi.fn()
+    const { container, unmount } = await mount(<MediaPlayButton media={s2Media} inline onPrimaryChange={reported} />)
+
+    expect(episodeRows(container).map(accessibleName)).toEqual([
+      '播放第 01 集：曇雨天（已看完）',
+      '播放第 02 集：走走停停（接下来）',
+      '播放第 03 集：本心（未看）',
+    ])
+    expect(container.textContent).not.toContain('库里没有')
+    expect(container.querySelector('.episode-toolbar-stat')?.textContent).toBe('已看 1 · 已入库 3 / 13')
+    const primary = reported.mock.lastCall?.[0]
+    expect(primary).toMatchObject({ label: '播放第 2 集', busy: false })
+    await act(async () => primary.play())
+    expect(playFile).toHaveBeenCalledExactlyOnceWith('koori-16')
     await unmount()
   })
 

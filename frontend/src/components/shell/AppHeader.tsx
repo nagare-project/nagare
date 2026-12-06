@@ -2,6 +2,7 @@ import { useId, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Icon } from '../ui/Icon'
 import { useTorrentPlayback } from '../torrent/TorrentPlayContext'
+import { useDownloadsOptional } from '../torrent/DownloadsContext'
 import { HeaderSearch } from './HeaderSearch'
 import { NavDrawer } from './NavDrawer'
 import { PRIMARY_NAV, navActiveOptions } from './navItems'
@@ -10,7 +11,7 @@ import '../../styles/navigation.css'
 
 /**
  * 应用顶栏（DESIGN.md「桌面顶栏」）。
- * ≥1024px：字标 · 主导航 · 搜索 / 磁力任务（有任务时才出现）/ 设置；
+ * ≥1024px：字标 · 主导航 · 搜索 / 磁力下载 / 设置；
  * <1024px：☰ · 字标 · 搜索，其余收进左侧抽屉。
  */
 export function AppHeader() {
@@ -21,7 +22,11 @@ export function AppHeader() {
   const [searchOpen, setSearchOpen] = useState(false)
   const { scrolled, hidden, instant } = useHeaderScroll(header, drawerOpen || searchOpen)
   const torrent = useTorrentPlayback()
+  const downloads = useDownloadsOptional()
   const torrentActive = torrent.state.phase === 'starting' || torrent.state.phase === 'selecting' || torrent.state.phase === 'streaming'
+  const hasActive = torrentActive || (downloads?.hasActive ?? false)
+  const hasUnreadDone = !hasActive && (downloads?.unreadDoneCount ?? 0) > 0
+  const torrentLabel = hasActive ? '磁力下载（进行中）' : hasUnreadDone ? '磁力下载（有新完成）' : '磁力下载'
 
   return (
     <>
@@ -46,12 +51,11 @@ export function AppHeader() {
           </nav>
           <div className="app-header-actions">
             <HeaderSearch open={searchOpen} onOpenChange={setSearchOpen} />
-            {torrentActive && (
-              <Link to="/torrents" className="app-header-icon app-header-torrent" aria-label="磁力任务（正在边下边播）" title="磁力任务">
-                <Icon name="download" size={20} />
-                <span className="app-header-torrent-dot" aria-hidden="true" />
-              </Link>
-            )}
+            <Link to="/torrents" className="app-header-icon app-header-torrent" aria-label={torrentLabel} title={torrentLabel}>
+              <Icon name="download" size={20} />
+              {hasActive && <span className="app-header-torrent-dot" aria-hidden="true" />}
+              {hasUnreadDone && <span className="app-header-torrent-dot app-header-torrent-dot--done" aria-hidden="true" />}
+            </Link>
             <Link to="/settings" className="app-header-icon app-header-settings" aria-label="设置" title="设置">
               <Icon name="settings" size={20} />
             </Link>

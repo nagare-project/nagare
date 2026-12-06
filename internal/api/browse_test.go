@@ -3,12 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,4 +230,329 @@ func TestBrowseRequiresTokenThroughTheRealServerChain(t *testing.T) {
 
 	assert.Equal(t, http.StatusUnauthorized, call(false))
 	assert.Equal(t, http.StatusOK, call(true))
+}
+
+// ── 系统原生文件夹选择（POST /api/fs/pick-dir） ──
+
+func stubNativeDirPicker(t *testing.T, fn func(ctx context.Context, prompt, initialDir string) (PickDirResult, error)) {
+	t.Helper()
+	orig := runNativeDirPicker
+	runNativeDirPicker = fn
+	t.Cleanup(func() { runNativeDirPicker = orig })
+}
+
+func TestPickDirSuccessAndInputSanitization(t *testing.T) {
+	initial := t.TempDir()
+	var gotPrompt, gotInitial string
+	stubNativeDirPicker(t, func(_ context.Context, prompt, initialDir string) (PickDirResult, error) {
+		gotPrompt, gotInitial = prompt, initialDir
+		return PickDirResult{Supported: true, Cancelled: false, Path: "/Volumes/Samsung_T5/animePlayList"}, nil
+	})
+
+	env := browseEnv()
+	// 含控制字符、换行与超长文本的 prompt 应被清洗并截断；合法存在的 initialDir 原样传给选择器。
+	longPrompt := "  选择\n番剧\t目录\x00" + strings.Repeat("啊", 150)
+	body, err := json.Marshal(map[string]string{
+		"initialDir": initial + string(filepath.Separator),
+		"prompt":     longPrompt,
+	})
+	require.NoError(t, err)
+
+	rec := env.do(t, http.MethodPost, "/api/fs/pick-dir", string(body))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var res PickDirResult
+	require.NoError(t, json.Unmarshal(decode(t, rec).Data, &res))
+	assert.Equal(t, PickDirResult{
+		Supported: true,
+		Cancelled: false,
+		Path:      "/Volumes/Samsung_T5/animePlayList",
+	}, res)
+	assert.Equal(t, filepath.Clean(initial), gotInitial)
+	assert.Equal(t, maxPickDirPromptRunes, len([]rune(gotPrompt)))
+	assert.True(t, strings.HasPrefix(gotPrompt, "选择番剧目录"))
+	assert.NotContains(t, gotPrompt, "\n")
+	assert.NotContains(t, gotPrompt, "\t")
+	assert.NotContains(t, gotPrompt, "\x00")
+}
+
+func TestPickDirEmptyBodyUsesDefaultPrompt(t *testing.T) {
+	var gotPrompt, gotInitial string
+	stubNativeDirPicker(t, func(_ context.Context, prompt, initialDir string) (PickDirResult, error) {
+		gotPrompt, gotInitial = prompt, initialDir
+		return PickDirResult{Supported: true, Cancelled: false, Path: "/tmp/anime"}, nil
+	})
+
+	rec := browseEnv().do(t, http.MethodPost, "/api/fs/pick-dir", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, defaultPickDirPrompt, gotPrompt)
+	assert.Equal(t, "", gotInitial)
+}
+
+func TestPickDirCancelledOmitsPath(t *testing.T) {
+	stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+		return PickDirResult{Supported: true, Cancelled: true}, nil
+	})
+
+	rec := browseEnv().do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rawData := decode(t, rec).Data
+	var rawMap map[string]any
+	require.NoError(t, json.Unmarshal(rawData, &rawMap))
+	assert.Equal(t, true, rawMap["supported"])
+	assert.Equal(t, true, rawMap["cancelled"])
+	_, hasPath := rawMap["path"]
+	assert.False(t, hasPath, "取消时响应不应包含 path 字段")
+}
+
+func TestPickDirUnsupportedFallbackOmitsPath(t *testing.T) {
+	stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+		return PickDirResult{Supported: false, Cancelled: false}, nil
+	})
+
+	rec := browseEnv().do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rawData := decode(t, rec).Data
+	var rawMap map[string]any
+	require.NoError(t, json.Unmarshal(rawData, &rawMap))
+	assert.Equal(t, false, rawMap["supported"])
+	assert.Equal(t, false, rawMap["cancelled"])
+	_, hasPath := rawMap["path"]
+	assert.False(t, hasPath, "不支持时响应不应包含 path 字段")
+}
+
+func TestPickDirIgnoresInvalidAndMissingInitialDir(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "ep01.mkv")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+	cases := []struct {
+		name string
+		dir  string
+	}{
+		{"相对路径", "Movies/Anime"},
+		{"不存在的路径", filepath.Join(t.TempDir(), "does-not-exist")},
+		{"普通文件而非目录", file},
+		{"含空字节", "/tmp/\x00evil"},
+		{"Windows 设备路径", `\\.\C:`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotInitial string
+			stubNativeDirPicker(t, func(_ context.Context, _, initialDir string) (PickDirResult, error) {
+				gotInitial = initialDir
+				return PickDirResult{Supported: true, Cancelled: true}, nil
+			})
+			body, err := json.Marshal(map[string]string{"initialDir": tc.dir})
+			require.NoError(t, err)
+
+			rec := browseEnv().do(t, http.MethodPost, "/api/fs/pick-dir", string(body))
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, "", gotInitial)
+		})
+	}
+}
+
+func TestPickDirRejectsInvalidJSON(t *testing.T) {
+	stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+		t.Fatal("非法 JSON 不应调起原生选择框")
+		return PickDirResult{}, nil
+	})
+
+	rec := browseEnv().do(t, http.MethodPost, "/api/fs/pick-dir", `{bad json`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, decode(t, rec).Error, "JSON")
+}
+
+func TestPickDirConcurrentBusyGuardReturns409(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return PickDirResult{Supported: true, Cancelled: false, Path: "/tmp/chosen"}, nil
+	})
+
+	env := browseEnv()
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- env.do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+	}()
+
+	// 等第一个请求确定进入选择框内部后再并发发起第二个请求
+	<-entered
+	second := env.do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+	assert.Equal(t, http.StatusConflict, second.Code)
+	assert.Contains(t, decode(t, second).Error, "文件夹选择窗口已打开")
+
+	close(release)
+	first := <-firstDone
+	require.Equal(t, http.StatusOK, first.Code)
+
+	// 第一个结束后锁已释放，后续调用可正常执行
+	third := env.do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+	assert.Equal(t, http.StatusOK, third.Code)
+}
+
+func TestParseDarwinPickDirResult(t *testing.T) {
+	t.Run("正常路径去掉末尾斜杠", func(t *testing.T) {
+		res, err := parseDarwinPickDirResult("/Volumes/Samsung_T5/animePlayList/\n", "", nil)
+		require.NoError(t, err)
+		assert.Equal(t, PickDirResult{
+			Supported: true,
+			Cancelled: false,
+			Path:      "/Volumes/Samsung_T5/animePlayList",
+		}, res)
+	})
+
+	t.Run("根目录保留单个斜杠", func(t *testing.T) {
+		res, err := parseDarwinPickDirResult("/\n", "", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "/", res.Path)
+	})
+
+	t.Run("保留目录名自身的尾部空格", func(t *testing.T) {
+		res, err := parseDarwinPickDirResult("/tmp/Anime /\n", "", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "/tmp/Anime ", res.Path)
+	})
+
+	t.Run("用户取消(-128)返回 cancelled", func(t *testing.T) {
+		for _, stderr := range []string{
+			"execution error: User canceled. (-128)\n",
+			"execution error: 用户已取消。 (-128)\n",
+		} {
+			res, err := parseDarwinPickDirResult("", stderr, errors.New("exit status 1"))
+			require.NoError(t, err)
+			assert.Equal(t, PickDirResult{Supported: true, Cancelled: true}, res)
+		}
+	})
+
+	t.Run("非取消错误返回分类错误", func(t *testing.T) {
+		_, err := parseDarwinPickDirResult("", "execution error: Not authorized (-1743)\n", errors.New("exit status 1"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "无法打开系统文件夹选择窗口")
+	})
+
+	t.Run("空输出报错", func(t *testing.T) {
+		_, err := parseDarwinPickDirResult("\n", "", nil)
+		require.Error(t, err)
+	})
+}
+
+func TestPickDirRequiresTokenThroughTheRealServerChain(t *testing.T) {
+	stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+		return PickDirResult{Supported: true, Cancelled: true}, nil
+	})
+	const token = "9f86d081884c7d659a2feaa0c55ad015"
+	srv := httpserver.New(httpserver.Options{Token: token, Port: 8590, RegisterAPI: New(Deps{}).Register})
+	call := func(withToken bool) int {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8590/api/fs/pick-dir", strings.NewReader(`{}`))
+		req.Host = "127.0.0.1:8590"
+		req.Header.Set("Content-Type", "application/json")
+		if withToken {
+			req.Header.Set("X-Nagare-Token", token)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusUnauthorized, call(false))
+	assert.Equal(t, http.StatusOK, call(true))
+}
+
+func TestPickDirPrefersInjectedPickerAndFallsBack(t *testing.T) {
+	t.Run("注入的进程内选择器处理后不再走 osascript", func(t *testing.T) {
+		stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+			t.Fatal("Deps.PickDir 已接管，不应再落回默认实现")
+			return PickDirResult{}, nil
+		})
+		mux := http.NewServeMux()
+		New(Deps{
+			PickDir: func(_ context.Context, prompt, initialDir string) (PickDirResult, bool, error) {
+				assert.Equal(t, "选择下载目录", prompt)
+				assert.Equal(t, "", initialDir)
+				return PickDirResult{Supported: true, Path: "/Volumes/Samsung_T5/animePlayList"}, true, nil
+			},
+		}).Register(mux)
+		rec := (&testEnv{mux: mux}).do(t, http.MethodPost, "/api/fs/pick-dir", `{"prompt":"选择下载目录"}`)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var res PickDirResult
+		require.NoError(t, json.Unmarshal(decode(t, rec).Data, &res))
+		assert.Equal(t, PickDirResult{Supported: true, Path: "/Volumes/Samsung_T5/animePlayList"}, res)
+	})
+
+	t.Run("注入的选择器返回 handled=false 时自动回退到默认实现", func(t *testing.T) {
+		fallbackCalled := false
+		stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+			fallbackCalled = true
+			return PickDirResult{Supported: true, Path: "/tmp/fallback"}, nil
+		})
+		mux := http.NewServeMux()
+		New(Deps{
+			PickDir: func(context.Context, string, string) (PickDirResult, bool, error) {
+				return PickDirResult{}, false, nil
+			},
+		}).Register(mux)
+		rec := (&testEnv{mux: mux}).do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, fallbackCalled)
+		var res PickDirResult
+		require.NoError(t, json.Unmarshal(decode(t, rec).Data, &res))
+		assert.Equal(t, "/tmp/fallback", res.Path)
+	})
+
+	t.Run("注入选择器返回用户取消时不回退到默认实现", func(t *testing.T) {
+		stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+			t.Fatal("用户已取消，不应再回退到 osascript")
+			return PickDirResult{}, nil
+		})
+		mux := http.NewServeMux()
+		New(Deps{
+			PickDir: func(context.Context, string, string) (PickDirResult, bool, error) {
+				return PickDirResult{Supported: true, Cancelled: true}, true, nil
+			},
+		}).Register(mux)
+		rec := (&testEnv{mux: mux}).do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var res PickDirResult
+		require.NoError(t, json.Unmarshal(decode(t, rec).Data, &res))
+		assert.Equal(t, PickDirResult{Supported: true, Cancelled: true}, res)
+	})
+
+	t.Run("注入选择器返回超时错误映射为 504 而不是 500", func(t *testing.T) {
+		stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+			t.Fatal("有错误时不应回退到 osascript")
+			return PickDirResult{}, nil
+		})
+		mux := http.NewServeMux()
+		New(Deps{
+			PickDir: func(context.Context, string, string) (PickDirResult, bool, error) {
+				return PickDirResult{}, true, context.DeadlineExceeded
+			},
+		}).Register(mux)
+		rec := (&testEnv{mux: mux}).do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+		assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+		assert.Contains(t, decode(t, rec).Error, "超时")
+	})
+
+	t.Run("注入选择器返回 handled=false 且带错时不吞错也不回退", func(t *testing.T) {
+		stubNativeDirPicker(t, func(context.Context, string, string) (PickDirResult, error) {
+			t.Fatal("带错误时不应落回默认实现")
+			return PickDirResult{}, nil
+		})
+		mux := http.NewServeMux()
+		New(Deps{
+			PickDir: func(context.Context, string, string) (PickDirResult, bool, error) {
+				return PickDirResult{}, false, context.DeadlineExceeded
+			},
+		}).Register(mux)
+		rec := (&testEnv{mux: mux}).do(t, http.MethodPost, "/api/fs/pick-dir", `{}`)
+		assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	})
 }

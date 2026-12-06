@@ -1,0 +1,400 @@
+/* ============================================================
+   媒体库「继续观看」非对称影院舞台（Proposal A）：
+   1 条时单张宽幅主卡；2–3 条时左主卡（1.9fr）+ 右竖排堆叠卡（1fr）。
+   颜色与焦点环遵循 DESIGN.md；仅此处使用的覆盖层透明度写在使用处并注明。
+   ============================================================ */
+
+.cont {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-md);
+}
+
+.cont-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.cont-stage--single {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 780px;
+}
+
+/* ---------- 左侧（或单条）主卡 ---------- */
+
+.cont-hero {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 2 / 1;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-card);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  /* 内嵌发丝框，不进盒模型；与焦点环分离 */
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: box-shadow var(--dur-short) var(--ease-standard);
+}
+
+.cont-stage--single .cont-hero {
+  aspect-ratio: 2.2 / 1;
+}
+
+/* 海报色环境柔光：直接读取本元素上的 --poster-tone（无色阶时落回 tokens.css 中性灰） */
+.cont-hero::before {
+  content: '';
+  position: absolute;
+  inset: -20%;
+  background: radial-gradient(circle at 25% 85%, var(--poster-tone), transparent 60%);
+  opacity: 0.16;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cont-hero:hover {
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.22);
+}
+
+.cont-hero--active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.cont-hero > img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 25%;
+  transition: transform 360ms var(--ease-emphasized);
+}
+
+.cont-hero:hover > img {
+  transform: scale(1.02);
+}
+
+.cont-hero-blank,
+.cont-sub-blank {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  user-select: none;
+}
+
+.cont-hero-blank {
+  font-size: 36px;
+}
+
+.cont-sub-blank {
+  font-size: 24px;
+}
+
+.cont-hero-scrim {
+  position: absolute;
+  inset: 0;
+  /* 底部渐变压暗到 0.92，保证亮色封面上文字与元信息满足 WCAG AA */
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.06) 28%, rgba(0, 0, 0, 0.58) 68%, rgba(0, 0, 0, 0.92) 100%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.cont-hero-body {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 3;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 24px 24px 22px;
+}
+
+.cont-hero-text {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cont-hero-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: clamp(18px, 2.2vw, 24px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.cont-hero-meta {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  /* 压在渐变遮罩上的元信息，略亮于 --text-secondary 以保证亮色封面上 ≥ 4.5:1 */
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.cont-hero-cta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-sm);
+  height: 40px;
+  padding: 0 20px;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-fill);
+  color: var(--text);
+  font-size: var(--type-label-size);
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color var(--dur-short) var(--ease-standard);
+}
+
+.cont-hero:hover:not(:disabled, [aria-disabled='true']) .cont-hero-cta {
+  background: var(--accent-fill-hover);
+}
+
+.cont-hero:active:not(:disabled, [aria-disabled='true']) .cont-hero-cta {
+  background: var(--accent-fill-active);
+}
+
+/* ---------- 右侧堆叠小卡 ---------- */
+
+.cont-stack {
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 14px;
+  min-height: 0;
+}
+
+.cont-sub {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-card);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: box-shadow var(--dur-short) var(--ease-standard);
+}
+
+.cont-sub:hover {
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.24);
+}
+
+.cont-sub--active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.cont-sub > img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 25%;
+  transition: transform 320ms var(--ease-emphasized);
+}
+
+.cont-sub:hover > img {
+  transform: scale(1.03);
+}
+
+.cont-sub-scrim {
+  position: absolute;
+  inset: 0;
+  /* 压暗底部，保证小卡标题与元信息在封面底上的可读性 */
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.08) 18%, rgba(0, 0, 0, 0.62) 66%, rgba(0, 0, 0, 0.92) 100%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.cont-sub-body {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 15px;
+}
+
+.cont-sub-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cont-sub-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.cont-sub-meta {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  /* 同上：压在渐变遮罩上的次要元信息 */
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.cont-sub-play {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: var(--radius-full);
+  background: var(--glass-heavy);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--text);
+  transition:
+    background-color var(--dur-short) var(--ease-standard),
+    border-color var(--dur-short) var(--ease-standard);
+}
+
+.cont-sub:hover .cont-sub-play {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+/* ---------- 共用状态、禁用、进度条与焦点环 ---------- */
+
+.cont-hero:is(:disabled, [aria-disabled='true']),
+.cont-sub:is(:disabled, [aria-disabled='true']) {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.cont-hero:focus-visible,
+.cont-sub:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.cont-stage-state {
+  color: var(--teal);
+}
+
+.cont-progress {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 4;
+  height: 3px;
+  background: var(--progress-track);
+  pointer-events: none;
+}
+
+.cont-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+/* ---------- 响应式 ---------- */
+
+@media (max-width: 1100px) {
+  .cont-stage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cont-stage--single {
+    max-width: none;
+  }
+
+  .cont-stack {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto;
+  }
+
+  .cont-sub {
+    aspect-ratio: 16 / 9;
+  }
+}
+
+@media (max-width: 720px) {
+  .cont-hero,
+  .cont-stage--single .cont-hero {
+    aspect-ratio: 16 / 10;
+  }
+
+  .cont-hero-body {
+    gap: 12px;
+    padding: 16px 16px 18px;
+  }
+
+  .cont-hero-cta {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+
+  .cont-stack {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cont-hero,
+  .cont-hero > img,
+  .cont-hero-cta,
+  .cont-sub,
+  .cont-sub > img,
+  .cont-sub-play {
+    transition: none;
+  }
+
+  .cont-hero:hover > img,
+  .cont-sub:hover > img {
+    transform: none;
+  }
+}

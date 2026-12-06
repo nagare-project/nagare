@@ -94,4 +94,19 @@ describe('FolderBrowser', () => {
     expect(onCancel).toHaveBeenCalled()
     await unmount()
   })
+
+  it('支持自定义确认按钮文案与常用位置提示', async () => {
+    const { container, unmount } = await mount(
+      <FolderBrowser
+        onChoose={vi.fn()}
+        onCancel={vi.fn()}
+        chooseLabel="选择这个文件夹"
+        hint="先点进要保存下载文件的文件夹"
+      />,
+    )
+    await answer(0, listing('', ['下载']))
+    expect(container.textContent).toContain('选择这个文件夹')
+    expect(container.textContent).toContain('先点进要保存下载文件的文件夹')
+    await unmount()
+  })
 })

@@ -15,8 +15,12 @@ export interface FolderBrowserProps {
   onChoose: (path: string) => void
   /** 取消或按 Esc：由父组件收起面板并把焦点还给「浏览…」 */
   onCancel: () => void
-  /** 父表单正在提交：禁用「添加」 */
+  /** 父表单正在提交：禁用确认按钮 */
   busy?: boolean
+  /** 确认按钮文案（默认用于添加媒体库文件夹） */
+  chooseLabel?: string
+  /** 停留在「常用位置」时的引导提示 */
+  hint?: string
 }
 
 /**
@@ -30,7 +34,14 @@ export interface FolderBrowserProps {
  * 并在状态区念出当前位置 —— 换掉被聚焦的元素会把焦点甩回页面顶部，每点一下都得从头找。
  * 「添加」放在列表上方，不必先 Tab 过上千个文件夹；Esc 关闭。
  */
-export function FolderBrowser({ id, onChoose, onCancel, busy = false }: FolderBrowserProps) {
+export function FolderBrowser({
+  id,
+  onChoose,
+  onCancel,
+  busy = false,
+  chooseLabel = '添加这个文件夹',
+  hint = '先点进存放动漫的那个文件夹',
+}: FolderBrowserProps) {
   const [listing, setListing] = useState<DirListing | null>(null)
   const [loadingPath, setLoadingPath] = useState<string | null>('')
   const [error, setError] = useState<string | null>(null)
@@ -125,12 +136,12 @@ export function FolderBrowser({ id, onChoose, onCancel, busy = false }: FolderBr
           disabled={atPlaces || loading}
           {...inFlight(busy, () => onChoose(path))}
         >
-          添加这个文件夹
+          {chooseLabel}
         </button>
         <button type="button" className="btn btn--sm" onClick={onCancel}>
           取消
         </button>
-        {atPlaces && !loading && <span className="result result--dim">先点进存放动漫的那个文件夹</span>}
+        {atPlaces && !loading && <span className="result result--dim">{hint}</span>}
       </div>
 
       <p className="visually-hidden" role="status" aria-live="polite">

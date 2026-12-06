@@ -4,14 +4,15 @@
 import { RouterProvider } from '@tanstack/react-router'
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { LibraryData, PlayerStatus, SettingsData, UpdateView } from '../lib/endpoints'
+import type { DownloadsData, LibraryData, PlayerStatus, SettingsData, UpdateView } from '../lib/endpoints'
+import { SEEN_COMPLETED_AT_KEY } from '../components/torrent/DownloadsContext'
 import { TOKEN_STORAGE_KEY } from '../lib/token'
 import { router } from '../routes'
 import { mount } from '../test/harness'
 import { accessibleName, getAllByRole, getAllByText, getByRole, getByText, queryByRole, queryByText } from '../test/queries'
 import { installLocalStorage } from '../test/storage'
 import { SKIP_FOLDERS_KEY } from '../components/library/onboardingSkip'
-import { AUTO_RESCAN_AFTER_MS, resetAutoRescanForTest } from '../hooks/useAutoRescan'
+import { AUTO_RESCAN_MIN_INTERVAL_MS, resetAutoRescanForTest } from '../hooks/useLibrary'
 
 const LIBRARY: LibraryData = {
   continueWatching: [],
@@ -99,6 +100,8 @@ const MPV_BUNDLED: SettingsData = {
 
 const PLAYER: PlayerStatus = { playing: false }
 
+const DOWNLOADS_EMPTY: DownloadsData = { dir: '/Users/you/Downloads/nagare', downloads: [] }
+
 const UPDATE: UpdateView = {
   enabled: true,
   current: '0.1.0',
@@ -115,6 +118,7 @@ function stubFetch(
   settings: SettingsData = SETTINGS,
   library: LibraryData = LIBRARY,
   player: PlayerStatus = PLAYER,
+  downloads: DownloadsData = DOWNLOADS_EMPTY,
 ): ReturnType<typeof vi.fn> {
   const impl = async (input: RequestInfo | URL): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -123,6 +127,7 @@ function stubFetch(
       '/api/library': library,
       '/api/settings': settings,
       '/api/player/status': player,
+      '/api/downloads': downloads,
       '/api/update': UPDATE,
     }
     const data = payload[path]
@@ -142,14 +147,31 @@ function stubFetch(
   return mock
 }
 
+const origShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
+const origClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close')
+
 beforeEach(() => {
   resetAutoRescanForTest()
   // apiFetch 会读 sessionStorage 里的 token（形状必须合法）
   window.sessionStorage.setItem(TOKEN_STORAGE_KEY, '9f86d081884c7d659a2feaa0c55ad015')
   // 媒体库在 /library（第一屏 / 是发现页）
   window.history.replaceState(null, '', '/library')
-  // jsdom 没实现 scrollTo，TanStack Router 挂载时会调一次；打桩消掉告警噪音
+  // jsdom 没实现 scrollTo 与 <dialog> showModal/close，打桩消掉告警并跑通弹窗交互
   vi.stubGlobal('scrollTo', vi.fn())
+  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+    configurable: true,
+    value: function (this: HTMLDialogElement) {
+      this.setAttribute('open', '')
+    },
+  })
+  Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+    configurable: true,
+    value: function (this: HTMLDialogElement) {
+      if (!this.open) return
+      this.removeAttribute('open')
+      this.dispatchEvent(new Event('close'))
+    },
+  })
   // 根布局的 UpdateBanner 会读 localStorage（Node 自带的全局壳在测试里不可用）
   installLocalStorage()
 })
@@ -157,12 +179,16 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   window.sessionStorage.clear()
+  if (origShowModal) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', origShowModal)
+  else Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal')
+  if (origClose) Object.defineProperty(HTMLDialogElement.prototype, 'close', origClose)
+  else Reflect.deleteProperty(HTMLDialogElement.prototype, 'close')
 })
 
-/** 作品网格（列表名「媒体库」）里的每张卡：链接的名字就是卡片上的可见文字，作品名打头 */
+/** 作品网格（列表名「媒体库」）里的每张卡：已识别且无冲突的为弹窗按钮，其余为直达分组页的链接 */
 const works = (container: HTMLElement) => {
   const grid = queryByRole(container, 'list', { name: '媒体库' })
-  return grid === null ? [] : (getAllByRole(grid, 'link') as HTMLAnchorElement[])
+  return grid === null ? [] : ([...grid.querySelectorAll(':scope > li > :is(a, button)')] as HTMLElement[])
 }
 /** 「还没认出的 N 组」：默认折叠的那一节（标题就是它的 summary） */
 const unrecognized = (container: HTMLElement) => queryByText(container, /^还没认出的 \d+ 组$/)?.closest('details') ?? null
@@ -250,7 +276,7 @@ describe('LibraryPage（整页冒烟）', () => {
     await unmount()
   })
 
-  it('自动认出的同一部作品的几个版本并成一张海报，链到作品详情页；识别进行中状态行说出进度', async () => {
+  it('自动认出的同一部作品的几个版本并成一张海报，点击打开快速选集弹窗；识别进行中状态行说出进度', async () => {
     const library = structuredClone(LIBRARY)
     const base = library.clusters[0]!
     const ani = { ...structuredClone(base), clusterKey: 'ani', title: 'Re：從零開始的異世界生活 第四季', matched: { anilistId: 189046, title: 'Re：从零开始的异世界生活 第四季' }, cover: '/art/cap/ani' }
@@ -258,19 +284,105 @@ describe('LibraryPage（整页冒烟）', () => {
     for (const item of loli.groups[0]!.items) item.fileId = `loli-${item.fileId}`
     library.clusters = [ani, loli]
     library.identify = { running: true, done: 1, total: 2 }
-    stubFetch(SETTINGS, library)
+    const fetchMock = stubFetch(SETTINGS, library)
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const path = new URL(url, 'http://127.0.0.1').pathname
+      if (path === '/api/play') {
+        return new Response(JSON.stringify({ success: true, data: { title: 'Re：从零开始的异世界生活 第四季 第 2 集', danmaku: { state: 'none' } } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      const data = path === '/api/library'
+        ? library
+        : path === '/api/settings'
+          ? SETTINGS
+          : path === '/api/player/status'
+            ? PLAYER
+            : path === '/api/downloads'
+              ? DOWNLOADS_EMPTY
+            : path === '/api/update'
+              ? UPDATE
+              : path.startsWith('/api/anime/')
+                ? { known: true, offset: 0 }
+                : undefined
+      void init
+      if (data === undefined) {
+        return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
     const { container, unmount } = await mount(<RouterProvider router={router} />)
 
     const posters = works(container)
     expect(posters).toHaveLength(1)
+    expect(posters[0]!.tagName).toBe('BUTTON')
+    expect(posters[0]!.getAttribute('aria-haspopup')).toBe('dialog')
     expect(accessibleName(posters[0]!)).toMatch(/^Re：从零开始的异世界生活 第四季/)
     expect(posters[0]!.textContent).toContain('2 个版本')
     expect(posters[0]!.querySelector('img')?.getAttribute('src')).toBe('/art/cap/ani')
-    expect(posters[0]!.getAttribute('href')).toBe('/entry?id=189046')
     expect(getByRole(container, 'heading', { level: 2, name: '作品 1' })).toBeDefined()
     // 识别进度单独一行，不在 live region 里（每几秒变一次，读屏不该一条条念）
     const identify = getByText(container, /^正在识别作品 1\/2/)
     expect(identify.closest('[aria-live], [role="status"]')).toBeNull()
+
+    // 点海报卡片打开 QuickPlaySheet，内有「查看作品详情」直达 /entry?id=189046 与快速选集芯片
+    await act(async () => {
+      posters[0]!.focus()
+      posters[0]!.click()
+    })
+    await settle()
+    const sheet = getByRole(container, 'dialog', { name: 'Re：从零开始的异世界生活 第四季' })
+    expect(getByRole(sheet, 'link', { name: '查看作品详情' }).getAttribute('href')).toBe('/entry?id=189046')
+    const chip2 = getByRole(getByRole(sheet, 'group', { name: '快速选集' }), 'button', { name: /02/ })
+    await act(async () => { chip2.click() })
+    await settle()
+
+    const playCalls = fetchMock.mock.calls.filter(([input]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      return new URL(url, 'http://127.0.0.1').pathname === '/api/play'
+    })
+    expect(playCalls).toHaveLength(1)
+    expect(JSON.parse(String((playCalls[0]![1] as RequestInit).body))).toEqual({ fileId: 'file-2' })
+    expect(queryByRole(container, 'dialog', { name: 'Re：从零开始的异世界生活 第四季' })).toBeNull()
+    expect(document.activeElement).toBe(posters[0])
+    await unmount()
+  })
+
+  it('同作品不同季数冲突（ambiguous）的卡片仍直达 /anime/$clusterKey，不弹 QuickPlaySheet', async () => {
+    const library = structuredClone(LIBRARY)
+    const base = library.clusters[0]!
+    const s1 = { ...structuredClone(base), clusterKey: 's1', title: '某作品 第一季', season: 1, matched: { anilistId: 42, title: '某作品' } }
+    const s2 = { ...structuredClone(base), clusterKey: 's2', title: '某作品 第二季', season: 2, matched: { anilistId: 42, title: '某作品' } }
+    for (const item of s2.groups[0]!.items) item.fileId = `s2-${item.fileId}`
+    library.clusters = [s1, s2]
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    const posters = works(container)
+    expect(posters).toHaveLength(2)
+    expect(posters[0]!.tagName).toBe('BUTTON')
+    expect(posters[1]!.tagName).toBe('A')
+    expect(posters[1]!.getAttribute('href')).toBe('/anime/s2')
+    expect(posters[1]!.textContent).toContain('待确认')
+    await unmount()
+  })
+
+  it('静默等待期（waiting）显示等待识别文案，不误报「作品识别暂停」', async () => {
+    const library = { ...structuredClone(LIBRARY), identify: { running: false, done: 0, total: 0, waiting: true } }
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    const identify = getByText(container, '检测到刚写入的文件，稍候自动识别作品…')
+    expect(identify.closest('[aria-live], [role="status"]')).toBeNull()
+    expect(container.textContent).not.toContain('作品识别暂停')
+    await unmount()
+  })
+
+  it('识别因错误暂停时仍显示「作品识别暂停」与原因', async () => {
+    const library = { ...structuredClone(LIBRARY), identify: { running: false, done: 0, total: 0, error: 'animego 暂时连不上' } }
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    expect(getByText(container, '作品识别暂停：animego 暂时连不上')).toBeDefined()
     await unmount()
   })
 
@@ -320,12 +432,22 @@ describe('LibraryPage（整页冒烟）', () => {
   })
 
   it('距上次扫描已久时，打开媒体库页会静默重扫一次', async () => {
-    const library = { ...structuredClone(LIBRARY), scannedAt: Date.now() - AUTO_RESCAN_AFTER_MS - 1000 }
+    const library = { ...structuredClone(LIBRARY), scannedAt: Date.now() - AUTO_RESCAN_MIN_INTERVAL_MS - 1000 }
     const fetchMock = stubFetch(SETTINGS, library)
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const path = new URL(url, 'http://127.0.0.1').pathname
-      const data = path === '/api/library/rescan' ? { stats: { videos: 2, clusters: 1 } } : path === '/api/library' ? library : path === '/api/settings' ? SETTINGS : path === '/api/update' ? UPDATE : PLAYER
+      const data = path === '/api/library/rescan'
+        ? { stats: { videos: 2, clusters: 1 } }
+        : path === '/api/library'
+          ? library
+          : path === '/api/settings'
+            ? SETTINGS
+            : path === '/api/downloads'
+              ? DOWNLOADS_EMPTY
+              : path === '/api/update'
+                ? UPDATE
+                : PLAYER
       void init
       return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     })
@@ -464,6 +586,8 @@ describe('LibraryPage（整页冒烟）', () => {
                 ? pluginReady
                   ? { config: { enabled: true, executable: '/x', root: '/y' }, status: { phase: 'ready' }, sources: [{ id: 'garden', name: 'Anime Garden', kind: 'bt', enabled: true }] }
                   : { config: { enabled: false, executable: '', root: '' }, status: { phase: 'disabled' }, sources: [] }
+                : path === '/api/downloads'
+                  ? DOWNLOADS_EMPTY
                 : path === '/api/update'
                   ? UPDATE
                   : PLAYER
@@ -695,7 +819,15 @@ describe('LibraryPage（整页冒烟）', () => {
         status = { playing: false }
         data = { synced: 1, remaining: 0 }
       } else {
-        data = path === '/api/library' ? LIBRARY : path === '/api/settings' ? SETTINGS : path === '/api/update' ? UPDATE : status
+        data = path === '/api/library'
+          ? LIBRARY
+          : path === '/api/settings'
+            ? SETTINGS
+            : path === '/api/downloads'
+              ? DOWNLOADS_EMPTY
+              : path === '/api/update'
+                ? UPDATE
+                : status
       }
       void init
       return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -847,5 +979,283 @@ describe('LibraryPage（整页冒烟）', () => {
     const tags = getAllByText(guide, /^(必需|可选)$/).map((tag) => tag.textContent)
     expect(tags).toEqual(['必需', '可选', '可选', '可选'])
     await unmount()
+  })
+
+  it('默认按「最近新增」降序排列（同时间戳保序），切到「名称」与「集数最多」依然生效', async () => {
+    const library = structuredClone(LIBRARY)
+    const base = library.clusters[0]!
+    const makeItem = (fileId: string, ep: number) => ({
+      ...structuredClone(base.groups[0]!.items[0]!),
+      fileId,
+      fileName: `${fileId}.mkv`,
+      episode: ep,
+      progress: null,
+    })
+    const oldOne = {
+      ...structuredClone(base),
+      clusterKey: 'old',
+      title: '旧番',
+      episodeCount: 3,
+      latestMtimeMs: 1_000,
+      matched: { anilistId: 101, title: '旧番' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('o1', 1), makeItem('o2', 2), makeItem('o3', 3)] }],
+    }
+    const tieA = {
+      ...structuredClone(base),
+      clusterKey: 'tie-a',
+      title: '并列甲',
+      episodeCount: 1,
+      latestMtimeMs: 2_000,
+      matched: { anilistId: 102, title: '并列甲' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('ta1', 1)] }],
+    }
+    const tieB = {
+      ...structuredClone(base),
+      clusterKey: 'tie-b',
+      title: '并列乙',
+      episodeCount: 2,
+      latestMtimeMs: 2_000,
+      matched: { anilistId: 103, title: '并列乙' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('tb1', 1), makeItem('tb2', 2)] }],
+    }
+    const newest = {
+      ...structuredClone(base),
+      clusterKey: 'newest',
+      title: '阿最新番',
+      episodeCount: 1,
+      latestMtimeMs: 5_000,
+      matched: { anilistId: 104, title: '阿最新番' },
+      groups: [{ ...structuredClone(base.groups[0]!), items: [makeItem('n1', 1)] }],
+    }
+    library.clusters = [oldOne, tieA, tieB, newest]
+    stubFetch(SETTINGS, library)
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+
+    const sortSelect = getByRole(container, 'combobox', { name: '媒体库排序' }) as HTMLSelectElement
+    expect(sortSelect.value).toBe('newest')
+    expect(sortSelect.options[0]?.textContent).toBe('最近新增')
+    // 默认按 latestMtimeMs 降序，同时间戳的 并列甲 / 并列乙 保持原有相对顺序
+    const titles = () => works(container).map((el) => el.querySelector('.poster-tile-title')?.textContent)
+    expect(titles()).toEqual(['阿最新番', '并列甲', '并列乙', '旧番'])
+
+    // 切换到「名称」
+    await act(async () => {
+      sortSelect.value = 'title'
+      sortSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(titles()).toEqual(['阿最新番', '并列甲', '并列乙', '旧番'].sort((a, b) => a!.localeCompare(b!, 'zh-CN')))
+
+    // 切换到「集数最多」
+    await act(async () => {
+      sortSelect.value = 'episodes'
+      sortSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(titles().slice(0, 2)).toEqual(['旧番', '并列乙'])
+    await unmount()
+  })
+
+  it('刚完成的下载在对应海报卡显示「刚入库」徽标（保留原有「2 个版本」），点底部提示「立即播放」打开该作品的快速选集', async () => {
+    // 已有水位线 1000，让 completedAt: 5000 的任务识别为刚完成
+    window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '1000')
+    const library = structuredClone(LIBRARY)
+    const base = library.clusters[0]!
+    const frierenV1 = {
+      ...structuredClone(base),
+      clusterKey: 'frieren-v1',
+      title: '葬送的芙莉莲',
+      latestMtimeMs: 5_000,
+      matched: { anilistId: 201, title: '葬送的芙莉莲' },
+    }
+    const frierenV2 = {
+      ...structuredClone(base),
+      clusterKey: 'frieren-v2',
+      title: 'Frieren',
+      latestMtimeMs: 4_000,
+      matched: { anilistId: 201, title: '葬送的芙莉莲' },
+      groups: [{
+        ...structuredClone(base.groups[0]!),
+        items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'frieren-v2-1', fileName: '[LoliHouse] Frieren [01].mkv' }],
+      }],
+    }
+    const other = {
+      ...structuredClone(base),
+      clusterKey: 'other',
+      title: '迷宫饭',
+      latestMtimeMs: 6_000,
+      matched: { anilistId: 202, title: '迷宫饭' },
+      groups: [{
+        ...structuredClone(base.groups[0]!),
+        items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'other-1', fileName: '[ANi] Dungeon Meshi - 01.mkv' }],
+      }],
+    }
+    library.clusters = [frierenV1, frierenV2, other]
+    const downloads: DownloadsData = {
+      dir: '/Users/you/Downloads/nagare',
+      downloads: [
+        {
+          id: 'dl-frieren',
+          title: '[Sakurato] Sousou no Frieren [01][1080p]',
+          root: '/Users/you/Downloads/nagare',
+          state: 'done',
+          addedAt: 4_000,
+          completedAt: 5_000,
+          bytesDone: 100,
+          size: 100,
+          peers: 0,
+          seeders: 0,
+          downRate: 0,
+          paths: ['/Users/you/Downloads/nagare/[Sakurato] Sousou no Frieren [01][1080p].mkv'],
+        },
+      ],
+    }
+    const fetchMock = stubFetch(SETTINGS, library, PLAYER, downloads)
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const path = new URL(url, 'http://127.0.0.1').pathname
+      const payload: Record<string, unknown> = {
+        '/api/library': library,
+        '/api/settings': SETTINGS,
+        '/api/player/status': PLAYER,
+        '/api/downloads': downloads,
+        '/api/update': UPDATE,
+      }
+      const data = path.startsWith('/api/anime/') ? { known: true, offset: 0 } : payload[path]
+      if (data === undefined) {
+        return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    const { container, unmount } = await mount(<RouterProvider router={router} />)
+    await settle()
+
+    const posters = works(container)
+    expect(posters).toHaveLength(2)
+    // 迷宫饭时间戳 6000 排第一、没有「刚入库」；葬送的芙莉莲命中 basename，同时保留「刚入库」与「2 个版本」
+    const dungeonCard = posters.find((p) => p.textContent?.includes('迷宫饭'))!
+    const frierenCard = posters.find((p) => p.textContent?.includes('葬送的芙莉莲'))!
+    expect(dungeonCard.querySelector('.poster-tile-badge--new')).toBeNull()
+    expect(frierenCard.querySelector('.poster-tile-badge--new')?.textContent).toBe('刚入库')
+    expect(frierenCard.closest('li')?.classList.contains('poster-tile--fresh')).toBe(true)
+    expect(frierenCard.textContent).toContain('2 个版本')
+
+    // 点底部 DownloadToast 上的「立即播放」：直接打开匹配的「葬送的芙莉莲」快速选集弹窗（而非排第一的迷宫饭）
+    const playNowBtn = getByRole(container, 'button', { name: '立即播放' })
+    await act(async () => { playNowBtn.click() })
+    await settle()
+    expect(getByRole(container, 'dialog', { name: '葬送的芙莉莲' })).toBeDefined()
+    await unmount()
+  })
+
+  it('在媒体库页停留期间有下载完成时自动重载媒体库，且未命中具体作品时「立即播放」回退到最新一部', async () => {
+    vi.useFakeTimers()
+    try {
+      window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '1000')
+      const base = LIBRARY.clusters[0]!
+      const oldWork = {
+        ...structuredClone(base),
+        clusterKey: 'old-work',
+        title: '旧作品',
+        latestMtimeMs: 1_000,
+        matched: { anilistId: 301, title: '旧作品' },
+        groups: [{
+          ...structuredClone(base.groups[0]!),
+          items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'old-1', fileName: 'old-01.mkv' }],
+        }],
+      }
+      const newWork = {
+        ...structuredClone(base),
+        clusterKey: 'brand-new',
+        title: '刚入库的新番',
+        latestMtimeMs: 9_000,
+        matched: { anilistId: 302, title: '刚入库的新番' },
+        groups: [{
+          ...structuredClone(base.groups[0]!),
+          items: [{ ...structuredClone(base.groups[0]!.items[0]!), fileId: 'new-1', fileName: 'brand-new-01.mkv' }],
+        }],
+      }
+      let currentLibrary: LibraryData = { ...structuredClone(LIBRARY), clusters: [oldWork] }
+      let currentDownloads: DownloadsData = {
+        dir: '/Users/you/Downloads/nagare',
+        downloads: [
+          {
+            id: 'dl-live',
+            title: '完全无法匹配标题的种子包',
+            root: '/Users/you/Downloads/nagare',
+            state: 'downloading',
+            addedAt: 8_000,
+            bytesDone: 50,
+            size: 100,
+            peers: 2,
+            seeders: 1,
+            downRate: 1024,
+          },
+        ],
+      }
+      let libraryFetchCount = 0
+      const fetchMock = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        const path = new URL(url, 'http://127.0.0.1').pathname
+        if (path === '/api/library') libraryFetchCount += 1
+        const payload: Record<string, unknown> = {
+          '/api/library': currentLibrary,
+          '/api/settings': SETTINGS,
+          '/api/player/status': PLAYER,
+          '/api/downloads': currentDownloads,
+          '/api/update': UPDATE,
+        }
+        const data = path.startsWith('/api/anime/') ? { known: true, offset: 0 } : payload[path]
+        if (data === undefined) {
+          return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { container, unmount } = await mount(<RouterProvider router={router} />)
+      await settle()
+      expect(works(container)).toHaveLength(1)
+      const initialFetchCount = libraryFetchCount
+
+      // 模拟下载完成并落盘到媒体库
+      currentLibrary = { ...structuredClone(LIBRARY), clusters: [oldWork, newWork] }
+      currentDownloads = {
+        dir: '/Users/you/Downloads/nagare',
+        downloads: [
+          {
+            id: 'dl-live',
+            title: '完全无法匹配标题的种子包',
+            root: '/Users/you/Downloads/nagare',
+            state: 'done',
+            addedAt: 8_000,
+            completedAt: 9_000,
+            bytesDone: 100,
+            size: 100,
+            peers: 0,
+            seeders: 0,
+            downRate: 0,
+            paths: ['/tmp/unmatched-filename.mkv'],
+          },
+        ],
+      }
+      // 推进 DownloadsProvider 的 2 秒活跃轮询
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100)
+      })
+      await settle()
+
+      // 媒体库自动重新拉取，新作品排到第一位
+      expect(libraryFetchCount).toBeGreaterThan(initialFetchCount)
+      const titles = works(container).map((el) => el.querySelector('.poster-tile-title')?.textContent)
+      expect(titles).toEqual(['刚入库的新番', '旧作品'])
+
+      // 点「立即播放」未命中路径/标题时回退打开最新作品的 QuickPlaySheet
+      const playNowBtn = getByRole(container, 'button', { name: '立即播放' })
+      await act(async () => { playNowBtn.click() })
+      await settle()
+      expect(getByRole(container, 'dialog', { name: '刚入库的新番' })).toBeDefined()
+      await unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

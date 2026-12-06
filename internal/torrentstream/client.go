@@ -200,7 +200,7 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 	tc.DataDir = cacheDir
 	// 分片完成状态放内存（NewMapPieceCompletion）：磁盘上只剩媒体文件本身，
 	// 于是 os.RemoveAll(cacheDir) 既安全又彻底 —— 没有一个需要保住的状态库。
-	tc.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
+	tc.DefaultStorage = newCompatFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir:   cacheDir,
 		PieceCompletion: storage.NewMapPieceCompletion(),
 	})

@@ -13,7 +13,9 @@
 // systray 包在 init 里 LockOSThread 就是为此），HTTP 服务等长活工作放到其他 goroutine。
 package tray
 
-import "time"
+import (
+	"time"
+)
 
 // Mode 描述本次运行里用户能从哪里看见 / 退出 nagare；设置页据此写提示文案。
 type Mode string

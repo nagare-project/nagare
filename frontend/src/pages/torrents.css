@@ -1,28 +1,108 @@
 /* ============================================================
-   磁力任务页（/torrents）：边下边播的当前会话 + 整部下载的列表。
-   页面容器与页头沿用 .catalog-page / .catalog-head，面板见 styles/panels.css。
+   磁力下载页（/torrents）：下载列表为主体 + 活跃时才显现的紧凑边下边播横幅。
+   颜色、尺寸、动效一律取 tokens.css。
    ============================================================ */
 
-.torrents-section {
+.torrents-page {
+  gap: var(--sp-lg);
+}
+
+/* ---------- 边下边播区域 ---------- */
+
+.stream-section {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-md);
+  gap: var(--sp-sm);
 }
 
-.torrents-section-title {
-  flex: none;
-  font-size: clamp(20px, 3vw, var(--type-h2-size));
-  font-weight: var(--type-h2-weight);
-  letter-spacing: var(--type-h2-tracking);
+/* 空闲且无错误时脱离文档流且视觉隐藏，不推挤下载列表，同时保留读屏可发现的 region + status 节点 */
+.stream-section--idle {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
 }
 
-/* ---------- 当前会话 ---------- */
+.stream-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 18px;
+  border: 1px solid var(--accent-line);
+  border-radius: 14px;
+  background: var(--bg-card);
+}
 
-.torrent-task-name {
+.stream-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-sm) var(--sp-md);
   min-width: 0;
 }
 
-.torrent-file {
+.stream-banner-title-group {
+  display: flex;
+  flex: 1 1 14rem;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.stream-live-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 2px 9px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-full);
+  background: var(--accent-dim);
+  color: var(--accent-on-elevated);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.stream-live-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+  animation: stream-live-pulse 1.6s var(--ease-standard) infinite;
+}
+
+@keyframes stream-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.stream-banner-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stream-banner-file {
   overflow: hidden;
   color: var(--text-secondary);
   font-size: var(--type-caption-size);
@@ -30,23 +110,31 @@
   white-space: nowrap;
 }
 
-/* 进度条 .torrent-bar 与下载列表共用，见 components/torrent/downloads.css */
-
-.torrent-stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
-  gap: 12px var(--sp-md);
-  margin: 0;
+.stream-banner-err {
+  min-height: 0;
 }
 
-.torrent-stat dt {
+.stream-banner-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--sp-sm);
   color: var(--text-secondary);
-  font-family: var(--font-sans);
   font-size: var(--type-caption-size);
 }
 
-.torrent-stat dd {
-  margin: 2px 0 0;
-  color: var(--text);
-  font-size: var(--type-body-sm-size);
+.stream-meta-sep {
+  color: var(--text-tertiary);
+}
+
+@media (max-width: 600px) {
+  .stream-banner {
+    padding: 12px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stream-live-dot {
+    animation: none;
+  }
 }

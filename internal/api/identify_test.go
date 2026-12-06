@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,6 +292,272 @@ func TestIdentifyWaitsForFilesStillBeingWritten(t *testing.T) {
 	assert.Zero(t, env.matcher.callCount())
 	assert.Positive(t, wait)
 	assert.LessOrEqual(t, wait, identifyQuiet)
+	assert.Equal(t, IdentifyStatus{Waiting: true}, env.ident.Status())
+	require.NotNil(t, env.lib.View().Identify)
+	assert.True(t, env.lib.View().Identify.Waiting)
+}
+
+func stampMKVTimes(t *testing.T, dir string, mtime time.Time) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && filepath.Ext(path) == ".mkv" {
+			return os.Chtimes(path, mtime, mtime)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// 60 秒静默期边界：59 秒时仍在静默期并暴露 Waiting，满 60 秒立即识别。
+func TestIdentifyQuietPeriodBoundary(t *testing.T) {
+	require.Equal(t, 60*time.Second, identifyQuiet)
+
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	dir := makeMediaDir(t)
+	stampMKVTimes(t, dir, base)
+
+	env := newIdentifyEnv(t, dir)
+	env.matcher.results["Frieren - 01"] = frierenMatch(1)
+
+	env.now = base.Add(59 * time.Second)
+	wait := env.pass()
+	assert.Equal(t, time.Second, wait)
+	assert.Zero(t, env.matcher.callCount())
+	assert.Equal(t, IdentifyStatus{Waiting: true}, env.ident.Status())
+	require.NotNil(t, env.lib.View().Identify)
+	assert.Equal(t, IdentifyStatus{Waiting: true}, *env.lib.View().Identify)
+
+	env.now = base.Add(60 * time.Second)
+	wait = env.pass()
+	assert.Zero(t, wait)
+	assert.Equal(t, 1, env.matcher.callCount())
+	assert.Equal(t, IdentifyStatus{}, env.ident.Status())
+	assert.Nil(t, env.lib.View().Identify)
+}
+
+// 未来时间容忍边界：2 分钟以内（NAS/SMB 时钟略快）按静默期保护并计算剩余等待；
+// 达到或超出 2 分钟的未来时间视作异常时间戳，立即放行识别。
+func TestIdentifyFutureSkewBoundary(t *testing.T) {
+	require.Equal(t, 2*time.Minute, identifyFutureSkew)
+
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name       string
+		age        time.Duration
+		wantWait   time.Duration
+		wantCalls  int
+		wantStatus IdentifyStatus
+	}{
+		{
+			name:       "inside future skew -30s",
+			age:        -30 * time.Second,
+			wantWait:   90 * time.Second,
+			wantCalls:  0,
+			wantStatus: IdentifyStatus{Waiting: true},
+		},
+		{
+			name:       "just inside future skew -119s",
+			age:        -119 * time.Second,
+			wantWait:   179 * time.Second,
+			wantCalls:  0,
+			wantStatus: IdentifyStatus{Waiting: true},
+		},
+		{
+			name:       "at future skew boundary -2m",
+			age:        -2 * time.Minute,
+			wantWait:   0,
+			wantCalls:  1,
+			wantStatus: IdentifyStatus{},
+		},
+		{
+			name:       "beyond future skew -3m",
+			age:        -3 * time.Minute,
+			wantWait:   0,
+			wantCalls:  1,
+			wantStatus: IdentifyStatus{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mtime := base.Add(-tc.age)
+			assert.Equal(t, tc.wantCalls > 0, settled(mtime, base))
+
+			dir := makeMediaDir(t)
+			stampMKVTimes(t, dir, mtime)
+			env := newIdentifyEnv(t, dir)
+			env.now = base
+			env.matcher.results["Frieren - 01"] = frierenMatch(1)
+
+			wait := env.pass()
+			assert.Equal(t, tc.wantWait, wait)
+			assert.Equal(t, tc.wantCalls, env.matcher.callCount())
+			assert.Equal(t, tc.wantStatus, env.ident.Status())
+		})
+	}
+}
+
+// GET /api/library 在静默期等待期间返回 identify.waiting=true；定时器到期完成识别后省略 identify。
+func TestLibraryHTTPIdentifyWaitingAndTimerRefresh(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	dir := makeMediaDir(t)
+	stampMKVTimes(t, dir, base)
+
+	env := newEnvDeps(t, nil)
+	matcher := newFakeMatcher()
+	matcher.results["Frieren - 01"] = frierenMatch(1)
+	var nowNs atomic.Int64
+	nowNs.Store(base.Add(identifyQuiet - 25*time.Millisecond).UnixNano())
+
+	ident := NewIdentifier(env.lib, env.store, matcher)
+	ident.pace = 0
+	ident.now = func() time.Time { return time.Unix(0, nowNs.Load()) }
+	env.lib.SetIdentify(ident.Kick, ident.Status)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		ident.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	rec := env.do(t, http.MethodPost, "/api/library/folders", `{"path":`+string(mustJSON(t, dir))+`}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var waitingRaw string
+	require.Eventually(t, func() bool {
+		res := env.do(t, http.MethodGet, "/api/library", "")
+		if res.Code != http.StatusOK {
+			return false
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(decode(t, res).Data, &payload); err != nil {
+			return false
+		}
+		raw, ok := payload["identify"]
+		if !ok {
+			return false
+		}
+		var st IdentifyStatus
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return false
+		}
+		if !st.Waiting || st.Running {
+			return false
+		}
+		waitingRaw = string(raw)
+		return true
+	}, 2*time.Second, 5*time.Millisecond)
+
+	assert.JSONEq(t, `{"running":false,"done":0,"total":0,"waiting":true}`, waitingRaw)
+	assert.Zero(t, matcher.callCount())
+
+	// 推进时钟跨过 60 秒静默期；不再次 Kick，等待 Run 的定时器自动触发识别。
+	nowNs.Store(base.Add(identifyQuiet).UnixNano())
+
+	require.Eventually(t, func() bool {
+		if matcher.callCount() != 1 {
+			return false
+		}
+		res := env.do(t, http.MethodGet, "/api/library", "")
+		if res.Code != http.StatusOK {
+			return false
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(decode(t, res).Data, &payload); err != nil {
+			return false
+		}
+		_, hasIdentify := payload["identify"]
+		return !hasIdentify
+	}, 2*time.Second, 5*time.Millisecond)
+
+	assert.Equal(t, []string{"[Sub] Frieren - 01 [1080p].mkv"}, matcher.fileNames())
+}
+
+// 混合批次：一个分组已过静默期、另一个分组仍在静默期内 -> 先跑完就绪分组，再转入 Waiting=true 直到定时器触发。
+func TestIdentifyMixedBatchRunsReadyThenWaits(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	makeShowDir(t, dir, "Ready Show", 2)
+	makeShowDir(t, dir, "Quiet Show", 2)
+	stampMKVTimes(t, filepath.Join(dir, "Ready Show"), base.Add(-2*time.Minute))
+	stampMKVTimes(t, filepath.Join(dir, "Quiet Show"), base)
+
+	env := newIdentifyEnv(t, dir)
+	var nowNs atomic.Int64
+	nowNs.Store(base.Add(identifyQuiet - 25*time.Millisecond).UnixNano())
+	env.ident.now = func() time.Time { return time.Unix(0, nowNs.Load()) }
+	env.matcher.results["Ready Show - 01"] = workMatch(101, "就绪番", frierenCover, 1)
+	env.matcher.results["Quiet Show - 01"] = workMatch(102, "静默番", frierenCover, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		env.ident.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	env.ident.Kick()
+
+	require.Eventually(t, func() bool {
+		st := env.ident.Status()
+		return !st.Running && st.Waiting
+	}, 2*time.Second, 5*time.Millisecond)
+
+	assert.Equal(t, IdentifyStatus{Waiting: true}, env.ident.Status())
+	assert.Equal(t, []string{"[Sub] Ready Show - 01 [1080p].mkv"}, env.matcher.fileNames())
+	bReady, ok := env.store.Binding(env.fileID(t, "Ready Show - 01"))
+	require.True(t, ok)
+	assert.Equal(t, 101, bReady.AnilistID)
+	require.NotNil(t, env.lib.View().Identify)
+	assert.Equal(t, IdentifyStatus{Waiting: true}, *env.lib.View().Identify)
+
+	// 静默期到期后，定时器自动拉起第二轮识别完 Quiet Show 并清空状态。
+	nowNs.Store(base.Add(identifyQuiet).UnixNano())
+
+	require.Eventually(t, func() bool {
+		st := env.ident.Status()
+		return env.matcher.callCount() == 2 && !st.Running && !st.Waiting
+	}, 2*time.Second, 5*time.Millisecond)
+
+	assert.Equal(t, []string{
+		"[Sub] Ready Show - 01 [1080p].mkv",
+		"[Sub] Quiet Show - 01 [1080p].mkv",
+	}, env.matcher.fileNames())
+	bQuiet, ok := env.store.Binding(env.fileID(t, "Quiet Show - 01"))
+	require.True(t, ok)
+	assert.Equal(t, 102, bQuiet.AnilistID)
+	assert.Equal(t, IdentifyStatus{}, env.ident.Status())
+	assert.Nil(t, env.lib.View().Identify)
+}
+
+// 混合批次里遇到上游整体不可用时，保留 Error 状态，不置 Waiting=true。
+func TestIdentifyMixedBatchBackoffDoesNotSetWaiting(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	makeShowDir(t, dir, "Ready Show", 2)
+	makeShowDir(t, dir, "Quiet Show", 2)
+	stampMKVTimes(t, filepath.Join(dir, "Ready Show"), base.Add(-2*time.Minute))
+	stampMKVTimes(t, filepath.Join(dir, "Quiet Show"), base)
+
+	env := newIdentifyEnv(t, dir)
+	env.now = base.Add(30 * time.Second)
+	env.matcher.err = &animego.Error{Kind: animego.ErrRateLimited, Op: "match", Status: 429}
+
+	assert.Equal(t, identifyBackoffRateLimited, env.pass())
+	st := env.ident.Status()
+	assert.False(t, st.Running)
+	assert.False(t, st.Waiting)
+	assert.NotEmpty(t, st.Error)
 }
 
 // 扫描之后文件又被改写了（还在下载）：读之前核对一次，不对就这一轮跳过，不缓存错的指纹。

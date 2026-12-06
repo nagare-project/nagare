@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { ApiError } from '../../lib/api'
 import { inFlight } from '../../lib/busy'
-import { clearTorrentCache, updateTorrentConfig } from '../../lib/endpoints'
+import { clearTorrentCache, pickDir, updateTorrentConfig } from '../../lib/endpoints'
 import type { TorrentSettings } from '../../lib/endpoints'
 import { errorText, formatBytes } from '../../lib/format'
 import { mono } from '../../theme'
+import { FolderBrowser } from '../library/FolderBrowser'
 import { Icon } from '../ui/Icon'
 import '../../styles/panels.css'
 import './cards.css'
@@ -51,10 +53,76 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
   // 设置载荷里就带着：改过端口还没重启时，刷新页面后提示照样在
   const [restartRequired, setRestartRequired] = useState(torrent.restartRequired)
   const [state, setState] = useState<ActionState>({ phase: 'idle' })
+  const [browsingDir, setBrowsingDir] = useState(false)
+  const [pickingDir, setPickingDir] = useState(false)
+  const pickingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const browseRef = useRef<HTMLButtonElement>(null)
+  const returnFocus = useRef(false)
+  const browsePanelId = useId()
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const busy = state.phase === 'busy'
+  const browseBusy = busy || pickingDir
   // 引擎没起来时整张卡不可用（disabled）；请求进行中只是暂时不响应（inFlight / 只读，焦点留在原处，见 lib/busy.ts）
   const engineDown = !torrent.enabled
+
+  // 目录浏览面板收起后把焦点还给「浏览…」按钮，键盘用户不会被甩回页面顶部
+  useEffect(() => {
+    if (browsingDir || busy || !returnFocus.current) return
+    returnFocus.current = false
+    browseRef.current?.focus()
+  }, [browsingDir, busy])
+
+  function closeBrowser(): void {
+    returnFocus.current = true
+    setBrowsingDir(false)
+  }
+
+  function handleChooseDir(chosen: string): void {
+    setDownloadDir(chosen)
+    closeBrowser()
+  }
+
+  async function handleBrowseDir(): Promise<void> {
+    if (browsingDir) {
+      closeBrowser()
+      return
+    }
+    if (pickingRef.current || busy) return
+    pickingRef.current = true
+    setPickingDir(true)
+    try {
+      const res = await pickDir({
+        initialDir: downloadDir.trim() || saved.downloadDir,
+        prompt: '选择下载目录',
+      })
+      if (!mountedRef.current) return
+      if (res.supported) {
+        if (!res.cancelled && res.path) {
+          setDownloadDir(res.path)
+        }
+        return
+      }
+      setBrowsingDir(true)
+    } catch (err) {
+      if (!mountedRef.current) return
+      if (err instanceof ApiError && err.status === 409) {
+        setState({ phase: 'error', message: errorText(err, '文件夹选择窗口已打开，请先完成或取消当前选择') })
+        return
+      }
+      setBrowsingDir(true)
+    } finally {
+      pickingRef.current = false
+      if (mountedRef.current) setPickingDir(false)
+    }
+  }
   const trackers = parseTrackers(trackersText)
   const dirty =
     seeding !== saved.seeding ||
@@ -72,6 +140,7 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
       setState({ phase: 'error', message: PORT_HINT })
       return
     }
+    setBrowsingDir(false)
     setState({ phase: 'busy', action: 'save' })
     void (async () => {
       try {
@@ -185,7 +254,30 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
           <label htmlFor="torrent-download-dir" className="field-label">
             下载目录
           </label>
-          <input id="torrent-download-dir" className="input" type="text" value={downloadDir} placeholder={saved.downloadDirIsDefault ? saved.downloadDir : '留空使用默认目录'} onChange={(event) => setDownloadDir(event.target.value)} spellCheck={false} autoComplete="off" disabled={engineDown} readOnly={busy} aria-describedby="torrent-download-dir-note" />
+          <div className="torrent-download-dir-row">
+            <input id="torrent-download-dir" className="input" type="text" value={downloadDir} placeholder={saved.downloadDirIsDefault ? saved.downloadDir : '留空使用默认目录'} onChange={(event) => setDownloadDir(event.target.value)} spellCheck={false} autoComplete="off" disabled={engineDown} readOnly={busy} aria-describedby="torrent-download-dir-note" />
+            <button
+              ref={browseRef}
+              type="button"
+              className="btn btn--sm"
+              aria-expanded={browsingDir && !engineDown}
+              aria-controls={browsingDir && !engineDown ? browsePanelId : undefined}
+              disabled={engineDown}
+              {...inFlight(browseBusy, () => void handleBrowseDir())}
+            >
+              {pickingDir ? '打开中…' : '浏览…'}
+            </button>
+          </div>
+          {browsingDir && !engineDown && (
+            <FolderBrowser
+              id={browsePanelId}
+              chooseLabel="选择这个文件夹"
+              hint="先点进要保存下载文件的文件夹"
+              onChoose={handleChooseDir}
+              onCancel={closeBrowser}
+              busy={busy}
+            />
+          )}
           <p id="torrent-download-dir-note" className="field-note">
             在磁力栏点「下载」后，整个种子完整下到这里，下完自动加进媒体库；没下完的部分放在里面的 .nagare-incomplete，不会进库。留空使用默认目录，改动只影响之后的新下载。与边下边播的缓存无关。
           </p>

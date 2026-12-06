@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { ApiError } from '../../lib/api'
+import { pickDir } from '../../lib/endpoints'
 import type { AddFolderData, Platform } from '../../lib/endpoints'
 import { inFlight } from '../../lib/busy'
 import { errorText } from '../../lib/format'
@@ -40,9 +42,20 @@ export function AddFolderForm({ onAdd, autoFocus = false, platform = 'darwin', p
   const [state, setState] = useState<SubmitState>({ phase: 'idle' })
   const busy = state.phase === 'busy'
   const [browsing, setBrowsing] = useState(false)
+  const [picking, setPicking] = useState(false)
+  const pickingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const browseBusy = busy || picking
   const browseRef = useRef<HTMLButtonElement>(null)
   const returnFocus = useRef(false)
   const panelId = useId()
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // 面板收起后把焦点还给「浏览…」。要等这次渲染完（面板卸掉之后），添加还在进行时等它结束
   useEffect(() => {
@@ -70,6 +83,38 @@ export function AddFolderForm({ onAdd, autoFocus = false, platform = 'darwin', p
   function closeBrowser(): void {
     returnFocus.current = true
     setBrowsing(false)
+  }
+
+  async function handleBrowse(): Promise<void> {
+    if (browsing) {
+      closeBrowser()
+      return
+    }
+    if (pickingRef.current || busy) return
+    pickingRef.current = true
+    setPicking(true)
+    try {
+      const res = await pickDir({ prompt: '选择媒体库文件夹' })
+      if (!mountedRef.current) return
+      if (res.supported) {
+        if (!res.cancelled && res.path) {
+          setPath(res.path)
+          await submit(res.path)
+        }
+        return
+      }
+      setBrowsing(true)
+    } catch (err) {
+      if (!mountedRef.current) return
+      if (err instanceof ApiError && err.status === 409) {
+        setState({ phase: 'error', message: errorText(err, '文件夹选择窗口已打开，请先完成或取消当前选择') })
+        return
+      }
+      setBrowsing(true)
+    } finally {
+      pickingRef.current = false
+      if (mountedRef.current) setPicking(false)
+    }
   }
 
   /** 返回是否添加成功 */
@@ -117,9 +162,9 @@ export function AddFolderForm({ onAdd, autoFocus = false, platform = 'darwin', p
           className="btn btn--sm"
           aria-expanded={browsing}
           aria-controls={browsing ? panelId : undefined}
-          {...inFlight(busy, () => (browsing ? closeBrowser() : setBrowsing(true)))}
+          {...inFlight(browseBusy, () => void handleBrowse())}
         >
-          浏览…
+          {picking ? '打开中…' : '浏览…'}
         </button>
         <button
           type="submit"

@@ -69,6 +69,8 @@ type ViewCluster struct {
 	Season       *int    `json:"season"`
 	Confidence   float64 `json:"confidence"`
 	EpisodeCount int     `json:"episodeCount"`
+	// LatestMtimeMs 是簇内全部视频文件中最新的修改时间（毫秒时间戳），供前端按最近更新排序。
+	LatestMtimeMs int64 `json:"latestMtimeMs,omitempty"`
 	// Cover 是可以直接放进 <img src> 的本机地址，空串表示还没有图。
 	// 「还没有图」是常态而非异常：封面来自播放前的 animego 匹配，
 	// 一部从未播过的番就是没有。界面必须有无图版式，不能把空串当错误。
@@ -166,8 +168,8 @@ type LibraryView struct {
 	// ContinueWatching 按最近观看倒序，最多 continueLimit 条。
 	ContinueWatching []ViewContinue `json:"continueWatching"`
 	ScannedAt        *int64         `json:"scannedAt"`
-	// Identify 是后台作品识别的进度：正在识别或上一轮被打断时才有，其余时候省略。
-	// 界面据此显示「正在识别作品」并在识别期间定时刷新（封面一张张出来）。
+	// Identify 是后台作品识别的进度：正在识别、等待刚写入文件静默期或上一轮被打断时才有，其余时候省略。
+	// 界面据此显示识别状态并在识别或等待期间定时刷新（封面一张张出来）。
 	Identify *IdentifyStatus `json:"identify,omitempty"`
 }
 
@@ -455,11 +457,16 @@ func (s *LibraryService) viewLocked() (LibraryView, PosterToneSource) {
 			vc.Season = c.Representative.ParsedSeason
 		}
 		mainCount := 0
+		var latestMtimeMs int64
 		for _, it := range c.Items {
 			if it.ParsedKind == "main" {
 				mainCount++
 			}
+			if it.MTimeMs > latestMtimeMs {
+				latestMtimeMs = it.MTimeMs
+			}
 		}
+		vc.LatestMtimeMs = latestMtimeMs
 		if mainCount > 0 {
 			vc.EpisodeCount = mainCount
 		} else {
@@ -515,7 +522,7 @@ func (s *LibraryService) viewLocked() (LibraryView, PosterToneSource) {
 		view.Clusters = append(view.Clusters, vc)
 	}
 	view.ContinueWatching = s.continueWatching(resolved, prefix, progress, bindings, assocs)
-	if identify.Running || identify.Error != "" {
+	if identify.Running || identify.Waiting || identify.Error != "" {
 		view.Identify = &identify
 	}
 	return view, tones

@@ -17,6 +17,7 @@ const CONTRACTS: Record<string, Contract> = {
   // 媒体库与作品关联
   'library-empty': okEnvelope(c.libraryData),
   'library-populated': okEnvelope(c.libraryData),
+  'library-waiting': okEnvelope(c.libraryData),
   'library-folder-add': okEnvelope(c.addFolderData),
   'library-rescan': okEnvelope(c.rescanData),
   'library-folder-remove-not-found': errorEnvelope,

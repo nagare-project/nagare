@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { ContinueSection } from '../components/library/ContinueSection'
 import { LibraryCollection } from '../components/library/LibraryCollection'
+import { QuickPlaySheet } from '../components/library/QuickPlaySheet'
 import { Icon } from '../components/ui/Icon'
 import { AddFolderForm } from '../components/library/AddFolderForm'
 import { FolderErrors } from '../components/library/FolderErrors'
@@ -10,9 +11,9 @@ import { readSkipFolders, writeSkipFolders } from '../components/library/onboard
 import { NowPlayingBar } from '../components/library/NowPlayingBar'
 import { ScanDrops } from '../components/library/ScanDrops'
 import { SyncAlert } from '../components/library/SyncAlert'
+import { useDownloadsOptional } from '../components/torrent/DownloadsContext'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
 import { useLibrary } from '../hooks/useLibrary'
-import { useAutoRescan } from '../hooks/useAutoRescan'
 import { usePlayerStatus } from '../hooks/usePlayerStatus'
 import { useSettings } from '../hooks/useSettings'
 import { pausePlayer, playFile, stopPlayer } from '../lib/endpoints'
@@ -22,6 +23,7 @@ import type { Platform } from '../lib/endpoints'
 import type { SettingsState } from '../hooks/useSettings'
 import { inFlight } from '../lib/busy'
 import { errorText, formatClock } from '../lib/format'
+import { groupSeries, matchSeriesForDownload } from '../lib/librarySeries'
 import { mono } from '../theme'
 import '../components/library/library.css'
 import '../components/library/library-page.css'
@@ -42,21 +44,38 @@ const INSTALL_MPV_LINK = { to: '/settings', label: '去设置安装 mpv →' } a
  * 这里只负责把 401 转成「走启动链接重新进入」的提示。
  */
 export function LibraryPage() {
-  // 只有媒体库页显示识别进度：识别期间定时刷新，封面一张张出来
-  const library = useLibrary({ watchIdentify: true })
+  // 只有媒体库页显示识别进度并启用可见态自动重扫：识别期间定时刷新，外部下载的新文件也会按节流自动出现
+  const library = useLibrary({ watchIdentify: true, autoRescan: true })
   const settings = useSettings()
   const player = usePlayerStatus()
+  const downloads = useDownloadsOptional()
+
+  // 在媒体库页停留期间若有新的下载完成记录，立即刷新媒体库，让新作品第一时间排到首位
+  const seenDoneIdsRef = useRef<Set<string>>(
+    new Set((downloads?.recentDone ?? []).map((item) => item.id)),
+  )
+  const reloadLibrary = library.reload
+  useEffect(() => {
+    const recent = downloads?.recentDone
+    if (!recent) return
+    let hasNew = false
+    const nextIds = new Set<string>()
+    for (const item of recent) {
+      nextIds.add(item.id)
+      if (!seenDoneIdsRef.current.has(item.id)) {
+        hasNew = true
+      }
+    }
+    seenDoneIdsRef.current = nextIds
+    if (hasNew) {
+      void reloadLibrary()
+    }
+  }, [downloads?.recentDone, reloadLibrary])
 
   const [notice, setNotice] = useState<Notice | null>(null)
   const [pendingFileId, setPendingFileId] = useState<string | null>(null)
   const [rescanBusy, setRescanBusy] = useState(false)
   const [playerBusy, setPlayerBusy] = useState(false)
-
-  // 回到这一页时距上次扫描已久就静默重扫（新下载的集自动出现）；失败才说话
-  useAutoRescan(library.state, library.rescan, (err) => {
-    console.error('自动重新扫描失败', err)
-    setNotice({ tone: 'err', text: errorText(err, '自动重新扫描失败') })
-  })
 
   async function handlePlay(fileId: string): Promise<void> {
     if (pendingFileId !== null) return
@@ -159,7 +178,7 @@ export function LibraryPage() {
         <MpvChip state={settings.state} />
         <span className="page-head-spacer" />
         <div className="page-head-actions">
-          <Link to="/settings" hash="folders" className="icon-button" aria-label="管理文件夹" title="管理文件夹"><Icon name="folder" /></Link>
+          <Link to="/settings" hash="folders" className="btn btn--sm" aria-label="管理文件夹" title="管理文件夹"><Icon name="folder" size={16} />管理文件夹</Link>
           {!noFolders && (
             <button
               type="button"
@@ -204,7 +223,7 @@ export function LibraryPage() {
         onRetry={() => void library.reload()}
         onAdd={library.addFolder}
         onReloadSettings={settings.reload}
-        onPlay={(fileId) => void handlePlay(fileId)}
+        onPlay={handlePlay}
         activeFileId={playing?.fileId ?? null}
         pendingFileId={pendingFileId}
       />
@@ -232,7 +251,9 @@ function IdentifyLine({ state }: { state: LibraryState }) {
     ? identify.total > 0
       ? `正在识别作品 ${identify.done}/${identify.total}：认出来的会显示封面和作品名，同一部番的多个版本归到一起`
       : '正在识别作品…'
-    : `作品识别暂停：${identify.error ?? ''}`
+    : identify.waiting && !identify.error
+      ? '检测到刚写入的文件，稍候自动识别作品…'
+      : `作品识别暂停：${identify.error ?? ''}`
   return (
     <p className="result result--dim lib-status lib-identify" style={mono}>
       {text}
@@ -285,7 +306,7 @@ interface LibraryBodyProps {
   onAdd: ReturnType<typeof useLibrary>['addFolder']
   /** 引导屏里重新检测 mpv 之后刷新设置 */
   onReloadSettings: () => Promise<void>
-  onPlay: (fileId: string) => void
+  onPlay: (fileId: string) => Promise<void>
   activeFileId: string | null
   pendingFileId: string | null
 }
@@ -330,6 +351,47 @@ function LibraryBody({
   pendingFileId,
 }: LibraryBodyProps) {
   const [skipFolders, setSkipFolders] = useState(readSkipFolders)
+  const [quickPlayKey, setQuickPlayKey] = useState<string | null>(null)
+  const quickPlayOpener = useRef<HTMLElement | null>(null)
+  const downloads = useDownloadsOptional()
+
+  const series = useMemo(
+    () => (state.phase === 'ready' ? groupSeries(state.data.clusters) : []),
+    [state],
+  )
+  const seriesRef = useRef(series)
+  seriesRef.current = series
+
+  const freshKeys = useMemo(() => {
+    const keys = new Set<string>()
+    const recent = downloads?.recentDone
+    if (!recent || recent.length === 0 || series.length === 0) return keys
+    for (const notice of recent) {
+      const matched = matchSeriesForDownload(notice, series)
+      if (matched) keys.add(matched.key)
+    }
+    return keys
+  }, [downloads?.recentDone, series])
+
+  const registerLibraryPlay = downloads?.registerLibraryPlay
+  useEffect(() => {
+    if (!registerLibraryPlay) return
+    registerLibraryPlay((notice) => {
+      const current = seriesRef.current
+      if (current.length === 0) return false
+      const matched = matchSeriesForDownload(notice, current)
+      const target = matched ?? [...current].sort((a, b) => b.latestMtimeMs - a.latestMtimeMs)[0]!
+      quickPlayOpener.current = null
+      setQuickPlayKey(target.key)
+      return true
+    })
+    return () => registerLibraryPlay(null)
+  }, [registerLibraryPlay])
+
+  const quickPlaySeries = useMemo(() => {
+    if (quickPlayKey === null) return null
+    return series.find((s) => s.key === quickPlayKey) ?? null
+  }, [quickPlayKey, series])
 
   function chooseSkip(skip: boolean): void {
     writeSkipFolders(skip)
@@ -406,11 +468,27 @@ function LibraryBody({
     <>
       <ContinueSection
         items={continueWatching}
-        onPlay={onPlay}
+        onPlay={(fileId) => void onPlay(fileId)}
         activeFileId={activeFileId}
         pendingFileId={pendingFileId}
       />
-      <LibraryCollection clusters={clusters} identifying={state.data.identify?.running === true} />
+      <LibraryCollection
+        clusters={clusters}
+        identifying={state.data.identify?.running === true}
+        {...(freshKeys.size > 0 ? { freshKeys } : {})}
+        onOpenQuickPlay={(targetSeries, opener) => {
+          quickPlayOpener.current = opener
+          setQuickPlayKey(targetSeries.key)
+        }}
+      />
+      <QuickPlaySheet
+        series={quickPlaySeries}
+        opener={quickPlayOpener.current}
+        activeFileId={activeFileId}
+        pendingFileId={pendingFileId}
+        onPlay={onPlay}
+        onClose={() => setQuickPlayKey(null)}
+      />
     </>
   )
 }

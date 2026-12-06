@@ -653,6 +653,16 @@ func buildHandlers(configDir string, svc *services, cancel context.CancelFunc, m
 		LogPath:         logfile.Path(configDir),
 		BackgroundMode:  string(mode),
 		EpisodeSpaces:   svc.episodeSpaces,
+		PickDir: func(ctx context.Context, prompt, initialDir string) (api.PickDirResult, bool, error) {
+			path, cancelled, ok, err := tray.PickDir(ctx, prompt, initialDir)
+			if !ok {
+				return api.PickDirResult{}, false, nil
+			}
+			if err != nil {
+				return api.PickDirResult{}, true, err
+			}
+			return api.PickDirResult{Supported: true, Cancelled: cancelled, Path: path}, true, nil
+		},
 	}
 	h := api.New(deps)
 	updater, err := update.New(update.Options{

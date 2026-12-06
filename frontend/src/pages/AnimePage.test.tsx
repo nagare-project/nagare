@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '../test/harness'
 import { getByRole, getByText, queryByRole } from '../test/queries'
 import type { LibraryCluster, LibraryData } from '../lib/endpoints'
+import { fetchEpisodeOffset } from '../lib/episodeOffset'
 import { AnimePage } from './AnimePage'
 
 const shared = vi.hoisted(() => ({ clusterKey: 'k1', data: null as LibraryData | null, state: null as unknown, reload: vi.fn(), apply: vi.fn(), playFile: vi.fn(), picks: [] as number[] }))
@@ -16,6 +17,10 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('../hooks/useLibrary', () => ({ useLibrary: () => ({ state: shared.state ?? { phase: 'ready', data: shared.data }, reload: shared.reload }) }))
 vi.mock('../hooks/usePlayerStatus', () => ({ usePlayerStatus: () => ({ status: null, apply: shared.apply }) }))
 vi.mock('../lib/endpoints', () => ({ playFile: shared.playFile }))
+vi.mock('../lib/episodeOffset', async (original) => ({
+  ...(await original<typeof import('../lib/episodeOffset')>()),
+  fetchEpisodeOffset: vi.fn(),
+}))
 // 对应作品面板自己有测试；这里只看 hero 的「认作品」有没有把请求递过去
 vi.mock('../components/library/AssociationPanel', () => ({ AssociationPanel: ({ pickRequest }: { pickRequest?: number }) => {
   shared.picks.push(pickRequest ?? 0)
@@ -39,6 +44,7 @@ beforeEach(() => {
   shared.picks = []
   shared.playFile.mockReset().mockResolvedValue({ title: '第 2 集', danmaku: { state: 'none' } })
   shared.apply.mockReset()
+  vi.mocked(fetchEpisodeOffset).mockReset().mockResolvedValue({ known: false, offset: 0 })
 })
 afterEach(() => { shared.data = null })
 
@@ -114,5 +120,23 @@ describe('本地分组页', () => {
     await act(async () => getByRole(failed.container, 'button', { name: '重试' }).click())
     expect(shared.reload).toHaveBeenCalledOnce()
     await failed.unmount()
+  })
+
+  it('跨季连续编号的已识别分组按集号偏移展示，点击仍播放原文件', async () => {
+    vi.mocked(fetchEpisodeOffset).mockResolvedValue({ known: true, offset: 14, ruleOffsets: [14] })
+    shared.data = library(make({
+      title: 'Koori no Jouheki',
+      season: null,
+      matched: { anilistId: 213805, title: '冰之城墙 第二季' },
+      groups: [{ groupKey: '__root__/ep16', label: 'ep16', sortMode: 'episode', items: [
+        { fileId: 'k16', fileName: '[SweetSub] Koori no Jouheki - 16.mkv', episode: 16, kind: 'main', resolution: '1080p', sizeBytes: 1, progress: null },
+        { fileId: 'k17', fileName: '[SweetSub] Koori no Jouheki - 17.mp4', episode: 17, kind: 'main', resolution: '1080p', sizeBytes: 1, progress: null },
+      ] }],
+    }))
+    const { container, unmount } = await mount(<AnimePage />)
+    const play = getByRole(container, 'button', { name: '播放第 2 集' })
+    await act(async () => play.click())
+    expect(shared.playFile).toHaveBeenCalledExactlyOnceWith('k16')
+    await unmount()
   })
 })
