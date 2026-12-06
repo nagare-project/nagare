@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 
 	"github.com/nagare-project/nagare/internal/animego"
 	errs "github.com/nagare-project/nagare/internal/errors"
@@ -80,6 +81,9 @@ type Deps struct {
 	// 界面据此告诉用户「关掉标签页（桌面窗口里是关掉窗口）后去哪里找它、怎么退出」。
 	// window 是后加的：用桌面窗口时取代 dock / menubar / tray，其余四个值的含义不变。
 	BackgroundMode string
+	// PickDir 优先走进程内原生 UI 选目录（例如 macOS 主线程 NSOpenPanel，无 osascript 启动延迟）；
+	// 返回 handled=false 或未注入时回退到平台默认实现（runNativeDirPicker）。
+	PickDir func(ctx context.Context, prompt, initialDir string) (res PickDirResult, handled bool, err error)
 }
 
 // Handler 汇集全部业务端点。
@@ -91,6 +95,8 @@ type Handler struct {
 	episodes  *episodeMetadataService
 	// coverCache 是封面缓存（cover_cache.go），启动时注入
 	coverCache coverCacheSlot
+	// pickDirMu 限制同一时刻最多打开一个系统原生文件夹选择框。
+	pickDirMu sync.Mutex
 }
 
 // New 构造 Handler。
@@ -121,6 +127,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/library/association", h.putAssociation)
 	mux.HandleFunc("POST /api/library/association/dismiss-synced", h.dismissSyncedElsewhere)
 	mux.HandleFunc("GET /api/fs/dirs", h.browseDirs)
+	mux.HandleFunc("POST /api/fs/pick-dir", h.pickDir)
 	mux.HandleFunc("POST /api/play", h.play)
 	mux.HandleFunc("GET /api/player/status", h.playerStatus)
 	mux.HandleFunc("POST /api/player/stop", h.playerStop)

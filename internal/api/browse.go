@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -12,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
@@ -287,4 +290,154 @@ func volumeDirs(goos string) []dirEntry {
 		}
 	}
 	return out
+}
+
+// ── 系统原生文件夹选择（POST /api/fs/pick-dir） ──
+
+const (
+	defaultPickDirPrompt  = "选择文件夹"
+	maxPickDirPromptRunes = 120
+)
+
+// PickDirResult 是 POST /api/fs/pick-dir 的响应载荷。
+type PickDirResult struct {
+	Supported bool   `json:"supported"`
+	Cancelled bool   `json:"cancelled"`
+	Path      string `json:"path,omitempty"`
+}
+
+// runNativeDirPicker 调起系统原生文件夹选择框（各平台见 pickdir_*.go）；
+// 测试替换成替身，避免单测时弹出真实窗口。
+var runNativeDirPicker = nativePickDir
+
+func (h *Handler) pickDir(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		InitialDir string `json:"initialDir"`
+		Prompt     string `json:"prompt"`
+	}
+	if r.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes))
+		if err != nil {
+			httpserver.WriteError(w, http.StatusBadRequest, "读取请求体失败")
+			return
+		}
+		if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+			if err := json.Unmarshal(trimmed, &req); err != nil {
+				httpserver.WriteError(w, http.StatusBadRequest, "请求体不是合法的 JSON")
+				return
+			}
+		}
+	}
+	prompt := sanitizePickPrompt(req.Prompt)
+	initialDir := sanitizeInitialDir(r.Context(), req.InitialDir)
+	if !h.pickDirMu.TryLock() {
+		httpserver.WriteError(w, http.StatusConflict, "文件夹选择窗口已打开，请先完成或取消当前选择")
+		return
+	}
+	defer h.pickDirMu.Unlock()
+
+	var (
+		res PickDirResult
+		err error
+	)
+	if h.deps.PickDir != nil {
+		var handled bool
+		res, handled, err = h.deps.PickDir(r.Context(), prompt, initialDir)
+		if !handled && err == nil {
+			res, err = runNativeDirPicker(r.Context(), prompt, initialDir)
+		}
+	} else {
+		res, err = runNativeDirPicker(r.Context(), prompt, initialDir)
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			httpserver.WriteError(w, http.StatusGatewayTimeout, "打开文件夹选择超时，请重试")
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	httpserver.WriteJSON(w, http.StatusOK, res)
+}
+
+const initialDirStatTimeout = 1 * time.Second
+
+// sanitizeInitialDir 只放行当前存在且为目录的规范绝对路径，其余一律忽略（交由系统打开默认位置）。
+// 目录探测限时并复用 browseSlots，避免离线的 SMB/NAS 挂载点拖死弹窗打开或占死 pickDirMu。
+func sanitizeInitialDir(ctx context.Context, raw string) string {
+	if raw == "" || !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
+		return ""
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsAbs(clean) || deviceNamespace(clean) {
+		return ""
+	}
+	if !isDirBounded(ctx, clean, initialDirStatTimeout) {
+		return ""
+	}
+	return clean
+}
+
+func isDirBounded(ctx context.Context, path string, timeout time.Duration) bool {
+	select {
+	case browseSlots <- struct{}{}:
+	default:
+		return false
+	}
+	done := make(chan bool, 1)
+	go func() {
+		defer func() { <-browseSlots }()
+		done <- isDir(path)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case ok := <-done:
+		return ok
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// sanitizePickPrompt 去掉控制字符与换行、限制长度，空串时回退默认提示语。
+func sanitizePickPrompt(raw string) string {
+	s := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return defaultPickDirPrompt
+	}
+	return truncateRunes(cleaned, maxPickDirPromptRunes)
+}
+
+// parseDarwinPickDirResult 解析 macOS osascript choose folder 的输出与退出结果。
+// 放在公共文件里以便全平台单测直接覆盖解析分支。
+func parseDarwinPickDirResult(stdout, stderr string, runErr error) (PickDirResult, error) {
+	if runErr != nil {
+		// AppleScript 错误码 -128 表示用户点了「取消」。
+		if strings.Contains(stderr, "(-128)") {
+			return PickDirResult{Supported: true, Cancelled: true}, nil
+		}
+		return PickDirResult{}, errs.Wrap(errs.CategoryInternal, "fs.pickDir",
+			"无法打开系统文件夹选择窗口", "请改用目录浏览或手动输入路径", runErr)
+	}
+	// 只裁掉 osascript 末尾换行，保留目录名本身可能带有的尾部空格。
+	path := strings.TrimRight(stdout, "\r\n")
+	for len(path) > 1 && strings.HasSuffix(path, "/") {
+		path = path[:len(path)-1]
+	}
+	if path == "" {
+		return PickDirResult{}, errs.New(errs.CategoryInternal, "fs.pickDir",
+			"未获取到所选文件夹路径", "请重试或改用目录浏览")
+	}
+	return PickDirResult{Supported: true, Cancelled: false, Path: path}, nil
 }
