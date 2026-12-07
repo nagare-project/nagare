@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/anacrolix/torrent"
 	"golang.org/x/text/unicode/norm"
@@ -38,8 +39,9 @@ const (
 	// sidecarSubtitleFilePerm 是落盘字幕文件的权限（与缓存目录一样仅当前用户可读）。
 	sidecarSubtitleFilePerm fs.FileMode = 0o600
 
-	// maxSubtitleStemRunes 限制落盘字幕文件名主干长度，避免超出各平台 255 字节文件名上限。
-	maxSubtitleStemRunes = 120
+	// maxSubtitleStemBytes 限制落盘字幕文件名主干的 UTF-8 字节数（在 rune 边界截断），
+	// 为重名前缀与扩展名留足余量，确保最终文件名在 Linux/macOS/Windows 上均不超过 255 字节 NAME_MAX。
+	maxSubtitleStemBytes = 180
 )
 
 // sidecarSubtitleTimeout 是单次播放/换集拉取匹配外挂字幕的总超时。
@@ -679,7 +681,17 @@ func (s *session) downloadSubtitles(ctx context.Context, tor *torrent.Torrent, v
 			log.Printf("torrent: 外挂字幕落盘失败，已跳过：%v", err)
 			continue
 		}
+		if s.ctx.Err() != nil {
+			_ = os.RemoveAll(subDir)
+			return nil
+		}
 		paths = append(paths, destPath)
+	}
+	if s.ctx.Err() != nil {
+		if dirCreated {
+			_ = os.RemoveAll(subDir)
+		}
+		return nil
 	}
 
 	if len(paths) > 0 {
@@ -748,22 +760,26 @@ func sanitizeSubtitleFilename(rawPath string, index int, used map[string]bool) s
 
 func sanitizeStem(stem string) string {
 	var b strings.Builder
-	b.Grow(len(stem))
-	runeCount := 0
+	b.Grow(min(len(stem), maxSubtitleStemBytes))
+	byteCount := 0
 	for _, r := range stem {
-		if runeCount >= maxSubtitleStemRunes {
-			break
-		}
 		if unicode.IsControl(r) {
 			continue
 		}
+		outRune := r
 		switch r {
 		case '/', '\\', '<', '>', ':', '"', '|', '?', '*':
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
+			outRune = '_'
 		}
-		runeCount++
+		n := utf8.RuneLen(outRune)
+		if n < 0 {
+			continue
+		}
+		if byteCount+n > maxSubtitleStemBytes {
+			break
+		}
+		b.WriteRune(outRune)
+		byteCount += n
 	}
 	cleaned := b.String()
 	for strings.Contains(cleaned, "..") {

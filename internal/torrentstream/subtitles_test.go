@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -392,12 +393,30 @@ func TestSanitizeSubtitleFilename(t *testing.T) {
 			},
 		},
 		{
-			name:  "超长文件名截断并保留扩展名",
-			raw:   strings.Repeat("あ", 200) + ".ass",
+			name:  "超长 CJK 文件名按 UTF-8 字节截断并在重名碰撞后仍不超过 255 字节",
+			raw:   "Subs/SC/" + strings.Repeat("あ", 200) + ".ass",
 			index: 5,
 			check: func(t *testing.T, got string) {
 				assert.True(t, strings.HasSuffix(got, ".ass"))
-				assert.LessOrEqual(t, len([]rune(got)), maxSubtitleStemRunes+4)
+				assert.True(t, utf8.ValidString(got))
+				assert.LessOrEqual(t, len(got), 255)
+				assert.LessOrEqual(t, len(got), maxSubtitleStemBytes+len(".ass"))
+
+				dup := sanitizeSubtitleFilename("Subs/TC/"+strings.Repeat("あ", 200)+".ass", 4095, used)
+				assert.NotEqual(t, got, dup)
+				assert.True(t, strings.HasSuffix(dup, ".ass"))
+				assert.True(t, utf8.ValidString(dup))
+				assert.LessOrEqual(t, len(dup), 255)
+			},
+		},
+		{
+			name:  "超长 4 字节 UTF-8 文件名截断保持合法 UTF-8 且不超过 255 字节",
+			raw:   strings.Repeat("𠀀", 120) + ".srt",
+			index: 8,
+			check: func(t *testing.T, got string) {
+				assert.True(t, strings.HasSuffix(got, ".srt"))
+				assert.True(t, utf8.ValidString(got))
+				assert.LessOrEqual(t, len(got), 255)
 			},
 		},
 		{
