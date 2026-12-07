@@ -30,6 +30,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nagare-project/nagare/internal/netproxy"
 )
 
 const (
@@ -73,6 +75,7 @@ type flight struct {
 type Cache struct {
 	dir string
 	hc  *http.Client
+	rt  *routingTransport
 
 	fetchTimeout  time.Duration
 	mirrorTimeout time.Duration
@@ -122,22 +125,14 @@ func New(dir string) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("创建封面缓存目录: %w", err)
 	}
+	rt := newRoutingTransport(dialContext)
 	c := &Cache{
 		dir: dir,
+		rt:  rt,
 		hc: &http.Client{
 			// 单次请求与镜像+回退总预算统一由每次下载的 context 截止时间控制。
 			CheckRedirect: checkRedirect,
-			// 连接池放大：发现页一屏要拉几十张封面，默认每主机 2 条空闲连接会让它们排队重连；
-			// 图床支持 h2 时多路复用。拨号仍然走 guardedDial（拦内网），所以这里必须显式开 h2。
-			Transport: &http.Transport{
-				DialContext:           dialContext,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          64,
-				MaxIdleConnsPerHost:   16,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   tlsHandshakeTimeout,
-				ResponseHeaderTimeout: responseHeaderTimeout,
-			},
+			Transport:     rt,
 		},
 		fetchTimeout:  fetchTimeout,
 		mirrorTimeout: mirrorAttemptTimeout,
@@ -450,10 +445,11 @@ func (c *Cache) downloadOnce(ctx context.Context, fl *flight, targetURL, dest st
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		if c.isFlightCanceled(fl) || errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
-			return fetchErrCanceled, fmt.Errorf("下载封面: %w", err)
+		cleanErr := netproxy.SanitizeError(err, nil)
+		if c.isFlightCanceled(fl) || errors.Is(cleanErr, context.Canceled) && ctx.Err() == context.Canceled {
+			return fetchErrCanceled, fmt.Errorf("下载封面: %w", cleanErr)
 		}
-		return fetchErrTransient, fmt.Errorf("下载封面: %w", err)
+		return fetchErrTransient, fmt.Errorf("下载封面: %w", cleanErr)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -573,10 +569,4 @@ func guardedDial(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 	}
 	return nil, fmt.Errorf("封面主机 %s 没有可用的公网地址", host)
-}
-
-// isPrivate 判断是否为不该被访问的地址段。
-func isPrivate(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
