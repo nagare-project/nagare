@@ -17,7 +17,11 @@ const (
 	// launchWaitTimeout：mpv 的 IPC socket 是启动后异步创建的，
 	// 轮询连接的总等待上限（与调用方 ctx 取更早者）。
 	launchWaitTimeout = 15 * time.Second
-	// launchPollInterval 是连接轮询间隔。
+	// launchFastPollInterval 是启动前 1 秒内的快速连接轮询间隔。
+	launchFastPollInterval = 15 * time.Millisecond
+	// launchFastPollWindow 是快速轮询窗口时长，之后退回 launchPollInterval。
+	launchFastPollWindow = time.Second
+	// launchPollInterval 是常规连接轮询间隔。
 	launchPollInterval = 100 * time.Millisecond
 	// stderrTailSize 是保留的 mpv stderr 字节数（诊断用）。
 	stderrTailSize = 4096
@@ -208,14 +212,32 @@ func NewLaunchSpec(opts LaunchOptions, endpoint string) LaunchSpec {
 }
 
 // connectWithRetry 轮询连接 mpv 的 IPC 端点，同时监听「进程秒退」与 ctx 取消。
+// 前 1 秒以 15ms 阶梯轮询加速建连，之后退回 100ms，复用单个 Timer 避免高频分配。
 func connectWithRetry(ctx context.Context, endpoint string, waitCh <-chan error, stderrTail *boundedBuffer) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, launchWaitTimeout)
 	defer cancel()
+
+	started := time.Now()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	for {
 		conn, dialErr := dialIPC(endpoint)
 		if dialErr == nil {
 			return conn, nil
+		}
+		delay := launchFastPollInterval
+		if time.Since(started) >= launchFastPollWindow {
+			delay = launchPollInterval
+		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
 		}
 		select {
 		case werr := <-waitCh:
@@ -228,7 +250,7 @@ func connectWithRetry(ctx context.Context, endpoint string, waitCh <-chan error,
 			return nil, fmt.Errorf("%s。请检查 mpv 安装与启动参数", msg)
 		case <-ctx.Done():
 			return nil, fmt.Errorf("等待 mpv IPC 就绪超时或被取消（%v，最近一次连接错误：%v）。mpv 可能启动异常，请重试或检查安装", ctx.Err(), dialErr)
-		case <-time.After(launchPollInterval):
+		case <-timer.C:
 		}
 	}
 }

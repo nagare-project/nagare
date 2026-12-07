@@ -89,11 +89,13 @@ func newPlayer(conn net.Conn, proc *exec.Cmd, waitCh <-chan error, endpoint, ini
 		go p.watchProcess(waitCh)
 	}
 
-	for _, prop := range observedProps {
-		if _, err := p.ipc.call("observe_property", prop.id, prop.name); err != nil {
-			_ = p.Close() // 初始化失败不留半死进程
-			return nil, fmt.Errorf("注册 mpv 属性观察（%s）失败：%w", prop.name, err)
-		}
+	observeCmds := make([][]any, len(observedProps))
+	for i, prop := range observedProps {
+		observeCmds[i] = []any{"observe_property", prop.id, prop.name}
+	}
+	if err := p.ipc.callBatch(observeCmds); err != nil {
+		_ = p.Close() // 初始化失败不留半死进程
+		return nil, fmt.Errorf("注册 mpv 属性观察失败：%w", err)
 	}
 	return p, nil
 }
@@ -198,6 +200,14 @@ func (p *Player) Events() <-chan Event {
 // Endpoint 是这个 mpv 的 IPC 端点（socket 路径 / 命名管道名）；attach 模式没有端点时为空。
 func (p *Player) Endpoint() string {
 	return p.endpoint
+}
+
+// PID 返回底层 mpv 子进程的进程号；attach / 进程内模式无子进程时返回 0。
+func (p *Player) PID() int {
+	if p == nil || p.proc == nil || p.proc.Process == nil {
+		return 0
+	}
+	return p.proc.Process.Pid
 }
 
 // Done 在进程退出或 IPC 断开收敛后关闭。

@@ -1,8 +1,11 @@
 package mpv
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -90,4 +93,53 @@ func TestBuildArgsUsesConfigDirAndVolume(t *testing.T) {
 		assert.NotContains(t, a, "--no-config")
 		assert.NotContains(t, a, "--volume")
 	}
+}
+
+func TestUIConfigPreparerSerializesCachesSelfHealsAndRetriesOnError(t *testing.T) {
+	dir := t.TempDir()
+	var calls atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+
+	p := NewUIConfigPreparer(dir)
+	p.prepare = func(d string) (string, error) {
+		calls.Add(1)
+		if shouldFail.Load() {
+			return "", errors.New("disk busy")
+		}
+		return PrepareUIConfig(d)
+	}
+
+	// 失败不缓存：Warm 失败后下次 Prepare 允许重试
+	p.Warm()
+	assert.EqualValues(t, 1, calls.Load())
+
+	shouldFail.Store(false)
+	var wg sync.WaitGroup
+	roots := make([]string, 8)
+	errs := make([]error, 8)
+	for i := range roots {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			roots[i], errs[i] = p.Prepare()
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range roots {
+		require.NoError(t, errs[i])
+		assert.Equal(t, filepath.Join(dir, uiDirName), roots[i])
+	}
+	// 并发 8 次应串行合并成 1 次真实 PrepareUIConfig（总计 1 次失败 + 1 次成功）
+	assert.EqualValues(t, 2, calls.Load())
+
+	// 外部删掉 mpv.conf 后，下次 Prepare 探活失败自动重新同步修复
+	conf := filepath.Join(roots[0], "mpv.conf")
+	require.NoError(t, os.Remove(conf))
+	got, err := p.Prepare()
+	require.NoError(t, err)
+	assert.Equal(t, roots[0], got)
+	assert.FileExists(t, conf)
+	assert.EqualValues(t, 3, calls.Load())
 }

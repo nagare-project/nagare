@@ -68,8 +68,8 @@ func (s *DiscoverService) detailRaw(ctx context.Context, id int) (animego.Catalo
 	return raw, err
 }
 
-func (s *DiscoverService) detailRawMeta(ctx context.Context, id int) (animego.CatalogMedia, cacheMeta, error) {
-	return cachedReadMeta(ctx, s.cache, fmt.Sprintf("detail:%d", id), 10*time.Minute, func(ctx context.Context) (animego.CatalogMedia, error) {
+func (s *DiscoverService) detailLoader(id int) func(context.Context) (animego.CatalogMedia, error) {
+	return func(ctx context.Context) (animego.CatalogMedia, error) {
 		raw, err := s.source.Detail(ctx, id)
 		if err != nil {
 			return raw, err
@@ -78,7 +78,41 @@ func (s *DiscoverService) detailRawMeta(ctx context.Context, id int) (animego.Ca
 			return raw, &animego.Error{Kind: animego.ErrDecode, Op: "detail", Err: fmt.Errorf("作品详情 ID 不一致或缺少标题")}
 		}
 		return raw, nil
-	})
+	}
+}
+
+// detailRawCached 只读内存/磁盘缓存里的作品详情，不发同步公网请求；
+// 命中过期副本时在后台异步刷新（stale-while-revalidate）。
+func (s *DiscoverService) detailRawCached(id int) (animego.CatalogMedia, bool) {
+	key := fmt.Sprintf("detail:%d", id)
+	const ttl = 10 * time.Minute
+	if r, ok := s.cache.lookup(key); ok {
+		if r.meta.stale {
+			revalidate(s.cache, key, ttl, s.detailLoader(id))
+		}
+		return r.value.(animego.CatalogMedia), true
+	}
+	if s.cache.persistent(key) {
+		if r, ok := loadFromDisk[animego.CatalogMedia](s.cache, key, ttl); ok {
+			if r.meta.stale {
+				revalidate(s.cache, key, ttl, s.detailLoader(id))
+			}
+			return r.value.(animego.CatalogMedia), true
+		}
+	}
+	return animego.CatalogMedia{}, false
+}
+
+// warmDetail 在后台预热 detail:<id> 目录缓存（仅预热缓存，不自动回写已落盘的 Association）。
+func (s *DiscoverService) warmDetail(id int) {
+	if s == nil || s.source == nil {
+		return
+	}
+	revalidate(s.cache, fmt.Sprintf("detail:%d", id), 10*time.Minute, s.detailLoader(id))
+}
+
+func (s *DiscoverService) detailRawMeta(ctx context.Context, id int) (animego.CatalogMedia, cacheMeta, error) {
+	return cachedReadMeta(ctx, s.cache, fmt.Sprintf("detail:%d", id), 10*time.Minute, s.detailLoader(id))
 }
 
 func (s *DiscoverService) Detail(ctx context.Context, id int) (SummaryMedia, error) {

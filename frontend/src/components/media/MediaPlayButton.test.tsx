@@ -109,7 +109,7 @@ describe('Discover 播放入口', () => {
   it('以前只记在浏览器里的选择：打开时同步到后端并删掉旧记录', async () => {
     localStorage.setItem(legacy, cluster.clusterKey)
     const { container, unmount } = await mount(<MediaPlayButton media={media} inline />)
-    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('real-cluster', { mode: 'manual', anilistId: 900 })
+    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('real-cluster', { mode: 'manual', anilistId: 900 }, { signal: expect.any(AbortSignal) })
     expect(localStorage.getItem(legacy)).toBeNull()
     expect(rowButtons(container)).toHaveLength(4)
     await press(container, '继续观看 第 02 集')
@@ -184,7 +184,7 @@ describe('Discover 播放入口', () => {
     await click(showAll(container))
     await click(choiceButtons(container)[0]!)
     await click(primaryPlay(container))
-    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('real-cluster', { mode: 'manual', anilistId: 900 })
+    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('real-cluster', { mode: 'manual', anilistId: 900 }, { signal: expect.any(AbortSignal) })
     expect(playFile).not.toHaveBeenCalled()
     await act(async () => saved())
     expect(playFile).toHaveBeenCalledExactlyOnceWith('ep2')
@@ -286,7 +286,7 @@ describe('Discover 播放入口', () => {
     expect(playFile).not.toHaveBeenCalled()
     expect(getByText(container, /^自动认出的本地作品/)).toBeDefined()
     await click(primaryPlay(container))
-    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('real-cluster', { mode: 'manual', anilistId: 900 })
+    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('real-cluster', { mode: 'manual', anilistId: 900 }, { signal: expect.any(AbortSignal) })
     expect(playFile).toHaveBeenCalledExactlyOnceWith('ep2')
     await unmount()
   })
@@ -352,7 +352,7 @@ describe('Discover 播放入口', () => {
     expect(getByText(container, /^自动认出的本地作品/)).toBeDefined()
     const alt = buttonNamed(container, '播放第 03 集的其他版本：')!
     await act(async () => alt.click())
-    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('auto-cluster', { mode: 'manual', anilistId: 900 })
+    expect(setAssociation).toHaveBeenCalledExactlyOnceWith('auto-cluster', { mode: 'manual', anilistId: 900 }, { signal: expect.any(AbortSignal) })
     expect(playFile).toHaveBeenCalledExactlyOnceWith('ep3-auto-cluster')
     await unmount()
   })
@@ -496,5 +496,27 @@ describe('Discover 播放入口', () => {
     const fresh = { ...cluster, groups: cluster.groups.map(group => ({ ...group, items: group.items.map(item => ({ ...item, progress: null })) })) }
     expect(nextLibraryEpisode(fresh)?.fileId).toBe('ep1')
     expect(nextLibraryEpisode({ ...cluster, groups: [{ ...cluster.groups[0]!, items: [cluster.groups[0]!.items[0]!] }] })).toBeUndefined()
+  })
+
+  it('自动确认关联超时：不阻塞播放、给出明确超时提示且不误报「无法连接到后端」', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(fetchLibrary).mockResolvedValue(withClusters({ ...cluster, matched: { anilistId: 900, title: '目录里的作品名' } }))
+      vi.mocked(setAssociation).mockImplementationOnce((_key, _change, options) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      }))
+      const { container, unmount } = await mount(<MediaPlayButton media={media} inline />)
+      const playPromise = press(container, '继续观看 第 02 集')
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4100)
+      })
+      await playPromise
+      expect(playFile).toHaveBeenCalledExactlyOnceWith('ep2')
+      expect(container.textContent).toContain('等待作品目录超时')
+      expect(container.textContent).not.toContain('无法连接到 tomoru 后端')
+      await unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

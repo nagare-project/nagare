@@ -72,6 +72,8 @@ type services struct {
 	lists *animego.Client
 	store *store.Store
 	mpv   *mpv.Runtime
+	// uiPreparer 串行缓存播放器界面配置目录，启动后在后台预热、起播时直接命中。
+	uiPreparer *mpv.UIConfigPreparer
 	// embeddedMPV：播放在桌面窗口的进程内 libmpv 上（desktop.go），设置页据此不再要命令行 mpv
 	embeddedMPV bool
 	// window：这次运行用桌面窗口（desktop.go）；windowFallback 是本来要用、但这台机器上用不了的原因
@@ -346,6 +348,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 	// 只有 macOS 的窗口是进程内 libmpv（不要 mpv 可执行文件）；Windows 的窗口里放的仍是内置的 mpv.exe
 	inProcess := window && desktop.InProcess()
+	uiPreparer := mpv.NewUIConfigPreparer(runtimeDir)
 	mgr := player.New(player.Options{
 		Launch:        launch,
 		Store:         st,
@@ -368,10 +371,8 @@ func buildServices(configDir string, window bool) (*services, error) {
 			}
 			return paths
 		},
-		// 播放器界面（nagare 自己的 mpv 配置目录）也写在运行时目录，每次起播同步一遍
-		UIConfigDir: func() (string, error) {
-			return mpv.PrepareUIConfig(runtimeDir)
-		},
+		// 播放器界面（nagare 自己的 mpv 配置目录）由准备器串行缓存与探活
+		UIConfigDir:   uiPreparer.Prepare,
 		ScreenshotDir: screenshotDir(),
 		// 桌面窗口：在窗口里放（播放从哪个网页发起都一样）；进程内 libmpv 时不要 mpv 可执行文件
 		EmbeddedMPV: inProcess,
@@ -453,7 +454,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 
 	return &services{
-		store: st, mpv: mpvRT, auth: client, lists: client, player: mgr, lib: lib, identify: identify, sources: ruleSources, sourcePlugin: pluginService,
+		store: st, mpv: mpvRT, uiPreparer: uiPreparer, auth: client, lists: client, player: mgr, lib: lib, identify: identify, sources: ruleSources, sourcePlugin: pluginService,
 		torrent: engine, torrentCacheDir: cacheDir, streamBase: streamBase,
 		downloads: downloads, defaultDownloadDir: defaultDownloadDir,
 		selfUpdate: su, episodeSpaces: spaces, embeddedMPV: inProcess, window: window,
@@ -574,6 +575,9 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 			log.Printf("媒体库就绪：%d 个视频，%d 个剧集簇", stats.Videos, stats.Clusters)
 		}
 	})
+	if svc.uiPreparer != nil {
+		go svc.uiPreparer.Warm()
+	}
 
 	go watchSignals(ctx, cancel)
 	serveErr := make(chan error, 1)
