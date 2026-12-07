@@ -4,7 +4,7 @@ import { buildEpisodeList } from '../library/episodeRows'
 import { displayGroups } from '../library/displayGroups'
 import { PlaybackSurface } from './PlaybackSurface'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ApiError } from '../../lib/api'
+import { ApiError, isAbortError } from '../../lib/api'
 import { inFlight } from '../../lib/busy'
 import { fetchLibrary, playFile, stopPlayer } from '../../lib/endpoints'
 import type { LibraryCluster, LibraryData, LibraryItem } from '../../lib/endpoints'
@@ -21,6 +21,9 @@ import type { LocalResolution } from './localAssociation'
 import { mergeSeries } from '../../lib/librarySeries'
 import type { MediaSummary } from './types'
 import './media-play.css'
+
+/** 自动确认关联的前端兜底超时（严格大于后端 2.5s 目录超时，避免并发竞态） */
+const ASSOCIATE_TIMEOUT_MS = 4000
 
 /** 只从实际库文件和进度选下一集，演示榜单的 watched 不参与播放。 */
 export function nextLibraryEpisode(cluster: LibraryCluster): LibraryItem | undefined {
@@ -106,7 +109,19 @@ export function MediaPlayButton({ media, onOpenChange = () => {}, inline = false
    * 反正马上就要换成新的这一集；只是打开页面时的迁移不去动正在放的东西。
    */
   async function associate(cluster: LibraryCluster, stopIfPlaying: boolean): Promise<{ association: LibraryAssociation | null } | { problem: string }> {
-    const send = () => setAssociation(cluster.clusterKey, { mode: 'manual', anilistId: media.id })
+    const send = async () => {
+      const controller = new AbortController()
+      const timer = window.setTimeout(() => controller.abort(), ASSOCIATE_TIMEOUT_MS)
+      try {
+        return await setAssociation(
+          cluster.clusterKey,
+          { mode: 'manual', anilistId: media.id },
+          { signal: controller.signal },
+        )
+      } finally {
+        window.clearTimeout(timer)
+      }
+    }
     let failure: unknown
     try {
       return { association: await send() }
@@ -120,6 +135,9 @@ export function MediaPlayButton({ media, onOpenChange = () => {}, inline = false
       } catch (err) {
         failure = err
       }
+    }
+    if (isAbortError(failure)) {
+      return { problem: '等待作品目录超时' }
     }
     console.error('保存作品对应关系失败', failure)
     return { problem: errorText(failure, '保存失败') }

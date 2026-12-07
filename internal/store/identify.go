@@ -24,50 +24,58 @@ const (
 
 // IdentifyAttempt 返回某个文件上一次识别得到确定答复的时间；没有记录返回 0。
 func (s *Store) IdentifyAttempt(fileID string) int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.data.IdentifyAttempts[fileID]
 }
 
 // RecordIdentifyAttempt 记下这个文件问过了（上游没有、或请求被拒），并缓存它的指纹。
 // 一次落盘：后台识别逐个文件进行，每个文件多写一次就是多一次整份 state.json 重写。
 func (s *Store) RecordIdentifyAttempt(fileID, hash string, at int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.recordAttemptLocked(fileID, hash, at)
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		recordAttempt(d, fileID, hash, at)
+		return true, nil
+	})
 }
 
-func (s *Store) recordAttemptLocked(fileID, hash string, at int64) {
-	if s.data.IdentifyAttempts == nil {
-		s.data.IdentifyAttempts = map[string]int64{}
+func recordAttempt(d *Data, fileID, hash string, at int64) {
+	if d.IdentifyAttempts == nil {
+		d.IdentifyAttempts = map[string]int64{}
 	}
-	s.data.IdentifyAttempts[fileID] = at
+	d.IdentifyAttempts[fileID] = at
 	if hash != "" {
-		s.data.Hashes[fileID] = hash
+		if d.Hashes == nil {
+			d.Hashes = map[string]string{}
+		}
+		d.Hashes[fileID] = hash
 	}
 }
 
-// SaveIdentified 在一把锁内核对、合并、落盘一个文件的识别结果，并记下问过了、缓存指纹。
+// SaveIdentified 在一把写锁内核对、合并、落盘一个文件的识别结果，并记下问过了、缓存指纹。
 //
 // 核对与写入分开取锁的话，中间可能插进播放器写下的匹配或用户刚做的认定，被这里盖掉。
 // 规则：分组有关联（clusterKey）就不写匹配；文件已有指向别的作品的匹配不改；
 // 指向同一部作品时只补它缺的封面、标题与弹幕集。
 func (s *Store) SaveIdentified(clusterKey, fileID, hash string, at int64, b Binding) (IdentifyOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	outcome := s.mergeIdentifiedLocked(clusterKey, fileID, b)
-	s.recordAttemptLocked(fileID, hash, at)
-	return outcome, s.save()
+	var outcome IdentifyOutcome
+	err := s.write(func(d *Data) (bool, error) {
+		outcome = mergeIdentified(d, clusterKey, fileID, b)
+		recordAttempt(d, fileID, hash, at)
+		return true, nil
+	})
+	return outcome, err
 }
 
-func (s *Store) mergeIdentifiedLocked(clusterKey, fileID string, b Binding) IdentifyOutcome {
-	if _, ok := s.data.Associations[clusterKey]; ok {
+func mergeIdentified(d *Data, clusterKey, fileID string, b Binding) IdentifyOutcome {
+	if _, ok := d.Associations[clusterKey]; ok {
 		return IdentifyBlocked
 	}
-	prev, had := s.data.Bindings[fileID]
+	if d.Bindings == nil {
+		d.Bindings = map[string]Binding{}
+	}
+	prev, had := d.Bindings[fileID]
 	if !had || prev.AnilistID <= 0 {
-		s.data.Bindings[fileID] = b
+		d.Bindings[fileID] = b
 		return IdentifySaved
 	}
 	if prev.AnilistID != b.AnilistID {
@@ -88,50 +96,40 @@ func (s *Store) mergeIdentifiedLocked(clusterKey, fileID string, b Binding) Iden
 	}
 	// 封面按 immutable 缓存、地址带匹配时间：补了封面就换个时间
 	merged.MatchedAt = b.MatchedAt
-	s.data.Bindings[fileID] = merged
+	d.Bindings[fileID] = merged
 	return IdentifySaved
 }
 
 // ResetIdentifyAttemptsIfStale 在识别算法升级（gen 递增）后清空旧版留下的冷却记录，
 // 让此前因旧解析/旧关键词未命中的作品立刻重试，而不是再等一周。
 // 仅在 IdentifyGeneration < gen 时执行并落盘；已达到或超过 gen 时不写盘。
-// 不改动 Bindings、Hashes 与 Associations；落盘失败时回滚内存状态。
+// 不改动 Bindings、Hashes 与 Associations；落盘失败时在线状态不被修改。
 func (s *Store) ResetIdentifyAttemptsIfStale(gen int) error {
 	if gen <= 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.data.IdentifyGeneration >= gen {
-		return nil
-	}
-	prevGen := s.data.IdentifyGeneration
-	prevAttempts := s.data.IdentifyAttempts
-	s.data.IdentifyGeneration = gen
-	s.data.IdentifyAttempts = nil
-	if err := s.save(); err != nil {
-		s.data.IdentifyGeneration = prevGen
-		s.data.IdentifyAttempts = prevAttempts
-		return err
-	}
-	return nil
+	return s.write(func(d *Data) (bool, error) {
+		if d.IdentifyGeneration >= gen {
+			return false, nil
+		}
+		d.IdentifyGeneration = gen
+		d.IdentifyAttempts = nil
+		return true, nil
+	})
 }
 
 // PruneIdentifyAttempts 删掉早于 before（毫秒）的记录：过了重试期的记录已经不起作用。
 // 按时间而不是按「文件还在不在媒体库里」清：外接盘拔掉的那一轮扫不到它的文件，
 // 按在不在清就会把记录全丢掉，盘插回来又从头问一遍。没有要删的就不落盘。
 func (s *Store) PruneIdentifyAttempts(before int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	changed := false
-	for id, at := range s.data.IdentifyAttempts {
-		if at < before {
-			delete(s.data.IdentifyAttempts, id)
-			changed = true
+	return s.write(func(d *Data) (bool, error) {
+		changed := false
+		for id, at := range d.IdentifyAttempts {
+			if at < before {
+				delete(d.IdentifyAttempts, id)
+				changed = true
+			}
 		}
-	}
-	if !changed {
-		return nil
-	}
-	return s.save()
+		return changed, nil
+	})
 }

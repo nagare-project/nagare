@@ -110,7 +110,7 @@ func TestLibraryViewCarriesPosterTones(t *testing.T) {
 	env := newAssocEnv(t, &detailStub{})
 	ids := env.fileIDs(t)
 	matched := "https://s4.anilist.co/matched.jpg"
-	require.NoError(t, env.store.SetBinding(ids[0], store.Binding{AnilistID: 154587, Episode: 1, Title: "t", CoverURL: matched, MatchedAt: 1}))
+	require.NoError(t, env.store.SetBinding(ids[0], store.Binding{AnilistID: 999, Episode: 1, Title: "t", CoverURL: matched, MatchedAt: 1}))
 	require.NoError(t, env.store.SetProgress(ids[0], store.Progress{PositionSec: 300, DurationSec: 1400, UpdatedAt: 1}))
 
 	c := env.cluster(t)

@@ -42,7 +42,7 @@ type Download struct {
 }
 
 func (d Download) clone() Download {
-	d.Paths = append([]string(nil), d.Paths...)
+	d.Paths = cloneSlice(d.Paths)
 	return d
 }
 
@@ -53,8 +53,8 @@ func (d Download) Active() bool {
 
 // Downloads 返回全部下载任务的副本，按加入时间从新到旧。
 func (s *Store) Downloads() []Download {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]Download, 0, len(s.data.Downloads))
 	for _, d := range s.data.Downloads {
 		out = append(out, d.clone())
@@ -73,45 +73,51 @@ func (s *Store) Downloads() []Download {
 
 // Download 按 ID 读一条任务。
 func (s *Store) Download(id string) (Download, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	d, ok := s.data.Downloads[id]
 	return d.clone(), ok
 }
 
 // PutDownload 新建或整条替换一条任务。
-func (s *Store) PutDownload(d Download) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.data.Downloads == nil {
-		s.data.Downloads = map[string]Download{}
-	}
-	s.data.Downloads[d.ID] = d.clone()
-	return s.save()
+func (s *Store) PutDownload(dl Download) error {
+	return s.write(func(d *Data) (bool, error) {
+		if d.Downloads == nil {
+			d.Downloads = map[string]Download{}
+		}
+		d.Downloads[dl.ID] = dl.clone()
+		return true, nil
+	})
 }
 
-// UpdateDownload 在锁内读改写一条任务；任务不存在时什么都不做并返回 false
+// UpdateDownload 在写锁内读改写一条任务；任务不存在时什么都不做并返回 false
 // （用户删掉任务之后，后台迟到的进展不能把它写回来）。
 func (s *Store) UpdateDownload(id string, mutate func(d *Download)) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	d, ok := s.data.Downloads[id]
-	if !ok {
-		return false, nil
-	}
-	d = d.clone()
-	mutate(&d)
-	s.data.Downloads[id] = d
-	return true, s.save()
+	found := false
+	err := s.write(func(d *Data) (bool, error) {
+		dl, ok := d.Downloads[id]
+		if !ok {
+			return false, nil
+		}
+		found = true
+		dl = dl.clone()
+		mutate(&dl)
+		d.Downloads[id] = dl.clone()
+		return true, nil
+	})
+	return found, err
 }
 
 // DeleteDownload 删掉一条任务记录；返回它原来在不在。
 func (s *Store) DeleteDownload(id string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.data.Downloads[id]; !ok {
-		return false, nil
-	}
-	delete(s.data.Downloads, id)
-	return true, s.save()
+	found := false
+	err := s.write(func(d *Data) (bool, error) {
+		if _, ok := d.Downloads[id]; !ok {
+			return false, nil
+		}
+		found = true
+		delete(d.Downloads, id)
+		return true, nil
+	})
+	return found, err
 }

@@ -123,6 +123,64 @@ func (c *ipcConn) send(timeout time.Duration, label string, cmd []any) (json.Raw
 	}
 }
 
+type batchEntry struct {
+	id    int64
+	ch    chan ipcMessage
+	label string
+}
+
+// callBatch 在单次 Write 内批量发送多条命令，共享单个 commandTimeout 限时等待响应。
+// 任意一条失败或连接断开时立即返回，defer 清理所有已登记的 request_id。
+func (c *ipcConn) callBatch(cmds [][]any) error {
+	if len(cmds) == 0 {
+		return nil
+	}
+	entries := make([]batchEntry, 0, len(cmds))
+	defer func() {
+		for _, e := range entries {
+			c.unregister(e.id)
+		}
+	}()
+
+	var buf bytes.Buffer
+	for _, cmd := range cmds {
+		label := fmt.Sprintf("%v", cmd)
+		id, ch, err := c.register()
+		if err != nil {
+			return fmt.Errorf("mpv 连接已断开，无法发送命令 %s：%w", label, err)
+		}
+		entries = append(entries, batchEntry{id: id, ch: ch, label: label})
+		payload, err := json.Marshal(ipcRequest{Command: cmd, RequestID: id})
+		if err != nil {
+			return fmt.Errorf("序列化 mpv 命令 %s 失败：%w", label, err)
+		}
+		buf.Write(payload)
+		buf.WriteByte('\n')
+	}
+
+	if err := c.writeRaw(buf.Bytes()); err != nil {
+		return fmt.Errorf("向 mpv 批量发送命令失败（连接可能已断开）：%w", err)
+	}
+
+	timer := time.NewTimer(commandTimeout)
+	defer timer.Stop()
+
+	for _, e := range entries {
+		select {
+		case msg, ok := <-e.ch:
+			if !ok {
+				return errors.New("mpv 连接在等待响应时断开，命令未完成；请重新发起播放")
+			}
+			if msg.Error != "" && msg.Error != "success" {
+				return fmt.Errorf("mpv 拒绝命令 %s：%s", e.label, msg.Error)
+			}
+		case <-timer.C:
+			return &noResponseError{msg: fmt.Sprintf("mpv 在 %s 内未响应命令 %s，播放器可能已卡死；可关闭播放器后重试", commandTimeout, e.label)}
+		}
+	}
+	return nil
+}
+
 // register 分配 request_id 并登记等待通道；连接已关闭时返回错误。
 func (c *ipcConn) register() (int64, chan ipcMessage, error) {
 	c.mu.Lock()
@@ -144,9 +202,13 @@ func (c *ipcConn) unregister(id int64) {
 }
 
 func (c *ipcConn) writeLine(payload []byte) error {
+	return c.writeRaw(append(payload, '\n'))
+}
+
+func (c *ipcConn) writeRaw(data []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err := c.conn.Write(append(payload, '\n'))
+	_, err := c.conn.Write(data)
 	return err
 }
 

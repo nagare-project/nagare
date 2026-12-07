@@ -38,17 +38,22 @@ export interface AssociationData {
   association: LibraryAssociation | null
 }
 
-function sendJson(path: string, method: 'PUT' | 'POST', body: unknown): Promise<AssociationData> {
+function sendJson(path: string, method: 'PUT' | 'POST', body: unknown, signal?: AbortSignal): Promise<AssociationData> {
   return apiFetch<AssociationData>(path, {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   })
 }
 
 /** 设定 / 清除关联；回到自动匹配时返回 null */
-export async function setAssociation(clusterKey: string, change: AssociationChange): Promise<LibraryAssociation | null> {
-  return (await sendJson('/api/library/association', 'PUT', { clusterKey, ...change })).association
+export async function setAssociation(
+  clusterKey: string,
+  change: AssociationChange,
+  options?: { signal?: AbortSignal },
+): Promise<LibraryAssociation | null> {
+  return (await sendJson('/api/library/association', 'PUT', { clusterKey, ...change }, options?.signal)).association
 }
 
 /** 去掉「已回写到别的作品」里某部作品的记录（用户去那部作品改完进度之后） */

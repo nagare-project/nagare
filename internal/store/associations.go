@@ -54,7 +54,7 @@ type SyncedRecord struct {
 }
 
 func (a Association) clone() Association {
-	a.Members = append([]string(nil), a.Members...)
+	a.Members = cloneSlice(a.Members)
 	a.SyncedElsewhere = cloneSynced(a.SyncedElsewhere)
 	return a
 }
@@ -65,7 +65,7 @@ func cloneSynced(in []SyncedRecord) []SyncedRecord {
 	}
 	out := make([]SyncedRecord, len(in))
 	for i, r := range in {
-		r.Episodes = append([]int(nil), r.Episodes...)
+		r.Episodes = cloneSlice(r.Episodes)
 		out[i] = r
 	}
 	return out
@@ -73,8 +73,8 @@ func cloneSynced(in []SyncedRecord) []SyncedRecord {
 
 // Association 读取一个作品分组的手动关联。
 func (s *Store) Association(clusterKey string) (Association, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	a, ok := s.data.Associations[clusterKey]
 	if !ok {
 		return Association{}, false
@@ -89,82 +89,71 @@ func (s *Store) Association(clusterKey string) (Association, bool) {
 // 作废规则：手动关联到 X 时只作废指向别处的匹配（已经匹配到 X 的弹幕与集号照用）；
 // 标为 none 或回到自动匹配时全部作废。被作废的那几集清掉 Synced：
 // 它回写到的是旧作品，重看这一集看完时应当按新关联再回写一次。
-// 被作废且已经回写过的集并进 SyncedElsewhere。落盘失败时内存状态整体回滚。
+// 被作废且已经回写过的集并进 SyncedElsewhere。落盘失败时在线状态不被修改。
 func (s *Store) ApplyAssociation(clusterKey string, a *Association, fileIDs []string) (Association, error) {
 	if clusterKey == "" {
 		return Association{}, errors.New("clusterKey 为空")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	target := 0
-	if a != nil && a.Mode == AssociationManual {
-		target = a.AnilistID
-	}
-	prev, hadPrev := s.data.Associations[clusterKey]
-	oldBindings := map[string]Binding{}
-	oldProgress := map[string]Progress{}
-	var synced []SyncedRecord
-	for _, id := range fileIDs {
-		b, ok := s.data.Bindings[id]
-		if !ok || (target > 0 && b.AnilistID == target) {
-			continue
-		}
-		oldBindings[id] = b
-		delete(s.data.Bindings, id)
-		p, ok := s.data.Progress[id]
-		if !ok || !p.Synced {
-			continue
-		}
-		written := b.Episode
-		if p.SyncedEpisode > 0 {
-			written = p.SyncedEpisode // 回写时换算过（跨季连续编号）：用实际写进账号的那个集号
-		}
-		if p.Completed && b.AnilistID > 0 && written > 0 {
-			synced = mergeSynced(synced, b.AnilistID, b.Title, written)
-		}
-		oldProgress[id] = p
-		p.Synced, p.SyncedEpisode = false, 0
-		s.data.Progress[id] = p
-	}
 
 	var stored Association
-	if a == nil {
-		delete(s.data.Associations, clusterKey)
-	} else {
-		stored = a.clone()
-		if len(stored.Members) > MaxAssociationMembers {
-			stored.Members = stored.Members[:MaxAssociationMembers]
+	err := s.write(func(d *Data) (bool, error) {
+		if d.Associations == nil {
+			d.Associations = map[string]Association{}
 		}
-		var carried []SyncedRecord
-		if hadPrev {
-			carried = cloneSynced(prev.SyncedElsewhere)
+		target := 0
+		if a != nil && a.Mode == AssociationManual {
+			target = a.AnilistID
 		}
-		for _, r := range synced {
-			for _, ep := range r.Episodes {
-				carried = mergeSynced(carried, r.AnilistID, r.Title, ep)
+		prev, hadPrev := d.Associations[clusterKey]
+		var synced []SyncedRecord
+		for _, id := range fileIDs {
+			b, ok := d.Bindings[id]
+			if !ok || (target > 0 && b.AnilistID == target) {
+				continue
 			}
+			delete(d.Bindings, id)
+			p, ok := d.Progress[id]
+			if !ok || !p.Synced {
+				continue
+			}
+			written := b.Episode
+			if p.SyncedEpisode > 0 {
+				written = p.SyncedEpisode // 回写时换算过（跨季连续编号）：用实际写进账号的那个集号
+			}
+			if p.Completed && b.AnilistID > 0 && written > 0 {
+				synced = mergeSynced(synced, b.AnilistID, b.Title, written)
+			}
+			p.Synced, p.SyncedEpisode = false, 0
+			d.Progress[id] = p
 		}
-		// 认定为那部作品了，之前回写到它上面的就不再是「写错了」
-		stored.SyncedElsewhere = slices.DeleteFunc(carried, func(r SyncedRecord) bool { return r.AnilistID == target })
-		if len(stored.SyncedElsewhere) == 0 {
-			stored.SyncedElsewhere = nil
-		}
-		s.data.Associations[clusterKey] = stored
-	}
 
-	if err := s.save(); err != nil {
-		for id, b := range oldBindings {
-			s.data.Bindings[id] = b
-		}
-		for id, p := range oldProgress {
-			s.data.Progress[id] = p
-		}
-		if hadPrev {
-			s.data.Associations[clusterKey] = prev
+		if a == nil {
+			delete(d.Associations, clusterKey)
+			stored = Association{}
 		} else {
-			delete(s.data.Associations, clusterKey)
+			stored = a.clone()
+			if len(stored.Members) > MaxAssociationMembers {
+				stored.Members = cloneSlice(stored.Members[:MaxAssociationMembers])
+			}
+			var carried []SyncedRecord
+			if hadPrev {
+				carried = cloneSynced(prev.SyncedElsewhere)
+			}
+			for _, r := range synced {
+				for _, ep := range r.Episodes {
+					carried = mergeSynced(carried, r.AnilistID, r.Title, ep)
+				}
+			}
+			// 认定为那部作品了，之前回写到它上面的就不再是「写错了」
+			stored.SyncedElsewhere = slices.DeleteFunc(carried, func(r SyncedRecord) bool { return r.AnilistID == target })
+			if len(stored.SyncedElsewhere) == 0 {
+				stored.SyncedElsewhere = nil
+			}
+			d.Associations[clusterKey] = stored
 		}
+		return true, nil
+	})
+	if err != nil {
 		return Association{}, err
 	}
 	return stored.clone(), nil
@@ -186,48 +175,50 @@ func mergeSynced(records []SyncedRecord, anilistID int, title string, episode in
 	return records
 }
 
-// UpdateAssociations 在锁内读改写全部关联（重扫后迁键、刷新成员用）。
+// UpdateAssociations 在写锁内读改写全部关联（重扫后迁键、刷新成员用）。
 // mutate 拿到的是副本，返回 false 表示没有改动 —— 不落盘。
 func (s *Store) UpdateAssociations(mutate func(all map[string]Association) bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	work := make(map[string]Association, len(s.data.Associations))
-	for k, a := range s.data.Associations {
-		work[k] = a.clone()
-	}
-	if !mutate(work) {
-		return nil
-	}
-	prev := s.data.Associations
-	s.data.Associations = work
-	if err := s.save(); err != nil {
-		s.data.Associations = prev
-		return err
-	}
-	return nil
+	return s.write(func(d *Data) (bool, error) {
+		if d.Associations == nil {
+			d.Associations = map[string]Association{}
+		}
+		work := cloneAssociations(d.Associations)
+		if !mutate(work) {
+			return false, nil
+		}
+		d.Associations = cloneAssociations(work)
+		return true, nil
+	})
 }
 
 // DismissSyncedElsewhere 去掉「已回写到别的作品」里某部作品的记录（用户去那部作品改完进度之后）。
 // 第二个返回值为 false 表示这个分组没有关联。
 func (s *Store) DismissSyncedElsewhere(clusterKey string, anilistID int) (Association, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev, ok := s.data.Associations[clusterKey]
-	if !ok {
-		return Association{}, false, nil
+	var (
+		out   Association
+		found bool
+	)
+	err := s.write(func(d *Data) (bool, error) {
+		prev, ok := d.Associations[clusterKey]
+		if !ok {
+			return false, nil
+		}
+		found = true
+		next := prev.clone()
+		next.SyncedElsewhere = slices.DeleteFunc(next.SyncedElsewhere, func(r SyncedRecord) bool { return r.AnilistID == anilistID })
+		if len(next.SyncedElsewhere) == len(prev.SyncedElsewhere) {
+			out = prev.clone()
+			return false, nil
+		}
+		if len(next.SyncedElsewhere) == 0 {
+			next.SyncedElsewhere = nil
+		}
+		d.Associations[clusterKey] = next
+		out = next.clone()
+		return true, nil
+	})
+	if err != nil {
+		return Association{}, found, err
 	}
-	next := prev.clone()
-	next.SyncedElsewhere = slices.DeleteFunc(next.SyncedElsewhere, func(r SyncedRecord) bool { return r.AnilistID == anilistID })
-	if len(next.SyncedElsewhere) == len(prev.SyncedElsewhere) {
-		return prev.clone(), true, nil
-	}
-	if len(next.SyncedElsewhere) == 0 {
-		next.SyncedElsewhere = nil
-	}
-	s.data.Associations[clusterKey] = next
-	if err := s.save(); err != nil {
-		s.data.Associations[clusterKey] = prev
-		return Association{}, true, err
-	}
-	return next.clone(), true, nil
+	return out, found, nil
 }

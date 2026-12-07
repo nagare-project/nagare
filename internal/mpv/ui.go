@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // 播放器界面：nagare 自己的 mpv 配置目录（mpv.conf、input.conf、Lua 写的控制条与右键菜单），
@@ -72,19 +73,82 @@ func PrepareUIConfig(dir string) (string, error) {
 	return root, nil
 }
 
-// writeIfChanged 只在内容不同时写：先写临时文件再改名，别让 mpv 读到半截脚本。
+// UIConfigPreparer 在进程生命周期内串行化并缓存 PrepareUIConfig 的结果：
+// 后台预热与首次起播并发时在锁内合并同步；成功后缓存路径，后续调用通过 os.Stat(mpv.conf)
+// 快速探活，若配置目录被外部删除则自动重新同步；失败不缓存以允许下次重试。
+type UIConfigPreparer struct {
+	dir     string
+	prepare func(string) (string, error)
+
+	mu   sync.Mutex
+	root string
+}
+
+// NewUIConfigPreparer 构造绑定到 runtimeDir 的播放器界面配置准备器。
+func NewUIConfigPreparer(dir string) *UIConfigPreparer {
+	return &UIConfigPreparer{dir: dir, prepare: PrepareUIConfig}
+}
+
+// Prepare 返回就绪的 mpv 配置目录绝对路径。
+func (p *UIConfigPreparer) Prepare() (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.root != "" {
+		if st, err := os.Stat(filepath.Join(p.root, "mpv.conf")); err == nil && !st.IsDir() {
+			return p.root, nil
+		}
+		p.root = ""
+	}
+	fn := p.prepare
+	if fn == nil {
+		fn = PrepareUIConfig
+	}
+	root, err := fn(p.dir)
+	if err != nil {
+		return "", err
+	}
+	p.root = root
+	return root, nil
+}
+
+// Warm 预热播放器界面配置目录；失败仅记日志，起播时会重试。
+func (p *UIConfigPreparer) Warm() {
+	if _, err := p.Prepare(); err != nil {
+		log.Printf("mpv: 后台预热播放器界面配置失败（起播时重试）：%v", err)
+	}
+}
+
+// writeIfChanged 只在内容不同时写：先写同目录唯一临时文件再改名，避免并发撞锁与半截脚本。
 func writeIfChanged(target string, content []byte) error {
 	if existing, err := os.ReadFile(target); err == nil && bytes.Equal(existing, content) {
 		return nil
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, content, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(target), ".nagare-ui-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	cleanup = false
 	return nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -290,7 +291,7 @@ func TestPutAssociationValidation(t *testing.T) {
 func TestContinueWatchingUsesAssociatedWork(t *testing.T) {
 	env := newAssocEnv(t, &detailStub{})
 	ids := env.fileIDs(t)
-	require.NoError(t, env.store.SetBinding(ids[0], store.Binding{AnilistID: 154587, Episode: 1, Title: "自动匹配的标题", CoverURL: frierenCover}))
+	require.NoError(t, env.store.SetBinding(ids[0], store.Binding{AnilistID: 999, Episode: 1, Title: "自动匹配的标题", CoverURL: frierenCover}))
 	require.NoError(t, env.store.SetProgress(ids[0], store.Progress{PositionSec: 300, DurationSec: 1400, UpdatedAt: 1}))
 	key := env.cluster(t).ClusterKey
 	decodeAssoc(t, env.put(t, assocBody(t, key, "manual", 154587)))
@@ -679,4 +680,153 @@ func TestGroupEpisodes(t *testing.T) {
 
 	assert.Equal(t, []int{1, 2, 3}, env.lib.GroupEpisodes(ids[0]))
 	assert.Nil(t, env.lib.GroupEpisodes("magnet-file|1|1"))
+}
+
+type blockingDetailStub struct {
+	catalogStub
+	calls   atomic.Int32
+	release chan struct{}
+	result  animego.CatalogMedia
+}
+
+func (b *blockingDetailStub) Detail(ctx context.Context, id int) (animego.CatalogMedia, error) {
+	b.calls.Add(1)
+	if b.release != nil {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return animego.CatalogMedia{}, ctx.Err()
+		}
+	}
+	if b.result.AnilistID != 0 {
+		return b.result, nil
+	}
+	return animego.CatalogMedia{AnilistID: id, TitleChinese: "远端标题", CoverImageURL: frierenCover}, nil
+}
+
+func TestManualAssociationPrefersCatalogCacheAndBindings(t *testing.T) {
+	t.Run("目录缓存命中时免公网阻塞", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		stub := &blockingDetailStub{release: release}
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+		require.NoError(t, err)
+		lib := NewLibraryService(st)
+		_, _, err = lib.AddFolder(makeMediaDir(t))
+		require.NoError(t, err)
+		h := New(Deps{Store: st, Lib: lib, Catalog: stub, AnimegoBaseURL: "https://example.test"})
+		h.catalog.cache.put("detail:154587", animego.CatalogMedia{
+			AnilistID:     154587,
+			TitleChinese:  "缓存里的芙莉莲",
+			CoverImageURL: frierenCover,
+		}, 10*time.Minute)
+
+		mux := http.NewServeMux()
+		h.Register(mux)
+		key := lib.View().Clusters[0].ClusterKey
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/library/association", strings.NewReader(assocBody(t, key, "manual", 154587))))
+		a := decodeAssoc(t, rec)
+		require.NotNil(t, a)
+		assert.Equal(t, "缓存里的芙莉莲", a.Title)
+		assert.Zero(t, stub.calls.Load(), "缓存命中不得发公网请求")
+	})
+
+	t.Run("复用同组 Binding 择优清洗且不阻塞上游", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		stub := &blockingDetailStub{release: release}
+		env := newAssocEnv(t, stub)
+		ids := env.fileIDs(t)
+		key := env.cluster(t).ClusterKey
+
+		// 一条脏封面+超长标题，一条合法封面+更新 MatchedAt
+		require.NoError(t, env.store.SetBinding(ids[0], store.Binding{
+			AnilistID: 154587, Title: strings.Repeat("旧", 500), CoverURL: "https://evil.example/a.png", MatchedAt: 10,
+		}))
+		require.NoError(t, env.store.SetBinding(ids[1], store.Binding{
+			AnilistID: 154587, Title: "  葬送的芙莉莲  ", CoverURL: frierenCover, MatchedAt: 20,
+		}))
+
+		start := time.Now()
+		a := decodeAssoc(t, env.put(t, assocBody(t, key, "manual", 154587)))
+		assert.Less(t, time.Since(start), 300*time.Millisecond)
+		require.NotNil(t, a)
+		assert.Equal(t, "葬送的芙莉莲", a.Title)
+		stored, ok := env.store.Association(key)
+		require.True(t, ok)
+		assert.Equal(t, frierenCover, stored.CoverURL)
+	})
+
+	t.Run("Binding 脏封面与超长标题必须清洗", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		stub := &blockingDetailStub{release: release}
+		env := newAssocEnv(t, stub)
+		ids := env.fileIDs(t)
+		key := env.cluster(t).ClusterKey
+
+		require.NoError(t, env.store.SetBinding(ids[0], store.Binding{
+			AnilistID: 154587,
+			Title:     strings.Repeat("长", maxAssocTitleRunes+50),
+			CoverURL:  "https://tracker.evil/bad.png",
+			MatchedAt: 10,
+		}))
+
+		a := decodeAssoc(t, env.put(t, assocBody(t, key, "manual", 154587)))
+		require.NotNil(t, a)
+		assert.Equal(t, maxAssocTitleRunes, utf8.RuneCountInString(a.Title))
+		stored, ok := env.store.Association(key)
+		require.True(t, ok)
+		assert.Empty(t, stored.CoverURL, "不在白名单的 Binding 封面必须置空")
+	})
+
+	t.Run("Binding 标题为空时回退上游目录", func(t *testing.T) {
+		env := newAssocEnv(t, &detailStub{})
+		ids := env.fileIDs(t)
+		key := env.cluster(t).ClusterKey
+
+		require.NoError(t, env.store.SetBinding(ids[0], store.Binding{
+			AnilistID: 154587, Title: "   ", CoverURL: frierenCover, MatchedAt: 10,
+		}))
+
+		a := decodeAssoc(t, env.put(t, assocBody(t, key, "manual", 154587)))
+		require.NotNil(t, a)
+		assert.Equal(t, "葬送的芙莉莲", a.Title)
+	})
+}
+
+func TestManualAssociationShortTimeoutAndCanceledCommitGuard(t *testing.T) {
+	t.Run("上游超时按短超时快速返回 502", func(t *testing.T) {
+		prev := associationCatalogTimeout
+		associationCatalogTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { associationCatalogTimeout = prev })
+
+		release := make(chan struct{})
+		defer close(release)
+		env := newAssocEnv(t, &blockingDetailStub{release: release})
+		key := env.cluster(t).ClusterKey
+
+		start := time.Now()
+		rec := env.put(t, assocBody(t, key, "manual", 154587))
+		assert.Less(t, time.Since(start), 500*time.Millisecond)
+		assert.Equal(t, http.StatusBadGateway, rec.Code)
+		assert.Contains(t, decode(t, rec).Error, "超时")
+		_, ok := env.store.Association(key)
+		assert.False(t, ok)
+	})
+
+	t.Run("请求上下文已取消时 commitAssociation 不落盘", func(t *testing.T) {
+		env := newAssocEnv(t, &detailStub{})
+		key := env.cluster(t).ClusterKey
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodPut, "/api/library/association", strings.NewReader(assocBody(t, key, "none", 0))).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+
+		_, ok := env.store.Association(key)
+		assert.False(t, ok, "已取消的关联请求不得在拿到锁后落盘")
+	})
 }

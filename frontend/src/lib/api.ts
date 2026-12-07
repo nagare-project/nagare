@@ -36,6 +36,12 @@ export class ApiError extends Error {
   }
 }
 
+/** 判定是否为 AbortController 主动中止导致的错误 */
+export function isAbortError(err: unknown): boolean {
+  return (err instanceof DOMException && err.name === 'AbortError')
+    || (err instanceof Error && err.name === 'AbortError')
+}
+
 /**
  * 统一的 API 请求入口。
  *
@@ -53,6 +59,9 @@ async function authenticatedFetch(path: string, init?: RequestInit): Promise<Res
   try {
     return await fetch(path, { ...init, headers })
   } catch (cause) {
+    if (init?.signal?.aborted || isAbortError(cause)) {
+      throw cause instanceof Error ? cause : new DOMException('请求已取消', 'AbortError')
+    }
     throw new ApiError('无法连接到 tomoru 后端，请确认本地服务已启动', null, { cause })
   }
 }

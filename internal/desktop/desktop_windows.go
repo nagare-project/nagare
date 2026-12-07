@@ -156,6 +156,7 @@ type app struct {
 	pending   string // 网页层还没建好时要载入的地址
 
 	mode      viewMode
+	layer     videoModeState
 	fs        fullscreenState
 	topmost   bool
 	sessionID uint64 // 当前会话（0 = 没有）；会话的消息带着自己的号，对不上就是过期的
@@ -164,13 +165,6 @@ type app struct {
 	quitOnAttach bool
 	seq          uint64
 }
-
-type viewMode int
-
-const (
-	modeWeb viewMode = iota
-	modeVideo
-)
 
 func (a *app) options() Options {
 	a.mu.Lock()

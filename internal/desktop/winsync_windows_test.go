@@ -94,11 +94,13 @@ func fakeSession(t *testing.T, l *testLoop) (*videoSession, *fakeMpv) {
 	c := newHostIPC(client, func(string, json.RawMessage) {})
 	s.ipc.Store(c)
 	t.Cleanup(func() {
+		s.stopFallbackTimer()
 		_ = server.Close() // 先关 mpv 那头：宿主读到的是连接结束，不是「读不下去」的错误
 		c.close()
 	})
 	l.onUI(t, func() {
 		l.a.attachSession(s)
+		l.a.enterVideoMode(s)
 		l.a.seedSession(s)
 		for _, name := range windowFlags { // observe_property 报回来的初值
 			l.a.onProperty(s, name, json.RawMessage(strconv.FormatBool(f.get(name))))

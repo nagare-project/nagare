@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,7 @@ func newTestCache(t *testing.T) *Cache {
 
 	c, err := New(t.TempDir())
 	require.NoError(t, err)
+	c.rt.proxyFunc = func(*http.Request) (*url.URL, error) { return nil, nil }
 	// 下载成功会在后台排队取色：等它做完，临时目录才删得干净（Cleanup 后注册先执行）
 	t.Cleanup(c.toneWG.Wait)
 	return c

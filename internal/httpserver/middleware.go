@@ -3,6 +3,7 @@ package httpserver
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -38,17 +39,64 @@ const contentSecurityPolicy = "default-src 'self'; script-src 'self'; " +
 	"frame-src https://www.youtube-nocookie.com; " +
 	"frame-ancestors 'none'"
 
+// validateArtOrigin 严格校验独立封面服务的源：只接受 http://127.0.0.1:<1..65535>，
+// 防止空格、分号、路径或外部域名混入 Content-Security-Policy。
+func validateArtOrigin(origin string) error {
+	const prefix = "http://127.0.0.1:"
+	if !strings.HasPrefix(origin, prefix) {
+		return fmt.Errorf("httpserver: 非法 ArtOrigin %q", origin)
+	}
+	portStr := origin[len(prefix):]
+	if len(portStr) == 0 || len(portStr) > 5 || portStr[0] < '1' || portStr[0] > '9' {
+		return fmt.Errorf("httpserver: 非法 ArtOrigin %q", origin)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return fmt.Errorf("httpserver: 非法 ArtOrigin %q", origin)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > maxTCPPort {
+		return fmt.Errorf("httpserver: 非法 ArtOrigin %q", origin)
+	}
+	return nil
+}
+
+// buildContentSecurityPolicy 构造主服务的 CSP 头。artOrigin 必须为空或已通过 validateArtOrigin。
+func buildContentSecurityPolicy(artOrigin string) string {
+	if artOrigin == "" {
+		return contentSecurityPolicy
+	}
+	return "default-src 'self'; script-src 'self'; " +
+		"style-src 'self' 'unsafe-inline'; img-src 'self' data: " + artOrigin + "; connect-src 'self'; " +
+		"media-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; " +
+		"frame-src https://www.youtube-nocookie.com; " +
+		"frame-ancestors 'none'"
+}
+
 // securityHeaders 给所有响应补上基础安全头。
 // 注意这里刻意【不】设置任何 Access-Control-Allow-* —— 不发 CORS 头
 // 就是拒绝一切跨源读取，这是决议 A4 的默认拒绝姿态。
-func securityHeaders(next http.Handler) http.Handler {
+func securityHeaders(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("Content-Security-Policy", csp)
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// artSecurityHeaders 为独立封面服务设置安全响应头。
+// 刻意不设置 Access-Control-Allow-*，也不设置 Cross-Origin-Resource-Policy（不同端口
+// 属于跨源，且 localhost 与 127.0.0.1 属于跨站；访问边界由随机能力段与 Host 白名单把守）。
+func artSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
 }

@@ -12,7 +12,8 @@ import (
 
 // 真 Windows 上的窗口（不建 WebView2、不起 mpv）：两层切换、全屏进出、mpv 的请求落到窗口上、关窗口只是藏起来。
 
-// 起播换到画面层，会话结束换回网页层；过期会话（被新的顶掉的）结束时什么都不动。
+// 起播先停在网页层并给隐藏的 videoHost 排好非零尺寸，子窗口接管后切到画面层；
+// 会话结束换回网页层；过期会话（被新的顶掉的）结束时什么都不动。
 func TestWindowSwapsLayersPerSession(t *testing.T) {
 	l := startLoop(t, true)
 	a := l.a
@@ -21,10 +22,21 @@ func TestWindowSwapsLayersPerSession(t *testing.T) {
 	require.True(t, first.ok)
 	assert.Equal(t, a.videoHost, first.host)
 	l.onUI(t, func() {
+		assert.Equal(t, modeWeb, a.mode, "beginSession 应停在网页层，等待子窗口就绪再切层")
+		assert.True(t, boolCall(pIsWindowVisible, a.top), "起播把窗口显示出来")
+		assert.True(t, boolCall(pIsWindowVisible, a.webHost), "子窗口就绪前网页层保持可见")
+		assert.False(t, boolCall(pIsWindowVisible, a.videoHost), "子窗口就绪前画面层保持隐藏")
+		vr := clientRect(a.videoHost)
+		assert.Greater(t, vr.width(), int32(0), "隐藏的 videoHost 必须具备非零宽度")
+		assert.Greater(t, vr.height(), int32(0), "隐藏的 videoHost 必须具备非零高度")
+
+		s1 := newVideoSession(first.id, nil, first.host)
+		a.attachSession(s1)
+		a.attachChild(s1)
 		assert.Equal(t, modeVideo, a.mode)
 		assert.True(t, boolCall(pIsWindowVisible, a.videoHost), "画面层要露出来")
 		assert.False(t, boolCall(pIsWindowVisible, a.webHost), "网页层要藏起来")
-		assert.True(t, boolCall(pIsWindowVisible, a.top), "起播把窗口显示出来")
+
 		second = a.beginSession() // 换片：新会话顶掉旧的
 		a.endSession(first.id)    // 旧 mpv 迟到的退出
 		assert.Equal(t, modeVideo, a.mode, "过期会话结束不能把新会话换回网页")
@@ -40,7 +52,10 @@ func TestWindowFullscreenRoundTrip(t *testing.T) {
 	l := startLoop(t, true)
 	a := l.a
 	l.onUI(t, func() {
-		a.beginSession()
+		prep := a.beginSession()
+		s := newVideoSession(prep.id, nil, prep.host)
+		a.attachSession(s)
+		a.enterVideoMode(s)
 		before := windowRect(a.top)
 		style, _, _ := pGetWindowLongPtrW.Call(a.top, gwlStyle)
 		a.apply([]winAction{winEnterFullscreen})
@@ -123,6 +138,11 @@ func TestAltAloneIsSwallowedDuringPlayback(t *testing.T) {
 	l.onUI(t, func() {
 		prep := a.beginSession()
 		_, handled := a.sysCommand(a.top, scKeyMenu, 0)
+		assert.False(t, handled, "尚未切入画面层（modeWeb）时不吞单按 Alt")
+		s := newVideoSession(prep.id, nil, prep.host)
+		a.attachSession(s)
+		a.enterVideoMode(s)
+		_, handled = a.sysCommand(a.top, scKeyMenu, 0)
 		assert.True(t, handled, "播放时单按 Alt")
 		_, handled = a.sysCommand(a.top, scKeyMenu, uintptr(' '))
 		assert.False(t, handled, "Alt+空格照常弹系统菜单（同线程发来的不用推迟）")
@@ -131,5 +151,38 @@ func TestAltAloneIsSwallowedDuringPlayback(t *testing.T) {
 		assert.False(t, handled, "网页层时照常")
 		_, handled = a.sysCommand(a.top, scMinimize, 0)
 		assert.False(t, handled, "别的系统命令不管")
+	})
+}
+
+// 延迟切层边界：quitOnAttach / closing 禁止切层；切层前收到的全屏请求在 enterVideoMode 时落地。
+func TestWindowDelayedVideoModeBoundaries(t *testing.T) {
+	l := startLoop(t, true)
+	a := l.a
+	l.onUI(t, func() {
+		// 1. 起播期间关窗（quitOnAttach）：attachSession 置 closing 且不启兜底，迟到的 enterVideoMode 拦截
+		prep := a.beginSession()
+		a.closeToBackground()
+		assert.True(t, a.quitOnAttach)
+		s1 := newVideoSession(prep.id, nil, prep.host)
+		a.attachSession(s1)
+		assert.True(t, s1.closing.Load())
+		s1.timerMu.Lock()
+		assert.Nil(t, s1.fallbackTimer, "quitOnAttach 绝不能启动兜底定时器")
+		s1.timerMu.Unlock()
+		a.enterVideoMode(s1)
+		assert.Equal(t, modeWeb, a.mode)
+		a.endSession(prep.id)
+
+		// 2. 切层前收到全屏请求：modeWeb 下暂存，enterVideoMode 时落地全屏
+		prep2 := a.beginSession()
+		s2 := newVideoSession(prep2.id, nil, prep2.host)
+		a.attachSession(s2)
+		a.apply([]winAction{winEnterFullscreen})
+		assert.False(t, a.hostState().Fullscreen, "modeWeb 期间不立即全屏")
+		a.enterVideoMode(s2)
+		assert.Equal(t, modeVideo, a.mode)
+		assert.True(t, a.hostState().Fullscreen, "切入 modeVideo 后暂存全屏意图应落地")
+		a.endSession(prep2.id)
+		assert.False(t, a.hostState().Fullscreen)
 	})
 }

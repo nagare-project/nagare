@@ -72,6 +72,8 @@ type services struct {
 	lists *animego.Client
 	store *store.Store
 	mpv   *mpv.Runtime
+	// uiPreparer 串行缓存播放器界面配置目录，启动后在后台预热、起播时直接命中。
+	uiPreparer *mpv.UIConfigPreparer
 	// embeddedMPV：播放在桌面窗口的进程内 libmpv 上（desktop.go），设置页据此不再要命令行 mpv
 	embeddedMPV bool
 	// window：这次运行用桌面窗口（desktop.go）；windowFallback 是本来要用、但这台机器上用不了的原因
@@ -346,6 +348,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 	// 只有 macOS 的窗口是进程内 libmpv（不要 mpv 可执行文件）；Windows 的窗口里放的仍是内置的 mpv.exe
 	inProcess := window && desktop.InProcess()
+	uiPreparer := mpv.NewUIConfigPreparer(runtimeDir)
 	mgr := player.New(player.Options{
 		Launch:        launch,
 		Store:         st,
@@ -368,10 +371,8 @@ func buildServices(configDir string, window bool) (*services, error) {
 			}
 			return paths
 		},
-		// 播放器界面（nagare 自己的 mpv 配置目录）也写在运行时目录，每次起播同步一遍
-		UIConfigDir: func() (string, error) {
-			return mpv.PrepareUIConfig(runtimeDir)
-		},
+		// 播放器界面（nagare 自己的 mpv 配置目录）由准备器串行缓存与探活
+		UIConfigDir:   uiPreparer.Prepare,
 		ScreenshotDir: screenshotDir(),
 		// 桌面窗口：在窗口里放（播放从哪个网页发起都一样）；进程内 libmpv 时不要 mpv 可执行文件
 		EmbeddedMPV: inProcess,
@@ -453,7 +454,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 
 	return &services{
-		store: st, mpv: mpvRT, auth: client, lists: client, player: mgr, lib: lib, identify: identify, sources: ruleSources, sourcePlugin: pluginService,
+		store: st, mpv: mpvRT, uiPreparer: uiPreparer, auth: client, lists: client, player: mgr, lib: lib, identify: identify, sources: ruleSources, sourcePlugin: pluginService,
 		torrent: engine, torrentCacheDir: cacheDir, streamBase: streamBase,
 		downloads: downloads, defaultDownloadDir: defaultDownloadDir,
 		selfUpdate: su, episodeSpaces: spaces, embeddedMPV: inProcess, window: window,
@@ -515,8 +516,17 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	mode := backgroundMode(f.noTray, apiOnly, window)
 	apiHandler, sourcesHandler, updater := buildHandlers(configDir, svc, cancel, mode)
 
-	srv, ln, port, err := listenAndBuild(cfg, configDir, webFS, apiHandler, sourcesHandler, updater, windowShower(window))
+	artLn, artPort := listenArtServer(artSameOriginEnabled(), httpserver.ListenArt)
+	artOrigin := ""
+	if artLn != nil {
+		artOrigin = fmt.Sprintf("http://127.0.0.1:%d", artPort)
+	}
+
+	srv, ln, port, err := listenAndBuild(cfg, configDir, webFS, apiHandler, sourcesHandler, updater, windowShower(window), artOrigin)
 	if err != nil {
+		if artLn != nil {
+			_ = artLn.Close()
+		}
 		return err
 	}
 	defer httpserver.ClearInstance(configDir)
@@ -542,7 +552,7 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	}
 
 	// 封面端点与封面缓存（artcache.go）。起不来只是界面没图，不阻断启动。
-	artStopped := setupArtCache(ctx, configDir, srv, apiHandler, svc)
+	artSrv, artStopped := setupArtCache(ctx, configDir, srv, artLn, artPort, apiHandler, svc)
 
 	// 本地媒体流（浏览器内播放）。决议 A5 原本不做这件事，用户 2026-09-03
 	// 要求接上；正常播放路径仍是 mpv，这条只是补一个「手边没有 mpv 时」的出路。
@@ -565,6 +575,9 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 			log.Printf("媒体库就绪：%d 个视频，%d 个剧集簇", stats.Videos, stats.Clusters)
 		}
 	})
+	if svc.uiPreparer != nil {
+		go svc.uiPreparer.Warm()
+	}
 
 	go watchSignals(ctx, cancel)
 	serveErr := make(chan error, 1)
@@ -574,7 +587,7 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	}()
 	// 收尾完成 = 播放、磁力等停好之后，封面缓存的索引也刷完（最多等 artCacheFlushWait）。
 	// macOS ⌘Q 走 NSTerminateLater 时 tray.Run 不返回，进程在 Done 关闭后由系统结束，所以要并进同一个信号
-	stopped := afterArtCache(teardownOnCancel(ctx, srv, svc.player, svc.torrent, svc.downloads, svc.sourcePlugin), artStopped)
+	stopped := afterArtCache(teardownOnCancel(ctx, srv, artSrv, svc.player, svc.torrent, svc.downloads, svc.sourcePlugin), artStopped)
 
 	configPath, _ := config.Path()
 	log.Printf("nagare %s 已启动：http://127.0.0.1:%d/（token 见 %s）", version, port, configPath)
@@ -738,6 +751,7 @@ func listenAndBuild(
 	sourcesHandler *sources.Handler,
 	updater *update.Checker,
 	showWindow httpserver.ShowWindowFunc,
+	artOrigin string,
 ) (*httpserver.Server, net.Listener, int, error) {
 	registerAPI := registerRoutes(apiHandler, sourcesHandler, updater)
 
@@ -766,5 +780,6 @@ func listenAndBuild(
 		Version:     version,
 		RegisterAPI: registerAPI,
 		ShowWindow:  showWindow,
+		ArtOrigin:   artOrigin,
 	}), ln, port, nil
 }

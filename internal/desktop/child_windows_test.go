@@ -45,7 +45,10 @@ func TestCrossThreadKeyMenuNeverBlocksSender(t *testing.T) {
 	a := l.a
 	var top uintptr
 	l.onUI(t, func() {
-		a.beginSession()
+		prep := a.beginSession()
+		s := newVideoSession(prep.id, nil, prep.host)
+		a.attachSession(s)
+		a.enterVideoMode(s)
 		top = a.top
 	})
 	assert.Less(t, sendFromOtherThread(t, top, wmSysCommand, scKeyMenu, 0), time.Second)

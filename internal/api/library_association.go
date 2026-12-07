@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"log"
 	"math"
 	"net/http"
@@ -9,7 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/nagare-project/nagare/internal/animego"
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/httpserver"
 	"github.com/nagare-project/nagare/internal/library"
@@ -33,6 +37,10 @@ const (
 	// assocCoverPrefix 是封面端点下关联封面的子路径：/art/<能力段>/assoc/<clusterKey>。
 	assocCoverPrefix = "assoc/"
 )
+
+// associationCatalogTimeout 是手动关联在缓存与本地 Binding 均未命中时，请求公网目录的短超时
+// （严格短于前端 4s 兜底超时，避免前后端并发竞态）。变量仅用于单测缩短等待。
+var associationCatalogTimeout = 2500 * time.Millisecond
 
 // ViewAssociation 是作品分组的手动关联投影；nil 表示没认过，走自动匹配。
 type ViewAssociation struct {
@@ -386,7 +394,8 @@ func (h *Handler) putAssociation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 先看一眼分组还在不在：不为一个已经消失的分组去请求上游
-	if _, ok := h.deps.Lib.ClusterFiles(req.ClusterKey); !ok && req.Mode != "auto" {
+	files, ok := h.deps.Lib.ClusterFiles(req.ClusterKey)
+	if !ok && req.Mode != "auto" {
 		writeVanished(w)
 		return
 	}
@@ -397,7 +406,7 @@ func (h *Handler) putAssociation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ok bool
-		if a, ok = h.manualAssociation(w, r, req.AnilistID); !ok {
+		if a, ok = h.manualAssociation(w, r, files, req.AnilistID); !ok {
 			return
 		}
 	case store.AssociationNone:
@@ -405,11 +414,15 @@ func (h *Handler) putAssociation(w http.ResponseWriter, r *http.Request) {
 	}
 	// 从读分组成员到落盘与重扫串行：中间插进一次重扫，关联就会写在一个刚被换掉的键上。
 	// 锁在请求上游之后才拿，网络慢不会卡住重扫。
-	h.deps.Lib.withRescanLock(func() { h.commitAssociation(w, req.ClusterKey, a) })
+	h.deps.Lib.withRescanLock(func() { h.commitAssociation(w, r, req.ClusterKey, a) })
 }
 
 // commitAssociation 在重扫锁内落盘关联（a 为 nil 表示回到自动匹配）。
-func (h *Handler) commitAssociation(w http.ResponseWriter, clusterKey string, a *store.Association) {
+func (h *Handler) commitAssociation(w http.ResponseWriter, r *http.Request, clusterKey string, a *store.Association) {
+	// 客户端已取消或断开时不继续落盘，避免迟到的关联写盘与后续播放发生竞态。
+	if r.Context().Err() != nil {
+		return
+	}
 	files, inLibrary := h.deps.Lib.ClusterFiles(clusterKey)
 	_, stored := h.deps.Store.Association(clusterKey)
 	switch {
@@ -467,23 +480,97 @@ func writeVanished(w http.ResponseWriter) {
 	httpserver.WriteError(w, http.StatusConflict, "媒体库里已经没有这个作品分组了（可能刚重新扫描过），刷新页面后再试")
 }
 
-// manualAssociation 从目录读出作品的标题与封面。不收客户端给的值：封面地址要经 /art 转发，
+// manualAssociation 决定关联记录的标题与封面。不收客户端给的值：封面地址要经 /art 转发，
 // 收了就等于让页面指定 nagare 去请求什么地址。失败时已写好响应。
-func (h *Handler) manualAssociation(w http.ResponseWriter, r *http.Request, anilistID int) (*store.Association, bool) {
-	raw, err := h.catalog.detailRaw(r.Context(), anilistID)
+//
+// 优先级：1. 目录内存/磁盘缓存（命中过期时后台刷新，不阻塞当前请求）→
+// 2. 同分组内后台识别已落盘且匹配同 anilistID 的 store.Binding（经清洗校验后复用，并后台预热目录）→
+// 3. 短超时（associationCatalogTimeout）回源公网目录。
+func (h *Handler) manualAssociation(w http.ResponseWriter, r *http.Request, files []string, anilistID int) (*store.Association, bool) {
+	if raw, ok := h.catalog.detailRawCached(anilistID); ok {
+		return h.associationFromCatalog(anilistID, raw), true
+	}
+	if a, ok := h.associationFromBindings(files, anilistID); ok {
+		h.catalog.warmDetail(anilistID)
+		return a, true
+	}
+
+	fetchCtx, cancel := context.WithTimeout(r.Context(), associationCatalogTimeout)
+	defer cancel()
+	raw, err := h.catalog.detailRaw(fetchCtx, anilistID)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return nil, false
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeErr(w, errs.Wrap(errs.CategoryUpstream, "library.association", "读取作品目录超时，请稍后再试", "", err))
+			return nil, false
+		}
 		writeErr(w, err)
 		return nil, false
 	}
-	cover := raw.CoverImageURL
-	if len(cover) > maxAssocCoverBytes || !h.remoteArt.Allowed(cover) {
-		cover = ""
-	}
+	return h.associationFromCatalog(anilistID, raw), true
+}
+
+func (h *Handler) associationFromCatalog(anilistID int, raw animego.CatalogMedia) *store.Association {
 	return &store.Association{
 		Mode:      store.AssociationManual,
 		AnilistID: anilistID,
 		Title:     truncateRunes(catalogTitle(raw), maxAssocTitleRunes),
-		CoverURL:  cover,
+		CoverURL:  h.sanitizeAssocCover(raw.CoverImageURL),
+	}
+}
+
+func (h *Handler) sanitizeAssocCover(cover string) string {
+	if len(cover) > maxAssocCoverBytes || !h.remoteArt.Allowed(cover) {
+		return ""
+	}
+	return cover
+}
+
+// associationFromBindings 从同分组已落盘的 Binding 中择优复用标题与封面：
+// 要求同 anilistID 且标题非空；多条命中时优先「有合法封面 > MatchedAt 最新 > fileID 字典序」。
+func (h *Handler) associationFromBindings(files []string, anilistID int) (*store.Association, bool) {
+	var (
+		found        bool
+		bestTitle    string
+		bestCover    string
+		bestMatched  int64
+		bestFileID   string
+		bestHasCover bool
+	)
+	for _, fileID := range files {
+		b, ok := h.deps.Store.Binding(fileID)
+		if !ok || b.AnilistID != anilistID {
+			continue
+		}
+		title := truncateRunes(strings.TrimSpace(b.Title), maxAssocTitleRunes)
+		if title == "" {
+			continue
+		}
+		cover := h.sanitizeAssocCover(b.CoverURL)
+		hasCover := cover != ""
+		better := !found ||
+			(hasCover != bestHasCover && hasCover) ||
+			(hasCover == bestHasCover && b.MatchedAt > bestMatched) ||
+			(hasCover == bestHasCover && b.MatchedAt == bestMatched && fileID < bestFileID)
+		if better {
+			found = true
+			bestTitle = title
+			bestCover = cover
+			bestMatched = b.MatchedAt
+			bestFileID = fileID
+			bestHasCover = hasCover
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	return &store.Association{
+		Mode:      store.AssociationManual,
+		AnilistID: anilistID,
+		Title:     bestTitle,
+		CoverURL:  bestCover,
 	}, true
 }
 
