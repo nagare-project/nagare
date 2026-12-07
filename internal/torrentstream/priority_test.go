@@ -45,7 +45,8 @@ func fileInput(pieceLen, fileOffset, fileLen int64) windowInput {
 }
 
 func TestComputeWindowFourTiers(t *testing.T) {
-	// 读位置 50MB：先回退 1MB 到 49MB，落在第 49 片。
+	// 读位置 50MB：只有当前片（50）是 Now；回退 1MB（49）与 pos 之后给 Next；
+	// 回退容错 [47, 49) 给 High；Next 之后给 Readahead。
 	got := computeWindow(baseInput([]int64{50 << 20}, false))
 
 	tests := []struct {
@@ -55,11 +56,12 @@ func TestComputeWindowFourTiers(t *testing.T) {
 	}{
 		{"回退容错窗口的第一片", 47, torrent.PiecePriorityHigh},
 		{"回退容错窗口的最后一片", 48, torrent.PiecePriorityHigh},
-		{"Now 窗口起点（position-1MB 生效）", 49, torrent.PiecePriorityNow},
-		{"Now 窗口终点", 53, torrent.PiecePriorityNow},
-		{"Next 窗口起点", 54, torrent.PiecePriorityNext},
-		{"Next 窗口终点", 83, torrent.PiecePriorityNext},
-		{"Readahead 窗口起点", 84, torrent.PiecePriorityReadahead},
+		{"字幕回退片（position-1MB）给 Next，不抢 Now", 49, torrent.PiecePriorityNext},
+		{"当前读位置单一片独享 Now", 50, torrent.PiecePriorityNow},
+		{"读位置之后紧跟 Next 起点", 51, torrent.PiecePriorityNext},
+		{"Next 窗口终点", 79, torrent.PiecePriorityNext},
+		{"Readahead 窗口起点", 80, torrent.PiecePriorityReadahead},
+		{"Readahead 窗口终点", 99, torrent.PiecePriorityReadahead},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,29 +72,70 @@ func TestComputeWindowFourTiers(t *testing.T) {
 	// 窗口之外不出现在结果里（由调用方降回 Normal）。
 	_, ok := got[46]
 	assert.False(t, ok, "回退窗口之前的分片不该被抬高")
-	// 若没有 position-1MB 的回退，第 50 片才会是 Now 的起点、第 49 片会是 High。
-	assert.NotEqual(t, torrent.PiecePriorityHigh, got[49])
+
+	// 全窗口只有第 50 片是 Now。
+	var nowPieces []int
+	for idx, prio := range got {
+		if prio == torrent.PiecePriorityNow {
+			nowPieces = append(nowPieces, idx)
+		}
+	}
+	assert.Equal(t, []int{50}, nowPieces, "addReader 只应把当前读位置所在的单一片设为 Now")
 }
 
 func TestComputeWindowClampsAtFileStart(t *testing.T) {
-	// 读位置 0：回退后仍是 0，不能出现负数片号。
+	// 读位置 0：回退后仍是 0，不能出现负数片号；只有第 0 片是 Now。
 	got := computeWindow(baseInput([]int64{0}, false))
 	for idx := range got {
 		require.GreaterOrEqual(t, idx, 0, "不该出现负数片号")
 		require.LessOrEqual(t, idx, testLastPiece, "不该越过文件末片")
 	}
 	assert.Equal(t, torrent.PiecePriorityNow, got[0])
-	assert.Equal(t, torrent.PiecePriorityNow, got[4])
-	assert.Equal(t, torrent.PiecePriorityNext, got[5])
+	assert.Equal(t, torrent.PiecePriorityNext, got[1])
+	assert.Equal(t, torrent.PiecePriorityNext, got[29])
+	assert.Equal(t, torrent.PiecePriorityReadahead, got[30])
 }
 
 func TestComputeWindowClampsAtFileEnd(t *testing.T) {
-	// 读位置贴着文件尾：Readahead 会算到文件之外，必须夹回末片。
+	// 读位置贴着文件尾（模拟后缀/尾部 seek）：只有末片是 Now，前 1MB 字幕回退给 Next。
 	got := computeWindow(baseInput([]int64{testFileLen - 1}, false))
 	for idx := range got {
 		require.LessOrEqual(t, idx, testLastPiece)
 	}
 	assert.Equal(t, torrent.PiecePriorityNow, got[testLastPiece])
+	assert.Equal(t, torrent.PiecePriorityNext, got[testLastPiece-1])
+	assert.Equal(t, torrent.PiecePriorityHigh, got[testLastPiece-2])
+	assert.Equal(t, torrent.PiecePriorityHigh, got[testLastPiece-3])
+}
+
+// 回归测试：无论分片大小（256KB 到 16MB）还是 seek 到文件头/中/尾（含后缀 Cues 位置），
+// 单个 reader 的 Now 档永远只包含 pos 所在的唯一一片，避免在 Now 档内产生竞争。
+func TestComputeWindowSinglePieceNowFocus(t *testing.T) {
+	const fileLen int64 = 1400 << 20
+	for _, pieceLen := range []int64{256 << 10, 1 << 20, 4 << 20, 8 << 20, 16 << 20} {
+		in := fileInput(pieceLen, 0, fileLen)
+		positions := []int64{
+			0,
+			500 << 20,
+			500<<20 + pieceLen - 1,
+			fileLen - 65536, // 后缀 seek 到 MKV Cues
+			fileLen - 1,
+		}
+		for _, pos := range positions {
+			t.Run(fmt.Sprintf("%dKB_pos_%d", pieceLen>>10, pos), func(t *testing.T) {
+				in.readers = []readerSpan{{pos: pos}}
+				got := computeWindow(in)
+				var nowPieces []int
+				for idx, prio := range got {
+					if prio == torrent.PiecePriorityNow {
+						nowPieces = append(nowPieces, idx)
+					}
+				}
+				wantPiece := in.pieceAt(clampOffset(pos, fileLen))
+				assert.Equal(t, []int{wantPiece}, nowPieces, "Now 档只能包含当前读位置所在的唯一一片")
+			})
+		}
+	}
 }
 
 // 启动期钉住的分片，档位各有理由：
@@ -124,6 +167,7 @@ func TestComputeWindowStartupPins(t *testing.T) {
 		gateLast := in.pieceAt(min(bufferStartBytes, tc.fileLen) - 1)
 		headLast := in.pieceAt(min(startupHeadBytes, tc.fileLen) - 1)
 		tailFirst := in.pieceAt(max(tc.fileLen-startupTailBytes, 0))
+		cuesFirst := in.pieceAt(max(tc.fileLen-startupTailCuesBytes, 0))
 
 		t.Run(tc.name+"/缓冲中", func(t *testing.T) {
 			in.startup, in.buffering = true, true
@@ -146,8 +190,11 @@ func TestComputeWindowStartupPins(t *testing.T) {
 				switch {
 				case idx <= gateLast:
 					assert.Equal(t, torrent.PiecePriorityNow, prio, "门槛内第 %d 片必须是 Now", idx)
+				case idx >= cuesFirst:
+					assert.Equal(t, torrent.PiecePriorityNext, prio, "最末 1MB（MKV Cues）第 %d 片必须是 Next", idx)
 				case idx >= tailFirst:
-					assert.Equal(t, torrent.PiecePriorityNext, prio, "尾部第 %d 片必须是 Next", idx)
+					assert.Equal(t, torrent.PiecePriorityReadahead, prio,
+						"尾部前半段（Cues 之前的 3MB）第 %d 片必须是 Readahead，不能拖慢最末片", idx)
 				case idx <= headLast:
 					assert.Equal(t, torrent.PiecePriorityReadahead, prio,
 						"头部余下的第 %d 片要低于门槛、且按文件顺序（Readahead）", idx)
@@ -156,7 +203,7 @@ func TestComputeWindowStartupPins(t *testing.T) {
 				}
 			}
 			assert.Greater(t, torrent.PiecePriorityNext, torrent.PiecePriorityReadahead,
-				"尾部必须排在头部余下部分之前")
+				"最末 Cues 区间必须排在尾部前半段与头部余下部分之前")
 		})
 	}
 }
@@ -175,33 +222,33 @@ func TestComputeWindowMultipleReadersTakeUnionMax(t *testing.T) {
 	// 计算弹幕哈希的 reader 停在 0，mpv 的 reader 在 50MB。
 	got := computeWindow(baseInput([]int64{0, 50 << 20}, false))
 
-	// 各自的 Now 窗口都在。
-	assert.Equal(t, torrent.PiecePriorityNow, got[0], "reader A 的 Now 窗口")
-	assert.Equal(t, torrent.PiecePriorityNow, got[49], "reader B 的 Now 窗口")
+	// 各自的 Now 单片都在。
+	assert.Equal(t, torrent.PiecePriorityNow, got[0], "reader A 的 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNow, got[50], "reader B 的 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNext, got[49], "reader B 的字幕回退片为 Next")
 
-	// 第 49 片同时落在 A 的 Readahead（35..64）与 B 的 Now 里，取高的那个。
+	// 第 50 片同时落在 A 的 Readahead（30..59）与 B 的 Now 里，取高的那个。
 	fromAOnly := computeWindow(baseInput([]int64{0}, false))
-	require.Equal(t, torrent.PiecePriorityReadahead, fromAOnly[49])
-	assert.Equal(t, torrent.PiecePriorityNow, got[49], "同一分片取最高优先级")
+	require.Equal(t, torrent.PiecePriorityReadahead, fromAOnly[50])
+	assert.Equal(t, torrent.PiecePriorityNow, got[50], "同一分片取最高优先级")
 
 	// 第 10 片只有 A 覆盖（Next），B 不覆盖，结果应保留 A 的。
 	assert.Equal(t, torrent.PiecePriorityNext, got[10])
 }
 
-// 窗口按字节量，分片再大每档也至少占一片：原先按片数计，16MB 分片下 Now 一档就是
-// 80MB，比 anacrolix 的未校验预算还大，Next / Readahead 永远轮不到。
+// 窗口按字节量，分片再大每档也至少占一片；且 Now 永远只有当前读位置所在的 1 片。
 func TestComputeWindowBandsScaleWithPieceSize(t *testing.T) {
-	const pos int64 = 700 << 20 // 窗口起点 699MB
+	const pos int64 = 700 << 20 // 字幕回退起点 699MB
 	tests := []struct {
 		pieceLen  int64
 		wantNow   int // 片数
 		wantNext  int
 		wantAhead int
 	}{
-		{256 << 10, 20, 120, 120},
-		{1 << 20, 5, 30, 30},
-		{8 << 20, 1, 4, 4},
-		{16 << 20, 1, 2, 2},
+		{256 << 10, 1, 123, 120}, // lookback 4 + forward 119 = 123
+		{1 << 20, 1, 30, 30},     // lookback 1 + forward 29 = 30
+		{8 << 20, 1, 4, 3},       // cur=87, next=88..91, ahead=92..94
+		{16 << 20, 1, 2, 2},      // cur=43, next=44..45, ahead=46..47
 	}
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%dKB 分片", tc.pieceLen>>10), func(t *testing.T) {
@@ -230,13 +277,18 @@ func TestComputeWindowBoundedReaderStopsAtItsEnd(t *testing.T) {
 		t.Run(fmt.Sprintf("%dKB 分片", pieceLen>>10), func(t *testing.T) {
 			in := fileInput(pieceLen, 0, 1400<<20)
 			headLast := in.pieceAt(startupHeadBytes - 1)
-			for _, pos := range []int64{0, 6 << 20, startupHeadBytes - 1} {
+			for _, pos := range []int64{0, 6 << 20, startupHeadBytes - 1, startupHeadBytes} {
 				in.readers = []readerSpan{{pos: pos, end: startupHeadBytes}}
 				got := computeWindow(in)
 				require.NotEmpty(t, got)
-				for idx := range got {
+				var nowCount int
+				for idx, prio := range got {
 					assert.LessOrEqual(t, idx, headLast, "读位置 %d：第 %d 片在 16MB 之外", pos, idx)
+					if prio == torrent.PiecePriorityNow {
+						nowCount++
+					}
 				}
+				assert.Equal(t, 1, nowCount, "有上界 reader 的 Now 也应只占单一片")
 			}
 		})
 	}
@@ -342,21 +394,23 @@ func TestPriorityManagerStrideGate(t *testing.T) {
 	id := pm.addReader(start)
 	clock.advance(startupWindow + time.Second) // 跳出启动期，排除钉住的干扰
 	pm.report(id, start)                       // 启动期结束触发一次重算
-	// 回退 1MB 后起点 3MB = 第 48 片：Now 覆盖 [3MB, 8MB) = 第 48..127 片，
-	// Next 从第 128 片起；回退容错 [1MB, 3MB) = 第 16..47 片。
-	require.Equal(t, torrent.PiecePriorityNow, rec.state[48])
-	require.Equal(t, torrent.PiecePriorityNow, rec.state[127])
-	require.Equal(t, torrent.PiecePriorityNext, rec.state[128])
+	// 4MB = 第 64 片独享 Now；字幕回退 [3MB, 4MB) = 第 48..63 片为 Next；
+	// 回退容错 [1MB, 3MB) = 第 16..47 片为 High。
+	require.Equal(t, torrent.PiecePriorityNow, rec.state[64])
+	require.Equal(t, torrent.PiecePriorityNext, rec.state[48])
+	require.Equal(t, torrent.PiecePriorityNext, rec.state[73])
 	require.Equal(t, torrent.PiecePriorityHigh, rec.state[16])
 
 	// 位移不足 512KB：不重算，窗口原地不动。
 	pm.report(id, start+100<<10)
-	assert.Equal(t, torrent.PiecePriorityNext, rec.state[128], "位移不足一个 stride 不该重算")
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[64], "位移不足一个 stride 不该重算")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[73], "位移不足一个 stride 不该重算")
 
-	// 跨过 512KB：重算。起点挪到 3MB+600KB（第 57 片），Now 延伸到第 137 片，
-	// 回退容错变成第 25..56 片。
+	// 跨过 512KB：重算。读位置挪到 4MB+600KB（第 73 片），只有第 73 片为 Now，
+	// 第 64 片退回 Next，旧的回退容错第 16 片降回 Normal。
 	pm.report(id, start+600<<10)
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[128], "跨过 stride 应重算并挪动窗口")
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[73], "跨过 stride 应重算并挪动 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[64], "原 Now 片退回 Next")
 	assert.Equal(t, torrent.PiecePriorityNormal, rec.state[16], "旧窗口的分片降回 Normal")
 }
 
@@ -461,7 +515,8 @@ func TestPriorityManagerDowngradesPiecesLeavingWindow(t *testing.T) {
 	// 跳到文件另一端：原窗口里的分片必须降回 Normal，而不是留在 Now。
 	pm.report(id, 80<<20)
 	assert.Equal(t, torrent.PiecePriorityNormal, rec.state[0], "离开窗口的分片降回 Normal")
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[79], "新位置进入 Now 窗口")
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[80], "新位置进入 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[79], "新位置的字幕回退片为 Next")
 }
 
 func TestPriorityManagerRemoveReaderReleasesWindow(t *testing.T) {
@@ -473,9 +528,9 @@ func TestPriorityManagerRemoveReaderReleasesWindow(t *testing.T) {
 	temp := pm.addReader(80 << 20)
 	clock.advance(startupWindow + time.Second) // 跳出启动期，排除钉住的干扰
 	pm.report(keep, 0)
-	require.Equal(t, torrent.PiecePriorityNow, rec.state[79])
+	require.Equal(t, torrent.PiecePriorityNow, rec.state[80])
 
 	pm.removeReader(temp)
-	assert.Equal(t, torrent.PiecePriorityNormal, rec.state[79], "reader 注销后让出它那段窗口")
+	assert.Equal(t, torrent.PiecePriorityNormal, rec.state[80], "reader 注销后让出它那段窗口")
 	assert.Equal(t, torrent.PiecePriorityNow, rec.state[0], "另一个 reader 的窗口不受影响")
 }
