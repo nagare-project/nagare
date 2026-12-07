@@ -82,6 +82,11 @@ type RulesConfig struct {
 	LastSyncAt int64    `json:"lastSyncAt,omitempty"`
 }
 
+func (c RulesConfig) clone() RulesConfig {
+	c.Disabled = cloneSlice(c.Disabled)
+	return c
+}
+
 // SourcePluginConfig 是用户显式安装的本地来源插件配置。本体只保存用户选择的
 // 绝对路径，不附带可执行文件、来源规则或默认地址。
 type SourcePluginConfig struct {
@@ -132,11 +137,15 @@ func emptyData() Data {
 	}
 }
 
-// Store 是并发安全的状态容器；每次变更立即原子落盘。
+// Store 是并发安全的状态容器；每次变更走 Copy-on-Write 原子落盘，
+// 写盘期间不持有读锁，读操作始终看到已落盘提交的一致视图。
 type Store struct {
-	path string
-	mu   sync.Mutex
-	data Data
+	path    string
+	writeMu sync.Mutex
+	mu      sync.RWMutex
+	data    Data
+	// saveFn 为空时走 saveToDisk；测试可注入以控制落盘时机或模拟失败。
+	saveFn func(Data) error
 }
 
 // Open 读取（或初始化）状态文件。解析失败是硬错误 —— 绝不静默重建用户状态。
@@ -182,8 +191,40 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// save 原子落盘（tmp + rename，0600/0700）。调用方必须已持锁。
-func (s *Store) save() error {
+// write 串行化一次状态变更：在 writeMu 下深拷贝当前状态并执行 mutate，
+// 在不持有 mu 的情况下落盘，落盘成功后才短持 mu.Lock 原子切换内存视图。
+// 若 mutate 返回 changed=false 或落盘失败，在线 s.data 不会被修改。
+func (s *Store) write(mutate func(d *Data) (changed bool, err error)) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
+	next := cloneData(s.data)
+	s.mu.RUnlock()
+
+	changed, err := mutate(&next)
+	if err != nil || !changed {
+		return err
+	}
+	if err := s.persist(next); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.data = next
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) persist(data Data) error {
+	if s.saveFn != nil {
+		return s.saveFn(data)
+	}
+	return s.saveToDisk(data)
+}
+
+// saveToDisk 原子落盘（tmp + rename，0600/0700）。调用方必须已持 writeMu。
+func (s *Store) saveToDisk(data Data) error {
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("创建状态目录: %w", err)
@@ -193,7 +234,7 @@ func (s *Store) save() error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return fmt.Errorf("收紧状态目录权限: %w", err)
 	}
-	buf, err := json.MarshalIndent(s.data, "", "  ")
+	buf, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return fmt.Errorf("序列化状态: %w", err)
 	}
@@ -230,103 +271,84 @@ func (s *Store) save() error {
 
 // Snapshot 返回当前状态的深拷贝（读方随意持有，不与内部共享）。
 func (s *Store) Snapshot() Data {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := Data{
-		SchemaVersion:      s.data.SchemaVersion,
-		Folders:            append([]Folder{}, s.data.Folders...),
-		Hashes:             map[string]string{},
-		Bindings:           map[string]Binding{},
-		Progress:           map[string]Progress{},
-		Animego:            s.data.Animego,
-		Associations:       map[string]Association{},
-		IdentifyGeneration: s.data.IdentifyGeneration,
-	}
-	for k, a := range s.data.Associations {
-		out.Associations[k] = a.clone()
-	}
-	if len(s.data.IdentifyAttempts) > 0 {
-		out.IdentifyAttempts = make(map[string]int64, len(s.data.IdentifyAttempts))
-		for k, v := range s.data.IdentifyAttempts {
-			out.IdentifyAttempts[k] = v
-		}
-	}
-	for k, v := range s.data.Hashes {
-		out.Hashes[k] = v
-	}
-	for k, v := range s.data.Bindings {
-		out.Bindings[k] = v
-	}
-	for k, v := range s.data.Progress {
-		out.Progress[k] = v
-	}
-	return out
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneData(s.data)
 }
 
 // AddFolder 添加媒体库目录；重复路径报错。
 func (s *Store) AddFolder(path string) (Folder, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, f := range s.data.Folders {
-		if f.Path == path {
-			return Folder{}, fmt.Errorf("目录已在库中：%s", path)
+	var created Folder
+	err := s.write(func(d *Data) (bool, error) {
+		for _, f := range d.Folders {
+			if f.Path == path {
+				return false, fmt.Errorf("目录已在库中：%s", path)
+			}
 		}
-	}
-	f := Folder{ID: "f-" + random.Hex(4), Path: path, AddedAt: time.Now().UnixMilli()}
-	s.data.Folders = append(s.data.Folders, f)
-	if err := s.save(); err != nil {
+		created = Folder{ID: "f-" + random.Hex(4), Path: path, AddedAt: time.Now().UnixMilli()}
+		d.Folders = append(d.Folders, created)
+		return true, nil
+	})
+	if err != nil {
 		return Folder{}, err
 	}
-	return f, nil
+	return created, nil
 }
 
 // RemoveFolder 按 id 移除目录；返回是否存在。
 func (s *Store) RemoveFolder(id string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kept := s.data.Folders[:0]
 	found := false
-	for _, f := range s.data.Folders {
-		if f.ID == id {
-			found = true
-			continue
+	err := s.write(func(d *Data) (bool, error) {
+		kept := make([]Folder, 0, len(d.Folders))
+		for _, f := range d.Folders {
+			if f.ID == id {
+				found = true
+				continue
+			}
+			kept = append(kept, f)
 		}
-		kept = append(kept, f)
-	}
-	s.data.Folders = kept
-	if !found {
-		return false, nil
-	}
-	return true, s.save()
+		if !found {
+			return false, nil
+		}
+		d.Folders = kept
+		return true, nil
+	})
+	return found, err
 }
 
 // SetHash 缓存懒算出的 16MB hash。
 func (s *Store) SetHash(fileID, hash string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.Hashes[fileID] = hash
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		if d.Hashes == nil {
+			d.Hashes = map[string]string{}
+		}
+		d.Hashes[fileID] = hash
+		return true, nil
+	})
 }
 
 // Hash 读取缓存的 hash；无则空串。
 func (s *Store) Hash(fileID string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.data.Hashes[fileID]
 }
 
 // SetBinding 保存匹配结果。
 func (s *Store) SetBinding(fileID string, b Binding) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.Bindings[fileID] = b
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		if d.Bindings == nil {
+			d.Bindings = map[string]Binding{}
+		}
+		d.Bindings[fileID] = b
+		return true, nil
+	})
 }
 
 // Binding 读取匹配结果。
 func (s *Store) Binding(fileID string) (Binding, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	b, ok := s.data.Bindings[fileID]
 	return b, ok
 }
@@ -334,8 +356,8 @@ func (s *Store) Binding(fileID string) (Binding, bool) {
 // CoverURLs 列出媒体库用得到的封面原始地址（去重）：匹配结果里的封面与手动认定的作品封面。
 // 封面缓存淘汰时把它们排到最后（离线时媒体库还要显示）。只拷出地址，不像 Snapshot 那样复制整份状态。
 func (s *Store) CoverURLs() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	seen := make(map[string]bool, len(s.data.Bindings))
 	out := make([]string, 0, len(s.data.Bindings))
 	add := func(u string) {
@@ -357,77 +379,77 @@ func (s *Store) CoverURLs() []string {
 
 // SetProgress 保存进度。
 func (s *Store) SetProgress(fileID string, p Progress) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.Progress[fileID] = p
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		if d.Progress == nil {
+			d.Progress = map[string]Progress{}
+		}
+		d.Progress[fileID] = p
+		return true, nil
+	})
 }
 
 // Progress 读取进度。
 func (s *Store) Progress(fileID string) (Progress, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	p, ok := s.data.Progress[fileID]
 	return p, ok
 }
 
 // SetAnimegoSession 保存 animego 会话（登录/刷新后调用）。
 func (s *Store) SetAnimegoSession(sess AnimegoSession) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.Animego = sess
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		d.Animego = sess
+		return true, nil
+	})
 }
 
 // AnimegoSession 读取会话。
 func (s *Store) AnimegoSession() AnimegoSession {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.data.Animego
 }
 
 // RulesConfig 读取磁力源规则配置（Disabled 是副本）。
 func (s *Store) RulesConfig() RulesConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c := s.data.Rules
-	c.Disabled = append([]string(nil), c.Disabled...)
-	return c
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.Rules.clone()
 }
 
 // SetRulesConfig 保存磁力源规则配置。
 func (s *Store) SetRulesConfig(c RulesConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.Rules = c
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		d.Rules = c.clone()
+		return true, nil
+	})
 }
 
 // UpdateRulesConfig 在锁内读改写规则配置：并发的两个变更不会互相盖掉对方的改动
 // （分开 Get/Set 是经典的丢失更新）。
 func (s *Store) UpdateRulesConfig(mutate func(c *RulesConfig)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c := s.data.Rules
-	c.Disabled = append([]string(nil), c.Disabled...)
-	mutate(&c)
-	s.data.Rules = c
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		c := d.Rules.clone()
+		mutate(&c)
+		d.Rules = c.clone()
+		return true, nil
+	})
 }
 
 // SourcePluginConfig 读取本地来源插件配置。
 func (s *Store) SourcePluginConfig() SourcePluginConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.data.SourcePlugin
 }
 
 // SetSourcePluginConfig 保存本地来源插件配置。
 func (s *Store) SetSourcePluginConfig(config SourcePluginConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data.SourcePlugin = config
-	return s.save()
+	return s.write(func(d *Data) (bool, error) {
+		d.SourcePlugin = config
+		return true, nil
+	})
 }
 
 // defaultListenPort 是 BT 监听端口的默认值：避开常见 BT 端口段（6881-6889）
@@ -461,7 +483,7 @@ func DefaultTorrentConfig() TorrentConfig {
 
 // clone 返回深拷贝（Trackers 切片不与内部共享）。
 func (c TorrentConfig) clone() TorrentConfig {
-	c.Trackers = append([]string(nil), c.Trackers...)
+	c.Trackers = cloneSlice(c.Trackers)
 	return c
 }
 
@@ -470,8 +492,8 @@ func (c TorrentConfig) clone() TorrentConfig {
 // 存成指针是为了把「没配过」和「显式关掉」分开：PortForwarding 默认为 true，
 // 若用零值结构体表示缺席，老状态文件加载后会静默变成「关」。
 func (s *Store) TorrentConfig() TorrentConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.data.Torrent == nil {
 		return DefaultTorrentConfig()
 	}
@@ -480,14 +502,20 @@ func (s *Store) TorrentConfig() TorrentConfig {
 
 // UpdateTorrentConfig 在锁内读改写（避免分开 Get/Set 的丢失更新）。
 func (s *Store) UpdateTorrentConfig(mutate func(c *TorrentConfig)) (TorrentConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c := DefaultTorrentConfig()
-	if s.data.Torrent != nil {
-		c = s.data.Torrent.clone()
+	var out TorrentConfig
+	err := s.write(func(d *Data) (bool, error) {
+		c := DefaultTorrentConfig()
+		if d.Torrent != nil {
+			c = d.Torrent.clone()
+		}
+		mutate(&c)
+		stored := c.clone()
+		d.Torrent = &stored
+		out = c.clone()
+		return true, nil
+	})
+	if err != nil {
+		return TorrentConfig{}, err
 	}
-	mutate(&c)
-	stored := c.clone()
-	s.data.Torrent = &stored
-	return c, s.save()
+	return out, nil
 }

@@ -16,7 +16,7 @@ type PendingSync struct {
 //
 // 这里只看进度本身；匹配、作品关联、被挡下的回写由调用方（internal/player 的补发）判断。
 func (s *Store) PendingSyncs(since int64) []PendingSync {
-	s.mu.Lock()
+	s.mu.RLock()
 	var out []PendingSync
 	for id, p := range s.data.Progress {
 		if !p.Completed || p.Synced || (since > 0 && p.UpdatedAt < since) {
@@ -24,7 +24,7 @@ func (s *Store) PendingSyncs(since int64) []PendingSync {
 		}
 		out = append(out, PendingSync{FileID: id, Progress: p})
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	slices.SortFunc(out, func(a, b PendingSync) int {
 		if c := cmp.Compare(a.Progress.UpdatedAt, b.Progress.UpdatedAt); c != 0 {
 			return c

@@ -10,26 +10,40 @@ type PlayerConfig struct {
 	DanmakuHidden bool `json:"danmakuHidden,omitempty"`
 }
 
+func (c PlayerConfig) clone() PlayerConfig {
+	if c.Volume != nil {
+		v := *c.Volume
+		c.Volume = &v
+	}
+	return c
+}
+
 // PlayerConfig 读取播放器设置；从未设置过时是零值（全关）。
 func (s *Store) PlayerConfig() PlayerConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.data.Player == nil {
 		return PlayerConfig{}
 	}
-	return *s.data.Player
+	return s.data.Player.clone()
 }
 
-// UpdatePlayerConfig 在锁内读改写播放器设置。
+// UpdatePlayerConfig 在写锁内读改写播放器设置。
 func (s *Store) UpdatePlayerConfig(mutate func(c *PlayerConfig)) (PlayerConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var c PlayerConfig
-	if s.data.Player != nil {
-		c = *s.data.Player
+	var out PlayerConfig
+	err := s.write(func(d *Data) (bool, error) {
+		var c PlayerConfig
+		if d.Player != nil {
+			c = d.Player.clone()
+		}
+		mutate(&c)
+		stored := c.clone()
+		d.Player = &stored
+		out = c.clone()
+		return true, nil
+	})
+	if err != nil {
+		return PlayerConfig{}, err
 	}
-	mutate(&c)
-	stored := c
-	s.data.Player = &stored
-	return c, s.save()
+	return out, nil
 }
