@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
+import { PageBack } from '../components/shell/PageBack'
 import { DownloadsPanel } from '../components/torrent/DownloadsPanel'
 import { ApiAuthError } from '../lib/api'
 import { inFlight } from '../lib/busy'
@@ -78,6 +79,7 @@ export function TorrentsPage() {
 
   return (
     <main className="catalog-page torrents-page">
+      <PageBack fallbackTo="/" />
       <DownloadsPanel
         streamingBanner={
           <section

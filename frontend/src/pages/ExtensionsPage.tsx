@@ -1,6 +1,5 @@
-import { RouteLink } from '../components/catalog/RouteLink'
+import { PageBack } from '../components/shell/PageBack'
 import { SourcesCard } from '../components/search/SourcesCard'
-import { Icon } from '../components/ui/Icon'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
 import { useSources } from '../hooks/useSources'
 import '../components/catalog/catalog.css'
@@ -22,11 +21,8 @@ export function ExtensionsPage() {
 
   return (
     <main className="catalog-page page-narrow">
-      {/* 这一页讲的就是来源规则：回去落在设置的「来源」分区，而不是默认的账号 */}
-      <RouteLink to="/settings#sources" className="page-back">
-        <Icon name="left" size={18} />
-        设置
-      </RouteLink>
+      {/* 这一页讲的就是来源规则：直达时回去落在设置的「来源」分区，站内从设置进来则回到来时的分区 */}
+      <PageBack fallbackTo="/settings#sources" fallbackLabel="设置" />
       <header className="catalog-head">
         <div>
           <h1 className="catalog-title">扩展</h1>

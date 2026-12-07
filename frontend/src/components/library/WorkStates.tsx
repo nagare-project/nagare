@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { ReactNode } from 'react'
 import { RouteLink } from '../catalog/RouteLink'
 import { useCollection } from '../media/CollectionContext'
 import { Icon } from '../ui/Icon'
@@ -7,13 +8,14 @@ import { Icon } from '../ui/Icon'
  * 作品页的两种状态（DESIGN.md「状态表 · 作品页 / 账号」），/entry 与 /anime/$clusterKey 共用。
  */
 
-/** 读取中：hero 的骨架（海报 + 几行字 + 动作行），读完原地换成真的 hero，不跳版 */
-export function WorkHeroSkeleton({ label }: { label: string }) {
+/** 读取中：hero 的骨架（返回行 + 海报 + 几行字 + 动作行），读完原地换成真的 hero，不跳版 */
+export function WorkHeroSkeleton({ label, back }: { label: string; back?: ReactNode }) {
   return (
-    <div className="work-hero work-hero--skeleton" role="status" aria-label={label}>
-      {/* 状态区念的是里面的字：只有 aria-label 的话，读屏不会播报 */}
-      <span className="visually-hidden">{label}…</span>
+    <div className="work-hero work-hero--skeleton">
+      {/* 状态区念的是里面的字：只放文字节点，不把交互式返回链接卷进 live region */}
+      <span className="visually-hidden" role="status" aria-label={label}>{label}…</span>
       <div className="work-hero-inner">
+        {back && <div className="work-hero-back-row">{back}</div>}
         <div className="work-hero-poster work-skeleton-block" />
         <div className="work-hero-text">
           <span className="work-skeleton-line work-skeleton-line--title" />

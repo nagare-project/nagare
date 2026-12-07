@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { PageBack } from '../components/shell/PageBack'
 import { FAKE_RULES } from '../lib/fixtures/scans'
 import type { FakeRule } from '../lib/fixtures/scans'
 import { mono } from '../theme'
@@ -29,6 +30,7 @@ export function AutoDownloaderPage() {
 
   return (
     <main className="catalog-page page-narrow preview-page">
+      <PageBack fallbackTo="/" />
       <header className="catalog-head">
         <h1 className="catalog-title">自动下载</h1>
       </header>

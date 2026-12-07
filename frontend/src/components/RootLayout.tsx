@@ -1,5 +1,6 @@
 import { Outlet } from '@tanstack/react-router'
 import { AppHeader } from './shell/AppHeader'
+import { NavHistoryProvider } from './shell/NavHistoryContext'
 import { SelfUpdateContext, useSelfUpdate } from '../hooks/useSelfUpdate'
 import { UpdateContext, useUpdate } from '../hooks/useUpdate'
 import { UpdateBanner } from './UpdateBanner'
@@ -30,23 +31,25 @@ export function RootLayout() {
   // 不让各页面各自把「缺少或错误的鉴权 token」当普通错误裸露出来。
   const unauthorized = settings.state.phase === 'unauthorized'
   return (
-    <UpdateContext.Provider value={update}>
-      <SelfUpdateContext.Provider value={selfUpdate}>
-        <CollectionProvider><TorrentPlayProvider><DownloadsProvider><SourcePlaybackProvider><AppHeader />
-          <div className="app-main">
-            <UpdateBanner
-              view={update.state.phase === 'ready' ? update.state.data : null}
-              selfUpdate={selfUpdate}
-            />
-            <BackgroundHint
-              mode={settingsData?.background?.mode ?? null}
-              platform={settingsData?.platform ?? null}
-            />
-            {unauthorized ? <UnauthorizedNotice /> : <Outlet />}
-          </div>
-          <DownloadToast />
-        </SourcePlaybackProvider></DownloadsProvider></TorrentPlayProvider></CollectionProvider>
-      </SelfUpdateContext.Provider>
-    </UpdateContext.Provider>
+    <NavHistoryProvider>
+      <UpdateContext.Provider value={update}>
+        <SelfUpdateContext.Provider value={selfUpdate}>
+          <CollectionProvider><TorrentPlayProvider><DownloadsProvider><SourcePlaybackProvider><AppHeader />
+            <div className="app-main">
+              <UpdateBanner
+                view={update.state.phase === 'ready' ? update.state.data : null}
+                selfUpdate={selfUpdate}
+              />
+              <BackgroundHint
+                mode={settingsData?.background?.mode ?? null}
+                platform={settingsData?.platform ?? null}
+              />
+              {unauthorized ? <UnauthorizedNotice /> : <Outlet />}
+            </div>
+            <DownloadToast />
+          </SourcePlaybackProvider></DownloadsProvider></TorrentPlayProvider></CollectionProvider>
+        </SelfUpdateContext.Provider>
+      </UpdateContext.Provider>
+    </NavHistoryProvider>
   )
 }

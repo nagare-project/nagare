@@ -41,10 +41,20 @@ const paths = {
 
 export type IconName = keyof typeof paths
 
-export function Icon({ name, size = 22, style }: { name: IconName; size?: number; style?: CSSProperties }) {
+export function Icon({
+  name,
+  size = 22,
+  strokeWidth = 1.8,
+  style,
+}: {
+  name: IconName
+  size?: number
+  strokeWidth?: number
+  style?: CSSProperties
+}) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+      strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
       focusable="false" style={{ flexShrink: 0, ...style }}>
       <path d={paths[name]} />
     </svg>
