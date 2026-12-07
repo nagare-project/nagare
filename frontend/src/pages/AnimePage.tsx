@@ -5,6 +5,7 @@ import { AssociationPanel } from '../components/library/AssociationPanel'
 import { EpisodeList } from '../components/library/EpisodeList'
 import { WorkHero } from '../components/library/WorkHero'
 import { LoginHint, WorkHeroSkeleton } from '../components/library/WorkStates'
+import { PageBack } from '../components/shell/PageBack'
 import { MediaEntryLink } from '../components/media/MediaEntryLink'
 import { nextLibraryEpisode, primaryLabel } from '../components/media/MediaPlayButton'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
@@ -80,13 +81,17 @@ export function AnimePage() {
   if (library.state.phase === 'loading') {
     return (
       <main className="work-page">
-        <WorkHeroSkeleton label="正在读取媒体库" />
+        <WorkHeroSkeleton
+          label="正在读取媒体库"
+          back={<PageBack variant="hero" fallbackTo="/library" fallbackLabel="媒体库" />}
+        />
       </main>
     )
   }
   if (library.state.phase === 'error') {
     return (
       <main className="lib-shell">
+        <PageBack fallbackTo="/library" fallbackLabel="媒体库" />
         <div className="page-notice">
           <h1 className="page-notice-title">读取媒体库失败</h1>
           <p className="page-notice-copy">{library.state.message}</p>
@@ -99,6 +104,7 @@ export function AnimePage() {
   if (cluster === undefined) {
     return (
       <main className="lib-shell">
+        <PageBack fallbackTo="/library" fallbackLabel="媒体库" />
         <div className="page-notice">
           <h1 className="page-notice-title">找不到这部作品</h1>
           <p className="page-notice-copy">它可能已经被移出媒体库，或者重新扫描后归到了别的分组里。</p>
@@ -131,7 +137,7 @@ export function AnimePage() {
         toned={tones !== undefined}
         title={title}
         meta={[cluster.season !== null ? `第 ${cluster.season} 季` : null, `${cluster.episodeCount} 集`, title !== cluster.title ? `文件夹：${cluster.title}` : null]}
-        back={<Link to="/library" className="work-hero-back"><Icon name="left" size={16} />媒体库</Link>}
+        back={<PageBack variant="hero" fallbackTo="/library" fallbackLabel="媒体库" />}
         actions={
           <>
             {unrecognized && (

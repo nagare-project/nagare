@@ -92,12 +92,18 @@ test.describe('宽屏（1440px）', () => {
     await expect(nav.locator('a[aria-current="page"]')).toHaveText('账号')
   })
 
-  test('「扩展」从设置进：是另一页，带回设置的链接', async ({ page }) => {
+  test('「扩展」从设置进：是另一页，返回弹出历史，直达回落到来源分区', async ({ page }) => {
     const problems = watchProblems(page)
     await openApp(page, '/settings')
     await page.getByRole('navigation', { name: '设置分类' }).getByRole('link', { name: '扩展', exact: true }).click()
     await expect(page).toHaveURL((url) => url.pathname === '/extensions')
     await expect(page.getByRole('heading', { level: 1, name: '扩展' })).toBeVisible()
+    await page.getByRole('main').getByRole('link', { name: '设置', exact: true }).click()
+    await expect(page).toHaveURL((url) => url.pathname === '/settings')
+    await expect(page.getByRole('heading', { level: 2, name: '账号' })).toBeVisible()
+
+    // 直达 /extensions（无站内历史）：点击返回落到设置的「来源」分区
+    await openApp(page, '/extensions')
     await page.getByRole('main').getByRole('link', { name: '设置', exact: true }).click()
     await expect(page).toHaveURL((url) => url.pathname === '/settings' && url.hash === '#sources')
     await expect(page.getByRole('heading', { level: 2, name: '来源' })).toBeVisible()

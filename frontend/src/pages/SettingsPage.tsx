@@ -10,6 +10,7 @@ import { SourcePluginCard } from '../components/settings/SourcePluginCard'
 import { TorrentCard } from '../components/settings/TorrentCard'
 import { UpdateCard } from '../components/settings/UpdateCard'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
+import { PageBack } from '../components/shell/PageBack'
 import { useLibrary } from '../hooks/useLibrary'
 import { useSelfUpdateContext } from '../hooks/useSelfUpdate'
 import { useSourcePlugin } from '../hooks/useSourcePlugin'
@@ -79,6 +80,7 @@ export function SettingsPage() {
 
   return (
     <main className="catalog-page">
+      <PageBack fallbackTo="/" />
       <header className="catalog-head">
         <h1 className="catalog-title">设置</h1>
         {data !== null && (

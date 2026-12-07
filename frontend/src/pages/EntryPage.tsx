@@ -16,6 +16,7 @@ import { nextEpisodeAiring } from '../components/media/episode-metadata'
 import { Icon } from '../components/ui/Icon'
 import { Tabs, Tab, TabPanel } from '../components/ui'
 import { WorkHero } from '../components/library/WorkHero'
+import { PageBack } from '../components/shell/PageBack'
 import { FreshnessNote } from '../components/catalog/FreshnessNote'
 import { RouteLink } from '../components/catalog/RouteLink'
 import { LoginHint, WorkHeroSkeleton } from '../components/library/WorkStates'
@@ -47,9 +48,15 @@ export function EntryPage() {
   if (media) return <EntryContent key={id} media={media} />
   return (
     <main className="work-page">
-      {loading && <WorkHeroSkeleton label="正在加载作品详情" />}
+      {loading && (
+        <WorkHeroSkeleton
+          label="正在加载作品详情"
+          back={<PageBack variant="hero" fallbackTo="/" fallbackLabel="发现" />}
+        />
+      )}
       {error && (
         <div className="work-body entry-fallback">
+          <PageBack fallbackTo="/" fallbackLabel="发现" />
           <p className="result result--err" role="alert">{error} <button type="button" className="link" onClick={retry}>重试</button> <RouteLink className="link" to="/">返回发现</RouteLink></p>
           <LocalFallback id={id} />
         </div>
@@ -118,6 +125,7 @@ function EntryContent({ media }: { media: MediaSummary }) {
         native={media.titleNative}
         metaPrefix={scoreChip}
         meta={meta}
+        back={<PageBack variant="hero" fallbackTo="/" fallbackLabel="发现" />}
         actions={
           <>
             {primary && (

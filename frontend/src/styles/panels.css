@@ -284,25 +284,45 @@
   font-weight: 600;
 }
 
-/* ---------- 页内返回链接（扩展页回设置） ---------- */
+/* ---------- 页内返回链接（iOS 3A 风格） ---------- */
 
 .page-back {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
   align-self: flex-start;
-  min-height: 32px;
-  padding-right: 6px;
+  gap: 2px;
+  max-width: 100%;
+  min-height: 36px;
+  margin-left: -6px;
+  padding: 0 8px 0 2px;
+  border: 0;
   border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: var(--type-label-size);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 15px;
   font-weight: 500;
+  letter-spacing: -0.01em;
   text-decoration: none;
-  transition: color var(--dur-short) var(--ease-standard);
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color var(--dur-short) var(--ease-standard),
+    opacity 120ms ease;
+}
+
+.page-back-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .page-back:hover {
   color: var(--accent-hover);
+}
+
+.page-back:active {
+  opacity: 0.4;
 }
 
 /* 以表单与说明为主的页面：限宽，一行字不至于拉到 1400px 宽 */
@@ -310,14 +330,28 @@
   max-width: calc(880px + 2 * var(--catalog-gutter));
 }
 
-/* 页面容器的竖向间距对返回链接太大：让它贴着下面的页头 */
+/* 页面容器的竖向间距对返回链接太大：让它贴着下面的页头（净间距统一 8px） */
 .catalog-page > .page-back {
   margin-bottom: calc(-1 * var(--sp-lg));
+}
+
+.catalog-page.torrents-page > .page-back,
+.catalog-page.preview-page > .page-back,
+.catalog-page.watch-page > .page-back {
+  margin-bottom: calc(-1 * var(--sp-md));
 }
 
 @media (pointer: coarse) {
   .page-back {
     min-height: var(--touch-min);
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 600px) {
+  .page-back {
+    min-height: var(--touch-min);
+    font-size: 16px;
   }
 }
 

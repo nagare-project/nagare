@@ -23,7 +23,7 @@ type Props = {
   metaPrefix?: ReactNode
   /** 元信息：「TV · 2026 秋 · 12 集」一类，逐项用圆点隔开 */
   meta: (string | null | undefined | false)[]
-  /** 标题上方的返回链接 */
+  /** hero 左上角独立一行（grid-area: back）的返回链接 */
   back?: ReactNode
   /** 元信息下面、动作行上面的补充（离线/过期说明等） */
   children?: ReactNode
@@ -80,13 +80,13 @@ export function WorkHero({
         </div>
       )}
       <div className="work-hero-inner">
+        {back && <div className="work-hero-back-row">{back}</div>}
         {showPoster && (
           <div className={toned ? 'work-hero-poster work-hero-poster--toned' : 'work-hero-poster'}>
             {ok(cover) ? <img src={cover} alt="" onError={() => fail(cover)} /> : <span className="work-hero-blank" aria-hidden="true">流</span>}
           </div>
         )}
         <div className="work-hero-text">
-          {back}
           {(romaji || eyebrow) && (
             <div className="work-hero-eyebrow">
               {romaji && <p className="work-hero-romaji" lang="ja-Latn">{romaji}</p>}

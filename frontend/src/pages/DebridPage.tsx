@@ -1,6 +1,8 @@
 import { useState } from 'react'
+import { PageBack } from '../components/shell/PageBack'
 import '../components/catalog/catalog.css'
 import '../styles/panels.css'
+import './preview-pages.css'
 
 /**
  * `/debrid` Debrid 服务 —— 对应 seanime 的同名页面。
@@ -19,6 +21,7 @@ export function DebridPage() {
 
   return (
     <main className="catalog-page page-narrow preview-page">
+      <PageBack fallbackTo="/" />
       <header className="catalog-head">
         <h1 className="catalog-title">Debrid 服务</h1>
       </header>

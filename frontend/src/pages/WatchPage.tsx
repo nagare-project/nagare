@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from '@tanstack/react-router'
 import { CatalogNotice } from '../components/catalog/CatalogStates'
-import { Icon } from '../components/ui/Icon'
+import { PageBack } from '../components/shell/PageBack'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
 import { useLibrary } from '../hooks/useLibrary'
 import { mono } from '../theme'
@@ -41,6 +41,7 @@ export function WatchPage() {
   if (library.state.phase === 'loading') {
     return (
       <main className="catalog-page watch-page">
+        <PageBack fallbackTo="/library" fallbackLabel="媒体库" />
         <h1 className="visually-hidden">浏览器内播放</h1>
         <p className="result result--dim" role="status">
           正在读取媒体库 …
@@ -51,6 +52,7 @@ export function WatchPage() {
   if (library.state.phase === 'error') {
     return (
       <main className="catalog-page watch-page">
+        <PageBack fallbackTo="/library" fallbackLabel="媒体库" />
         <h1 className="visually-hidden">浏览器内播放</h1>
         <CatalogNotice tone="error" title="读取媒体库失败">
           {library.state.message}
@@ -63,6 +65,7 @@ export function WatchPage() {
   if (found === null) {
     return (
       <main className="catalog-page watch-page">
+        <PageBack fallbackTo="/library" fallbackLabel="媒体库" />
         <h1 className="visually-hidden">浏览器内播放</h1>
         <CatalogNotice title="找不到这个文件" actions={<Link to="/library" className="btn">回到媒体库</Link>}>
           它可能已经被移走或改名（文件 id 挂在 名称+大小+修改时间 上）。重新扫描一次即可。
@@ -75,10 +78,7 @@ export function WatchPage() {
 
   return (
     <main className="catalog-page watch-page">
-      <Link to="/anime/$clusterKey" params={{ clusterKey }} className="page-back">
-        <Icon name="left" size={18} />
-        {title}
-      </Link>
+      <PageBack fallbackTo={`/anime/${encodeURIComponent(clusterKey)}`} fallbackLabel={title} />
       <header className="catalog-head">
         <div>
           <h1 className="catalog-title">浏览器内播放</h1>

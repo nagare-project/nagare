@@ -6,6 +6,7 @@ import { SearchForm } from '../components/search/SearchForm'
 import type { PlayControl } from '../components/search/ResultRow'
 import { useTorrentPlayback } from '../components/torrent/TorrentPlayContext'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
+import { PageBack } from '../components/shell/PageBack'
 import { useMagnetSearch } from '../hooks/useMagnetSearch'
 import type { SearchState } from '../hooks/useMagnetSearch'
 import { useSettings } from '../hooks/useSettings'
@@ -105,6 +106,7 @@ export function SearchPage() {
 
   return (
     <main className="catalog-page">
+      <PageBack fallbackTo="/" />
       <header className="catalog-head">
         <div>
           <h1 className="catalog-title">搜索</h1>
