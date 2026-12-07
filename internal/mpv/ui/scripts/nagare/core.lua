@@ -39,7 +39,7 @@ M.S = {
 	-- 嵌进 nagare 桌面窗口时由宿主设（见 embed.lua）
 	embedded = false, titlebar_inset = 0,
 	title = "", info = "", anime4k = "off", nav = {},
-	network = false, buffering = false, cache_speed = 0, ranges = {}, chapters = {},
+	network = false, buffering = false, seeking = false, seek_buffering = false, cache_speed = 0, ranges = {}, chapters = {},
 	tracks = {}, sid = false, aid = false, secondary_sid = false, secondary_visible = true, sub_visible = true,
 	elements = {}, hover_id = nil, pressed = nil, drag = nil, drag_time = nil, last_drag_seek = 0,
 	toast = nil, spin = 0, shown = false, flash_until = 0,

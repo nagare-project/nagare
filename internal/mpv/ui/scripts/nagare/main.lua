@@ -30,6 +30,7 @@ local add_element, element_at, find_element = core.add_element, core.element_at,
 local style = core.text_style
 
 local HIDE_AFTER = 2.0 -- 鼠标不动多少秒后收起
+local SEEK_BUFFER_DELAY = 0.2 -- 网络流跳转超过该时长才显示缓冲提示，避免命中缓存的瞬间跳转闪烁
 -- 控制条上的按钮（窗口按钮、音量、右边那一组）的点击区边长；大播放键、快退快进、上一集下一集更大
 local TOUCH = T.layout.touch_min
 local SPEEDS = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 }
@@ -364,6 +365,24 @@ local function draw_bottom(c)
 	end
 end
 
+local seek_buffer_timer
+
+local function is_buffering()
+	return S.buffering or S.seek_buffering
+end
+
+local function clear_seek_buffering()
+	local changed = S.seek_buffering
+	if seek_buffer_timer then
+		seek_buffer_timer:kill()
+		seek_buffer_timer = nil
+	end
+	S.seek_buffering = false
+	if changed then
+		request_render()
+	end
+end
+
 local function draw_buffering(c)
 	local s = scale()
 	local cx, cy = S.w / 2, S.h / 2 - 16 * s
@@ -446,7 +465,7 @@ local function render()
 		draw_top(c)
 		draw_bottom(c)
 	end
-	if S.buffering then
+	if is_buffering() then
 		draw_buffering(c)
 	end
 	draw_toast(c, visible)
@@ -492,7 +511,11 @@ local function on_mouse_down()
 			return
 		end
 		S.drag = "seek"
-		seekbar.drag(false)
+		if S.network then
+			seekbar.preview()
+		else
+			seekbar.drag(false)
+		end
 	elseif e.id == "volume" then
 		S.drag = "volume"
 		drag_volume()
@@ -511,6 +534,7 @@ local function on_mouse_up()
 	end
 	local was_drag = S.drag ~= nil
 	S.drag = nil
+	S.drag_time = nil
 	local pressed = S.pressed
 	S.pressed = nil
 	local e = element_at(S.mx, S.my)
@@ -627,14 +651,19 @@ observe("aid", "native", function(v) S.aid = v end)
 observe("secondary-sid", "native", function(v) S.secondary_sid = v end)
 observe("secondary-sub-visibility", "bool", function(v) S.secondary_visible = v ~= false end)
 observe("sub-visibility", "bool", function(v) S.sub_visible = v ~= false end)
-observe("demuxer-via-network", "bool", function(v) S.network = v or false end)
+observe("demuxer-via-network", "bool", function(v)
+	S.network = v or false
+	if not S.network then
+		clear_seek_buffering()
+	end
+end)
 observe("chapter-list", "native", function(v) S.chapters = v or {} end)
 
 -- 这两个一秒变好几次：只在界面露着、或正在缓冲（要显示速度）时才值得重绘
 local function observe_quiet(name, kind, fn)
 	mp.observe_property(name, kind, function(_, v)
 		fn(v)
-		if S.shown or S.buffering then
+		if S.shown or is_buffering() then
 			request_render()
 		end
 	end)
@@ -654,17 +683,36 @@ mp.observe_property("time-pos", "number", function(_, v)
 	last_second = sec
 end)
 
--- 键盘快进快退时露一下界面（拖进度条时界面本来就开着）
+-- 键盘快进快退时露一下界面（拖进度条时界面本来就开着）；网络流跳转耗时较长时延迟显示缓冲提示
 mp.observe_property("seeking", "bool", function(_, v)
-	if v and not S.drag then
-		S.flash_until = mp.get_time() + HIDE_AFTER
-		request_render()
+	local seeking = v or false
+	S.seeking = seeking
+	if seeking then
+		if not S.drag then
+			S.flash_until = mp.get_time() + HIDE_AFTER
+			request_render()
+		end
+		if S.network then
+			if not S.seek_buffering and not seek_buffer_timer then
+				seek_buffer_timer = mp.add_timeout(SEEK_BUFFER_DELAY, function()
+					seek_buffer_timer = nil
+					if S.seeking and S.network then
+						S.seek_buffering = true
+						request_render()
+					end
+				end)
+			end
+		else
+			clear_seek_buffering()
+		end
+	else
+		clear_seek_buffering()
 	end
 end)
 
 -- 缓冲转圈、「下一集」卡片的倒数圈、界面到点收起：都靠这一个定时器推
 mp.add_periodic_timer(0.05, function()
-	if S.buffering then
+	if is_buffering() then
 		S.spin = S.spin + 0.05 / T.duration.spin -- 圈数：每 T.duration.spin 秒转一整圈
 		request_render()
 	elseif upnext.animating() or S.shown ~= ui_visible() then
@@ -737,8 +785,16 @@ mp.register_script_message("toast", function(text, sub)
 end)
 mp.register_script_message("upnext", upnext.show)
 mp.register_script_message("upnext-clear", upnext.clear)
--- 同一个窗口里换到了别的文件：上一集的卡片一定过时了
-mp.register_event("start-file", function() upnext.clear() end)
+-- 同一个窗口里换到了别的文件：上一集的卡片与跳转缓冲状态都已过时
+mp.register_event("start-file", function()
+	S.seeking = false
+	clear_seek_buffering()
+	upnext.clear()
+end)
+mp.register_event("end-file", function()
+	S.seeking = false
+	clear_seek_buffering()
+end)
 
 mp.add_key_binding(nil, "menu", open_context_menu)
 mp.add_key_binding(nil, "toggle-danmaku", tracks.toggle_danmaku)

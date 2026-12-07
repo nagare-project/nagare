@@ -12,6 +12,8 @@ local S, T, MONO = core.S, core.T, core.MONO
 local style = core.text_style
 local M = {}
 
+local DRAG_SEEK_INTERVAL = 0.08
+
 local thumbfast = { width = 0, height = 0, disabled = true, available = false }
 local thumb_wanted, thumb_shown = false, false
 
@@ -131,17 +133,42 @@ function M.end_frame()
 	end
 end
 
--- 拖动中按光标位置跳转：拖的过程中只跳关键帧、限频，松手时精确跳
+function M.is_buffered(t)
+	if not t then
+		return false
+	end
+	for _, r in ipairs(S.ranges or {}) do
+		local a, b = r.start, r["end"]
+		if a and b and t >= a and t <= b then
+			return true
+		end
+	end
+	return false
+end
+
+function M.preview()
+	local t = M.time_at(S.mx)
+	if t then
+		S.drag_time = t
+	end
+end
+
+-- 拖动中按光标位置跳转：本地文件与网络流已缓存区按关键帧限频预览，网络流未缓存区只更新预览位置、松手时精确跳一次
 function M.drag(final)
 	local t = M.time_at(S.mx)
 	if not t then
 		return -- 片长还不知道（直播流、刚打开）：拖了也不知道该跳到哪
 	end
 	S.drag_time = t
-	local now = mp.get_time()
 	if final then
 		mp.commandv("seek", t, "absolute+exact")
-	elseif now - S.last_drag_seek > 0.08 then
+		return
+	end
+	if S.network and not M.is_buffered(t) then
+		return
+	end
+	local now = mp.get_time()
+	if now - S.last_drag_seek > DRAG_SEEK_INTERVAL then
 		S.last_drag_seek = now
 		mp.commandv("seek", t, "absolute+keyframes")
 	end
