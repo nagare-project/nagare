@@ -1,9 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -169,4 +173,80 @@ func TestSameOriginServerShutdownAbortsArtAndCompletesAPI(t *testing.T) {
 	assert.Equal(t, http.StatusOK, <-apiStatus, "同源降级退出时主服务慢 API 必须优雅完成")
 	assert.Equal(t, http.StatusNotFound, <-artDone, "在途封面下载应随退出取消快速返回 404")
 	assert.Less(t, elapsed, 800*time.Millisecond, "同源降级退出不得被挂起的封面拖满宽限期")
+}
+
+type staticErrOpener struct {
+	err error
+}
+
+func (s staticErrOpener) Open(context.Context, string) (artcache.File, error) {
+	return nil, s.err
+}
+
+func TestArtHandlerCacheControlAndErrCooldownSilencing(t *testing.T) {
+	art := NewRemoteArt("https://animego.example", 4)
+	art.SetPrefix("/art/cap")
+	addr := art.Register("https://s4.anilist.co/secret-path/poster.png")
+	path := strings.TrimPrefix(addr, "/art/cap")
+
+	captureLogs := func(t *testing.T, fn func()) string {
+		t.Helper()
+		var buf bytes.Buffer
+		prev := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(prev)
+		fn()
+		return buf.String()
+	}
+
+	t.Run("未匹配返回 404 且不设 Cache-Control", func(t *testing.T) {
+		h := NewArtHandler(nil, nil, art)
+		h.cache = staticErrOpener{err: errors.New("should not run")}
+		rec := httptest.NewRecorder()
+		logs := captureLogs(t, func() {
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/remote/unknown", nil))
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Empty(t, rec.Header().Get("Cache-Control"))
+		assert.Empty(t, logs)
+	})
+
+	t.Run("ErrCooldown 静默日志并设 60s 短缓存", func(t *testing.T) {
+		h := NewArtHandler(nil, nil, art)
+		h.cache = staticErrOpener{err: artcache.ErrCooldown}
+		rec := httptest.NewRecorder()
+		logs := captureLogs(t, func() {
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, "private, max-age=60", rec.Header().Get("Cache-Control"))
+		assert.Empty(t, logs, "ErrCooldown 不得刷日志")
+	})
+
+	t.Run("普通上游失败记录脱敏日志并设 60s 短缓存", func(t *testing.T) {
+		h := NewArtHandler(nil, nil, art)
+		h.cache = staticErrOpener{err: &url.Error{Op: "Get", URL: "https://s4.anilist.co/secret-path/poster.png", Err: errors.New("i/o timeout")}}
+		rec := httptest.NewRecorder()
+		logs := captureLogs(t, func() {
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, "private, max-age=60", rec.Header().Get("Cache-Control"))
+		assert.Contains(t, logs, "art: 取封面失败")
+		assert.NotContains(t, logs, "secret-path", "日志不得包含上游 URL")
+	})
+
+	t.Run("请求取消静默且不设 Cache-Control", func(t *testing.T) {
+		h := NewArtHandler(nil, nil, art)
+		h.cache = staticErrOpener{err: context.Canceled}
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := httptest.NewRecorder()
+		logs := captureLogs(t, func() {
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil).WithContext(reqCtx))
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Empty(t, rec.Header().Get("Cache-Control"))
+		assert.Empty(t, logs)
+	})
 }

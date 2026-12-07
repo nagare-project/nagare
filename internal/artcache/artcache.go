@@ -28,25 +28,65 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	// maxImageBytes 是单张图的落盘上限。封面通常 50–300KB，8MB 已经极宽松。
 	maxImageBytes = 8 << 20
-	// fetchTimeout 是一次下载的整体超时。
-	fetchTimeout = 20 * time.Second
+	// fetchTimeout 是单次封面抓取（含镜像与回退）的整体超时预算。
+	fetchTimeout = 10 * time.Second
+	// dialTimeout 是 TCP 建连超时。
+	dialTimeout = 4 * time.Second
+	// tlsHandshakeTimeout 是 TLS 握手超时。
+	tlsHandshakeTimeout = 5 * time.Second
+	// responseHeaderTimeout 是等待上游响应头的超时。
+	responseHeaderTimeout = 5 * time.Second
+	// mirrorAttemptTimeout 是 AniList 镜像首跳的尝试上限（与原站回退共享 fetchTimeout 总预算）。
+	mirrorAttemptTimeout = 4 * time.Second
+	// maxConcurrentFetches 是封面缓存出站下载的有界并发数。
+	maxConcurrentFetches = 6
 )
+
+type fetchErrorKind int
+
+const (
+	fetchErrCanceled fetchErrorKind = iota
+	fetchErrTransient
+	fetchErrNotFound
+	fetchErrClientOther
+)
+
+type flight struct {
+	done chan struct{}
+	path string
+	err  error
+
+	waiters   int
+	finished  bool
+	abandoned atomic.Bool
+	cancel    context.CancelFunc
+}
 
 // Cache 是封面图的磁盘缓存。零值不可用，用 New 构造。
 type Cache struct {
 	dir string
 	hc  *http.Client
 
+	fetchTimeout  time.Duration
+	mirrorTimeout time.Duration
+	fetchSem      chan struct{}
+	backoff       *backoffState
+
 	// inflight 让同一张图的并发请求只下载一次：媒体库一屏会同时请求
 	// 十几张图，其中同一部番的多个条目共用一个 URL。
-	mu       sync.Mutex
-	inflight map[string]chan struct{}
+	// 同时保存 shutdownCtx、镜像前缀与测试可替换的 anilistPrefix。
+	mu            sync.Mutex
+	inflight      map[string]*flight
+	shutdownCtx   context.Context
+	mirrorBase    string
+	anilistPrefix string
 
 	// 海报取色（tone.go）：内存里的结果、排队中的封面、同时解码一张的信号量。
 	// toneWG 让测试能等后台取色做完再收拾临时目录。
@@ -85,39 +125,81 @@ func New(dir string) (*Cache, error) {
 	c := &Cache{
 		dir: dir,
 		hc: &http.Client{
-			Timeout: fetchTimeout,
-			// 跟随重定向，但每一跳都要重新过 https 这一关。
-			//
-			// 一开始这里是「一律不跟随」，那条定过头了：图床走 CDN 是常态
-			//（实测 302 到边缘节点），不跟随等于所有封面静默失败。
-			// 跟随是安全的，因为真正拦内网的是 guardedDial —— 它在
-			// 【每一次拨号】上生效，重定向后的那一跳同样过闸。
-			// 这里只补 guardedDial 看不见的那一半：协议降级到明文。
+			// 单次请求与镜像+回退总预算统一由每次下载的 context 截止时间控制。
 			CheckRedirect: checkRedirect,
 			// 连接池放大：发现页一屏要拉几十张封面，默认每主机 2 条空闲连接会让它们排队重连；
 			// 图床支持 h2 时多路复用。拨号仍然走 guardedDial（拦内网），所以这里必须显式开 h2。
 			Transport: &http.Transport{
-				DialContext:         dialContext,
-				ForceAttemptHTTP2:   true,
-				MaxIdleConns:        64,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     90 * time.Second,
+				DialContext:           dialContext,
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   tlsHandshakeTimeout,
+				ResponseHeaderTimeout: responseHeaderTimeout,
 			},
 		},
-		inflight:    map[string]chan struct{}{},
-		toneMemo:    map[string]toneResult{},
-		tonePending: map[string]bool{},
-		toneSem:     make(chan struct{}, 1),
-		now:         time.Now,
-		idx:         coverIndex{entries: map[string]coverEntry{}, inUse: map[string]int{}},
-		maxBytes:    MaxBytes,
-		maxEntries:  maxCacheEntries,
-		evictCh:     make(chan struct{}, 1),
+		fetchTimeout:  fetchTimeout,
+		mirrorTimeout: mirrorAttemptTimeout,
+		fetchSem:      make(chan struct{}, maxConcurrentFetches),
+		backoff:       newBackoffState(),
+		inflight:      map[string]*flight{},
+		anilistPrefix: defaultAnilistPrefix,
+		toneMemo:      map[string]toneResult{},
+		tonePending:   map[string]bool{},
+		toneSem:       make(chan struct{}, 1),
+		now:           time.Now,
+		idx:           coverIndex{entries: map[string]coverEntry{}, inUse: map[string]int{}},
+		maxBytes:      MaxBytes,
+		maxEntries:    maxCacheEntries,
+		evictCh:       make(chan struct{}, 1),
 	}
 	if err := c.loadIndex(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// SetShutdownContext 绑定进程退出取消上下文：退出时立即取消所有在途单飞下载。
+func (c *Cache) SetShutdownContext(ctx context.Context) {
+	c.mu.Lock()
+	c.shutdownCtx = ctx
+	c.mu.Unlock()
+}
+
+// SetAnilistMirror 配置 AniList 封面镜像前缀（仅接受 https URL，非法或空串则关闭镜像）。
+// 仅改变出站拉取地址，磁盘缓存键始终保持原始 URL。
+func (c *Cache) SetAnilistMirror(baseURL string) {
+	normalized, ok := validateAnilistMirrorBase(baseURL)
+	c.mu.Lock()
+	if ok {
+		c.mirrorBase = normalized
+	} else {
+		c.mirrorBase = ""
+	}
+	c.mu.Unlock()
+}
+
+func (c *Cache) lifecycleCtx() context.Context {
+	c.mu.Lock()
+	ctx := c.shutdownCtx
+	c.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (c *Cache) mirrorURLFor(rawURL string) string {
+	c.mu.Lock()
+	mirrorBase := c.mirrorBase
+	anilistPrefix := c.anilistPrefix
+	c.mu.Unlock()
+	mirrorURL, ok := rewriteAnilistMirror(rawURL, anilistPrefix, mirrorBase)
+	if !ok {
+		return ""
+	}
+	return mirrorURL
 }
 
 // Path 返回某个 URL 的缓存文件路径（不保证存在）。
@@ -157,7 +239,7 @@ func (c *Cache) openUnvalidated(ctx context.Context, rawURL string) (File, error
 	return nil, fmt.Errorf("打开封面: %w", err)
 }
 
-// getUnvalidated 是 Open 的前一半去掉入口校验：命中缓存 / 合并并发 / 下载，返回缓存文件路径。
+// getUnvalidated 是 Open 的前一半去掉入口校验：命中缓存 / 负缓存 / 合并并发 / 下载，返回缓存文件路径。
 // 拆出来是为了让并发合并这条路径可测 —— httptest 起的是 http://，
 // 过不了 validateURL 的 https 门槛。生产路径只经 Open，不直接调它。
 func (c *Cache) getUnvalidated(ctx context.Context, rawURL string) (string, error) {
@@ -165,45 +247,202 @@ func (c *Cache) getUnvalidated(ctx context.Context, rawURL string) (string, erro
 	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
 		return path, nil
 	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if !c.backoff.checkURL(rawURL, c.now()) {
+		return "", ErrCooldown
+	}
 
-	// 同一张图只下一次：后到的请求等前一个下完，再走上面的命中分支。
+	// 同一张图只下一次：单飞下载绑定 cache 生命周期 + fetchTimeout，并按等待者引用计数取消，
+	// 避免首个 leader 提前切页取消时误伤仍在等待的 follower。
 	c.mu.Lock()
-	if ch, busy := c.inflight[rawURL]; busy {
+	fl, busy := c.inflight[rawURL]
+	if busy {
+		fl.waiters++
 		c.mu.Unlock()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return "", ctx.Err()
+	} else {
+		baseCtx := c.shutdownCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
 		}
-		if st, err := os.Stat(path); err == nil && st.Size() > 0 {
-			return path, nil
+		flightCtx, flightCancel := context.WithTimeout(baseCtx, c.fetchTimeout)
+		fl = &flight{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  flightCancel,
 		}
-		return "", errors.New("封面下载失败")
-	}
-	done := make(chan struct{})
-	c.inflight[rawURL] = done
-	c.mu.Unlock()
-
-	defer func() {
-		c.mu.Lock()
-		delete(c.inflight, rawURL)
+		c.inflight[rawURL] = fl
 		c.mu.Unlock()
-		close(done)
-	}()
 
-	if err := c.download(ctx, rawURL, path); err != nil {
-		return "", err
+		go c.runFlight(flightCtx, fl, rawURL, path)
 	}
-	// 新封面落盘就排队取色：等下一次拼目录响应时，颜色多半已经算好了
-	c.scheduleTone(path)
-	return path, nil
+
+	select {
+	case <-fl.done:
+		return fl.path, fl.err
+	case <-ctx.Done():
+		c.leaveFlight(rawURL, fl)
+		return "", ctx.Err()
+	}
 }
 
-// download 取回一张图并原子落盘。
+func (c *Cache) leaveFlight(rawURL string, fl *flight) {
+	c.mu.Lock()
+	fl.waiters--
+	shouldCancel := !fl.finished && fl.waiters == 0
+	if shouldCancel {
+		fl.abandoned.Store(true)
+		if c.inflight[rawURL] == fl {
+			delete(c.inflight, rawURL)
+		}
+	}
+	cancel := fl.cancel
+	c.mu.Unlock()
+	if shouldCancel && cancel != nil {
+		cancel()
+	}
+}
+
+func (c *Cache) runFlight(flightCtx context.Context, fl *flight, rawURL, dest string) {
+	err := c.fetch(flightCtx, fl, rawURL, dest)
+	if err == nil {
+		fl.path = dest
+		// 新封面落盘就排队取色：等下一次拼目录响应时，颜色多半已经算好了
+		c.scheduleTone(dest)
+	} else {
+		fl.err = err
+	}
+
+	c.mu.Lock()
+	fl.finished = true
+	if c.inflight[rawURL] == fl {
+		delete(c.inflight, rawURL)
+	}
+	cancel := fl.cancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	close(fl.done)
+}
+
+func (c *Cache) isFlightCanceled(fl *flight) bool {
+	if fl != nil && fl.abandoned.Load() {
+		return true
+	}
+	return c.lifecycleCtx().Err() != nil
+}
+
+func (c *Cache) acquireSem(ctx context.Context) error {
+	select {
+	case c.fetchSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Cache) releaseSem() {
+	<-c.fetchSem
+}
+
+// fetch 按「镜像优先 → 原站回退」执行单飞下载，两者共享 flightCtx 的 fetchTimeout 总预算。
+func (c *Cache) fetch(flightCtx context.Context, fl *flight, rawURL, dest string) error {
+	if mirrorURL := c.mirrorURLFor(rawURL); mirrorURL != "" {
+		mirrorHost := hostKey(mirrorURL)
+		if allowed, isProbe := c.backoff.allowHost(mirrorHost, c.now()); allowed {
+			if err := c.acquireSem(flightCtx); err != nil {
+				c.backoff.finishHost(mirrorHost, isProbe, hostOutcomeCanceled, c.now())
+				return err
+			}
+			mirrorCtx, cancelMirror := context.WithTimeout(flightCtx, c.mirrorTimeout)
+			kind, err := c.downloadOnce(mirrorCtx, fl, mirrorURL, dest)
+			cancelMirror()
+			c.releaseSem()
+
+			if err == nil {
+				c.backoff.finishHost(mirrorHost, isProbe, hostOutcomeSuccess, c.now())
+				c.backoff.recordURLSuccess(rawURL)
+				return nil
+			}
+			switch kind {
+			case fetchErrCanceled:
+				c.backoff.finishHost(mirrorHost, isProbe, hostOutcomeCanceled, c.now())
+				return err
+			case fetchErrNotFound, fetchErrClientOther:
+				// 镜像 404（非白名单）不污染镜像主机熔断，也不记录原 URL 负缓存，直接回退原站。
+				c.backoff.finishHost(mirrorHost, isProbe, hostOutcomeClientError, c.now())
+			case fetchErrTransient:
+				c.backoff.finishHost(mirrorHost, isProbe, hostOutcomeFailure, c.now())
+			}
+			// 若共享总预算已经耗尽（或期间退出），不再发第二跳回退。
+			if flightCtx.Err() != nil {
+				if c.isFlightCanceled(fl) {
+					return flightCtx.Err()
+				}
+				c.backoff.recordURLFailure(rawURL, false, c.now())
+				return err
+			}
+		}
+	}
+
+	if flightCtx.Err() != nil {
+		if c.isFlightCanceled(fl) {
+			return flightCtx.Err()
+		}
+		c.backoff.recordURLFailure(rawURL, false, c.now())
+		return flightCtx.Err()
+	}
+
+	originHost := hostKey(rawURL)
+	allowed, isProbe := c.backoff.allowHost(originHost, c.now())
+	if !allowed {
+		return ErrCooldown
+	}
+	if err := c.acquireSem(flightCtx); err != nil {
+		c.backoff.finishHost(originHost, isProbe, hostOutcomeCanceled, c.now())
+		return err
+	}
+	kind, err := c.downloadOnce(flightCtx, fl, rawURL, dest)
+	c.releaseSem()
+	if err == nil {
+		c.backoff.finishHost(originHost, isProbe, hostOutcomeSuccess, c.now())
+		c.backoff.recordURLSuccess(rawURL)
+		return nil
+	}
+	switch kind {
+	case fetchErrCanceled:
+		c.backoff.finishHost(originHost, isProbe, hostOutcomeCanceled, c.now())
+	case fetchErrNotFound:
+		c.backoff.finishHost(originHost, isProbe, hostOutcomeClientError, c.now())
+		c.backoff.recordURLFailure(rawURL, true, c.now())
+	case fetchErrClientOther:
+		c.backoff.finishHost(originHost, isProbe, hostOutcomeClientError, c.now())
+		c.backoff.recordURLFailure(rawURL, false, c.now())
+	case fetchErrTransient:
+		c.backoff.finishHost(originHost, isProbe, hostOutcomeFailure, c.now())
+		c.backoff.recordURLFailure(rawURL, false, c.now())
+	}
+	return err
+}
+
+// download 取回一张图并原子落盘（供单元测试直测单跳下载逻辑）。
 func (c *Cache) download(ctx context.Context, rawURL, dest string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.fetchTimeout)
+		defer cancel()
+	}
+	_, err := c.downloadOnce(ctx, nil, rawURL, dest)
+	return err
+}
+
+// downloadOnce 执行单次 HTTP 下载并按错误类别返回结果供负缓存与熔断器决策。
+func (c *Cache) downloadOnce(ctx context.Context, fl *flight, targetURL, dest string) (fetchErrorKind, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return fmt.Errorf("构造封面请求: %w", err)
+		return fetchErrClientOther, fmt.Errorf("构造封面请求: %w", err)
 	}
 	// 优先要 JPEG / PNG：取色只用标准库的解码器，图床按 Accept 换成 WebP 就取不到颜色了。
 	// 其他格式仍然收（界面照样能显示），只是没有海报色。
@@ -211,21 +450,32 @@ func (c *Cache) download(ctx context.Context, rawURL, dest string) error {
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("下载封面: %w", err)
+		if c.isFlightCanceled(fl) || errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
+			return fetchErrCanceled, fmt.Errorf("下载封面: %w", err)
+		}
+		return fetchErrTransient, fmt.Errorf("下载封面: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载封面: HTTP %d", resp.StatusCode)
+		statusErr := fmt.Errorf("下载封面: HTTP %d", resp.StatusCode)
+		switch {
+		case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
+			return fetchErrNotFound, statusErr
+		case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+			return fetchErrTransient, statusErr
+		default:
+			return fetchErrClientOther, statusErr
+		}
 	}
 	// 只收图片：否则一个被改过的响应就能让我们把 HTML/JS 当图片缓存下来，
 	// 再由本机同源地址吐回给页面。
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/") {
-		return fmt.Errorf("封面响应不是图片：%q", ct)
+		return fetchErrClientOther, fmt.Errorf("封面响应不是图片：%q", ct)
 	}
 
 	tmp, err := os.CreateTemp(c.dir, dlTempPrefix+"*")
 	if err != nil {
-		return fmt.Errorf("创建封面临时文件: %w", err)
+		return fetchErrTransient, fmt.Errorf("创建封面临时文件: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // 成功路径上已经 Rename 走了，这里是失败清理
@@ -233,25 +483,28 @@ func (c *Cache) download(ctx context.Context, rawURL, dest string) error {
 	n, err := io.Copy(tmp, io.LimitReader(resp.Body, maxImageBytes+1))
 	closeErr := tmp.Close()
 	if err != nil {
-		return fmt.Errorf("写入封面: %w", err)
+		if c.isFlightCanceled(fl) || errors.Is(err, context.Canceled) && ctx.Err() == context.Canceled {
+			return fetchErrCanceled, fmt.Errorf("写入封面: %w", err)
+		}
+		return fetchErrTransient, fmt.Errorf("写入封面: %w", err)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("写入封面: %w", closeErr)
+		return fetchErrTransient, fmt.Errorf("写入封面: %w", closeErr)
 	}
 	if n > maxImageBytes {
-		return fmt.Errorf("封面超过 %d MB 上限", maxImageBytes>>20)
+		return fetchErrClientOther, fmt.Errorf("封面超过 %d MB 上限", maxImageBytes>>20)
 	}
 	if n == 0 {
-		return errors.New("封面响应为空")
+		return fetchErrClientOther, errors.New("封面响应为空")
 	}
 	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return fmt.Errorf("设置封面权限: %w", err)
+		return fetchErrTransient, fmt.Errorf("设置封面权限: %w", err)
 	}
 	// 改名与记账在同一把锁里（见 index.go 的 coverIndex），超限时通知后台淘汰
 	if err := c.commitFile(tmpName, dest, n); err != nil {
-		return fmt.Errorf("落盘封面: %w", err)
+		return fetchErrTransient, fmt.Errorf("落盘封面: %w", err)
 	}
-	return nil
+	return fetchErrTransient, nil
 }
 
 // maxRedirects 是允许的最大跳数。CDN 一般一跳，5 已经很宽松；
@@ -307,7 +560,7 @@ func guardedDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	var d net.Dialer
+	d := net.Dialer{Timeout: dialTimeout}
 	for _, ip := range ips {
 		if isPrivate(ip.IP) {
 			continue

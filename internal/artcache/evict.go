@@ -273,9 +273,10 @@ func (c *Cache) removeCover(name string, expectUsed int64) (int64, removeResult,
 	return e.size, removeDone, nil
 }
 
-// Clear 清空封面缓存：删掉全部封面与取色结果。正在被 /art 读的那几张这一次留着，skipped 是它们
-// 与删不掉的张数（界面据此提示「稍后再清一次」）。返回清完之后的占用。
+// Clear 清空封面缓存：删掉全部封面与取色结果，并重置失败冷却与主机熔断记录。
+// 正在被 /art 读的那几张这一次留着，skipped 是它们与删不掉的张数（界面据此提示「稍后再清一次」）。
 func (c *Cache) Clear() (u Usage, skipped int) {
+	c.backoff.clear()
 	c.idx.mu.Lock()
 	names := make([]string, 0, len(c.idx.entries))
 	for name := range c.idx.entries {

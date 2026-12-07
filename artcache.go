@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nagare-project/nagare/internal/animego"
 	"github.com/nagare-project/nagare/internal/api"
 	"github.com/nagare-project/nagare/internal/artcache"
 	"github.com/nagare-project/nagare/internal/httpserver"
@@ -67,6 +68,8 @@ func setupArtCache(
 		return nil, done
 	}
 
+	art.SetShutdownContext(ctx)
+	art.SetAnilistMirror(strings.TrimRight(animego.DefaultBaseURL, "/") + "/img/anilist/")
 	artHandler := api.NewArtHandler(svc.store, art, apiHandler.RemoteArtwork()).WithShutdownContext(ctx)
 	// 主服务始终保留 /art/* 路由，既承载降级同源模式也保持向后兼容。
 	srv.SetArtHandler(artHandler)

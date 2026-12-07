@@ -94,10 +94,15 @@ func (h *ArtHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Open 而不是 Get + os.Open：文件在转发完（Close）之前不会被后台淘汰或清空删掉
 	f, err := h.cache.Open(openCtx, source)
 	if err != nil {
-		// 不记录 URL：请求 URL 与上游地址都不进日志（见 middleware.go 的约束），
-		// 这里只说哪个 fileId 失败了。
-		if openCtx.Err() == nil || !errors.Is(err, openCtx.Err()) {
-			log.Printf("art: 取封面失败（%q）：%v", fileID, withoutURL(err))
+		canceled := openCtx.Err() != nil && errors.Is(err, openCtx.Err())
+		if !canceled {
+			// 非取消的上游失败或冷却期：短缓存 60s，避免浏览器切页反复打同一个坏图。
+			w.Header().Set("Cache-Control", "private, max-age=60")
+			if !errors.Is(err, artcache.ErrCooldown) {
+				// 不记录 URL：请求 URL 与上游地址都不进日志（见 middleware.go 的约束），
+				// 这里只说哪个 fileId 失败了。
+				log.Printf("art: 取封面失败（%q）：%v", fileID, withoutURL(err))
+			}
 		}
 		http.NotFound(w, r)
 		return
