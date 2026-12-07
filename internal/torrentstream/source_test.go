@@ -106,6 +106,27 @@ func TestSourceWithMatchHintsReturnsCopy(t *testing.T) {
 	assert.Equal(t, src.Item(), hinted.Item())
 }
 
+func TestSourceSubPathsCopyAndWithMatchHints(t *testing.T) {
+	src := newDetachedSource(t, "http://127.0.0.1:8590/stream/deadbeef")
+	assert.Nil(t, src.SubPaths(), "无外挂字幕时返回 nil")
+
+	subs := []string{"/cache/nagare-subs/abc-3/ep01.sc.ass", "/cache/nagare-subs/abc-3/ep01.tc.ass"}
+	withSubs := src.sess.newSource(subs...)
+	subs[0] = "/mutated"
+
+	got := withSubs.SubPaths()
+	require.Equal(t, []string{"/cache/nagare-subs/abc-3/ep01.sc.ass", "/cache/nagare-subs/abc-3/ep01.tc.ass"}, got)
+	got[1] = "/also-mutated"
+	assert.Equal(t, "/cache/nagare-subs/abc-3/ep01.tc.ass", withSubs.SubPaths()[1], "SubPaths 必须返回副本")
+
+	hinted := withSubs.WithMatchHints(154587, []string{"Frieren"})
+	assert.Equal(t, withSubs.SubPaths(), hinted.SubPaths(), "WithMatchHints 必须保留外挂字幕路径")
+	hintedGot := hinted.SubPaths()
+	hintedGot[0] = "/changed"
+	assert.Equal(t, "/cache/nagare-subs/abc-3/ep01.sc.ass", withSubs.SubPaths()[0])
+	assert.Equal(t, "/cache/nagare-subs/abc-3/ep01.sc.ass", hinted.SubPaths()[0])
+}
+
 func TestSourceProbeFailsWhenSessionGone(t *testing.T) {
 	src := newDetachedSource(t, "http://127.0.0.1:8590/stream/deadbeef")
 	err := src.Probe(context.Background())

@@ -66,7 +66,8 @@ func TestPriorityManagerReopenRedrawsAtLatestPosition(t *testing.T) {
 	pm.reopen()
 
 	require.Greater(t, len(rec.calls), written, "重新启用要把窗口写回去")
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[9], "按停用期间的最新位置画（10MB 回退 1MB）")
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[10], "按停用期间的最新位置（10MB）画 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[9], "字幕回退片（10MB-1MB）为 Next")
 	assert.Equal(t, torrent.PiecePriorityNone, rec.state[0], "旧位置的窗口不回来")
 	assert.Equal(t, torrent.PiecePriorityNone, rec.state[85], "停用期间注销的 reader 不留窗口")
 
@@ -79,10 +80,10 @@ func TestPriorityManagerReopenRedrawsAtLatestPosition(t *testing.T) {
 		idxs = append(idxs, c.idx)
 	}
 	assert.True(t, sort.IntsAreSorted(idxs))
-	assert.Contains(t, idxs, 9)
+	assert.Contains(t, idxs, 10)
 	pm.reopen()
 	pm.reopen() // 重复调用无副作用
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[9])
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[10])
 }
 
 // readerCount 在锁内数管理器上登记着的 reader。
@@ -114,9 +115,11 @@ func TestPriorityManagerTracksReadersAddedAfterClose(t *testing.T) {
 	pm.mu.Unlock()
 
 	pm.reopen()
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[29], "按停用后才登记的 reader 的最新位置画（30MB 回退 1MB）")
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[30], "按停用后才登记的 reader 的最新位置（30MB）画 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[29], "字幕回退片（30MB-1MB）为 Next")
 	assert.Equal(t, torrent.PiecePriorityNext, rec.state[40])
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[3], "有上界的 reader 也照常画")
+	assert.Equal(t, torrent.PiecePriorityNow, rec.state[4], "有上界的 reader 按当前位置（4MB）画 Now 单片")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[3], "有上界 reader 的字幕回退片为 Next")
 	assert.NotContains(t, rec.state, 20, "登记时的旧位置（10MB 之后的 Next 档）不留窗口")
 }
 

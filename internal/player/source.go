@@ -26,6 +26,46 @@ type MediaSource interface {
 	Hash16M(ctx context.Context) (string, error)
 }
 
+// SidecarSubtitled 是自带外挂对白字幕的媒体来源（磁力种子内配对的简/繁外挂字幕）。
+// 顺序即优先级：第一条默认作为主外挂字幕选中，其余一并挂载供菜单切换。
+type SidecarSubtitled interface {
+	SubPaths() []string
+}
+
+// sidecarSubPaths 汇总本次播放要挂载的外挂对白字幕：显式传入的路径在前，
+// 媒体源自带（SidecarSubtitled）的在后；去空、去重并保持顺序。
+// 返回第一条（主外挂字幕）与其余路径（无额外路径时 extra 为 nil）。
+func sidecarSubPaths(src MediaSource, explicit string, more ...string) (first string, extra []string) {
+	seen := make(map[string]struct{}, 1+len(more))
+	var subs []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		subs = append(subs, p)
+	}
+	add(explicit)
+	for _, p := range more {
+		add(p)
+	}
+	if ss, ok := src.(SidecarSubtitled); ok {
+		for _, p := range ss.SubPaths() {
+			add(p)
+		}
+	}
+	if len(subs) == 0 {
+		return "", nil
+	}
+	if len(subs) == 1 {
+		return subs[0], nil
+	}
+	return subs[0], subs[1:]
+}
+
 // localFileSource 是本地文件实现。它不持有任何可变状态，构造后只读。
 type localFileSource struct{ item library.Item }
 

@@ -232,7 +232,12 @@ func (m *Manager) commitSwitch(w *windowLoop, res prepResult) {
 	pb.setEpisode(sess)
 	w.loop.stop()
 	w.loop = newEpisodeLoop(sess)
-	w.loop.fenced, w.loop.sidecar = true, res.opened.SubPath
+	firstSub, extraSubs := sidecarSubPaths(src, res.opened.SubPath, res.opened.ExtraSubPaths...)
+	var sidecars []string
+	if firstSub != "" {
+		sidecars = append([]string{firstSub}, extraSubs...)
+	}
+	w.loop.fenced, w.loop.sidecars = true, sidecars
 	w.nav.phase = switchFenced
 	m.clearCard(w)
 	m.startResolve(sess)
@@ -250,16 +255,32 @@ func (m *Manager) liftFence(w *windowLoop) {
 	}
 }
 
-// addSidecar 给换过来的这一集挂上配对的外挂对白字幕并选中它（开播那一集走 --sub-file，不经过这里）。
-// 挂不上不影响播放：对白退回内嵌字幕，说一声。
+// addSidecar 给换过来的这一集挂上配对的外挂对白字幕（开播那一集走 --sub-file，不经过这里）：
+// 第一条用 select 选中作主轨，其余用 auto 挂载供字幕菜单切换。
+// 挂不上不影响播放：对白退回内嵌字幕或其余已挂上的外挂字幕，全部失败时说一声。
 func (m *Manager) addSidecar(loop *episodeLoop) {
-	path := loop.sidecar
-	if path == "" {
+	paths := loop.sidecars
+	if len(paths) == 0 {
 		return
 	}
-	loop.sidecar = ""
-	if _, err := loop.sess.player.Command("sub-add", path, "select"); err != nil {
-		log.Printf("player: 这一集的外挂字幕没挂上：%v", err)
+	loop.sidecars = nil
+	selected := false
+	var firstErr error
+	for _, path := range paths {
+		flag := "auto"
+		if !selected {
+			flag = "select"
+		}
+		if _, err := loop.sess.player.Command("sub-add", path, flag); err != nil {
+			log.Printf("player: 这一集的外挂字幕没挂上（%s）：%v", path, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		selected = true
+	}
+	if !selected && firstErr != nil {
 		m.uiToast(loop.sess, "这一集的外挂字幕没能加载", "照常播放，可以在字幕菜单里换一条")
 	}
 }

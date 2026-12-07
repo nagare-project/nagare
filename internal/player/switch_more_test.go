@@ -191,6 +191,47 @@ func TestSwitchSidecarSubtitleBeforeDanmaku(t *testing.T) {
 	assert.Equal(t, 1, count(h.fake, "sub-add", "/subs/ep2.ass"))
 }
 
+// 换过来的这一集是 SidecarSubtitled 源（带简+繁两条外挂字幕）：第一条用 select，第二条用 auto，
+// 两者都在 loadfile 之后、弹幕 sub-add 之前挂上，编排把弹幕放 secondary-sid。
+func TestSwitchSidecarSubtitledSourceMountsMultipleBeforeDanmaku(t *testing.T) {
+	h := newNavHarness(t, newNavClient(), 2)
+	h.fake.SetProp("track-list", []map[string]any{
+		{"id": 1, "type": "sub", "title": "SC", "external": true},
+		{"id": 2, "type": "sub", "title": "TC", "external": true},
+		{"id": 3, "type": "sub", "title": danmakuTrackTitle, "external": true},
+	})
+	ep2ID := h.eps[1].FileID
+	h.nav.wrap = func(it library.Item) MediaSource {
+		base := NewLocalSource(it)
+		if it.FileID == ep2ID {
+			return subtitledSource{MediaSource: base, subs: []string{"/subs/ep2.sc.ass", "/subs/ep2.tc.ass"}}
+		}
+		return base
+	}
+	replyLoadfile(h.fake, switchEvents()...)
+	_, pb := h.startPlaying(t, 0)
+	h.awaitDanmakuOK(t, h.eps[0].FileID)
+
+	uiMessage(t, h.fake, "next")
+	h.awaitDanmakuOK(t, ep2ID)
+	ass := pb.episode().assTarget
+	eventually(t, func() bool { return count(h.fake, "sub-add", ass) == 1 }, "第二集的弹幕轨要挂上")
+
+	loadIdx := indexOfCommand(h.fake, "loadfile")
+	scIdx := indexOfCommand(h.fake, "sub-add", "/subs/ep2.sc.ass", "select")
+	tcIdx := indexOfCommand(h.fake, "sub-add", "/subs/ep2.tc.ass", "auto")
+	dmIdx := indexOfCommand(h.fake, "sub-add", ass)
+
+	require.GreaterOrEqual(t, scIdx, 0, "第一条外挂字幕应用 select 挂载")
+	require.GreaterOrEqual(t, tcIdx, 0, "第二条外挂字幕应用 auto 挂载")
+	assert.Greater(t, scIdx, loadIdx, "外挂字幕要在 loadfile 之后")
+	assert.Less(t, scIdx, tcIdx, "第一条外挂字幕要在第二条之前")
+	assert.Less(t, tcIdx, dmIdx, "两条外挂对白字幕都要在弹幕轨之前挂")
+	eventually(t, func() bool {
+		return count(h.fake, "set_property", "secondary-sid", float64(3)) >= 2
+	}, "切集后弹幕仍应挂在 secondary-sid")
+}
+
 // ⏮：换到上一集，续播位置按那一集的进度来。
 func TestSwitchPrev(t *testing.T) {
 	h := newNavHarness(t, nil, 3)

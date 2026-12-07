@@ -8,7 +8,9 @@ package torrentstream
 import (
 	"context"
 	"io"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +28,7 @@ const (
 // streamTarget 是流处理器对「当前可服务的媒体」的全部需求。
 type streamTarget struct {
 	name string
+	size int64
 	open func(ctx context.Context, startAt int64) (io.ReadSeekCloser, error)
 	// openHead 开一个只读文件头 n 字节的 reader（弹幕哈希用）：它的优先级窗口与预读
 	// 都不越过 n，续播时不会拿 16MB 之后用不上的字节去和 mpv 的读位置抢带宽。
@@ -58,17 +61,82 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	// 按 Range 起点开 reader：优先级窗口在 ServeContent 解析请求之前就挪到
 	// 请求区间，分片请求早一步发出去。
-	body, err := target.open(r.Context(), rangeStart(r.Header.Get("Range")))
+	body, err := target.open(r.Context(), rangeStart(r.Header.Get("Range"), target.size))
 	if err != nil {
 		streamNotFound(w)
 		return
 	}
 	defer body.Close()
 
+	// 显式指定 Content-Type，防止 http.ServeContent 在缺少系统 MIME 映射时
+	// 回跳偏移 0 读 512 字节嗅探，污染 trackedReader 上报的读位置。
+	w.Header().Set("Content-Type", streamContentType(target.name))
+
 	// 206 / Range / 断点续传全部交给标准库，自己绝不解析 Range 语义。
+	// 用 flushHeaderWriter 保证 WriteHeader 后立刻把响应头刷给客户端，避免在
+	// io.CopyN -> body.Read() 阻塞期间卡住 FFmpeg 的 http_seek_internal（不收 206 头不关旧连接）。
 	// modtime 传零值：种子内容不可变，没有条件请求可谈。
 	// mpv 退出导致的读中断由 r.Context() 收敛，不是错误，不记日志。
-	http.ServeContent(w, r, target.name, time.Time{}, body)
+	http.ServeContent(&flushHeaderWriter{ResponseWriter: w}, r, target.name, time.Time{}, body)
+}
+
+// flushHeaderWriter 在 WriteHeader 后立刻把响应头 flush 出去，同时保持 Unwrap 与 Flusher 兼容。
+type flushHeaderWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *flushHeaderWriter) WriteHeader(code int) {
+	if code >= 100 && code <= 199 {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+	w.Flush()
+}
+
+func (w *flushHeaderWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *flushHeaderWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *flushHeaderWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+var fallbackMediaTypes = map[string]string{
+	".mkv":  "video/x-matroska",
+	".mp4":  "video/mp4",
+	".m4v":  "video/mp4",
+	".webm": "video/webm",
+	".ts":   "video/mp2t",
+	".m2ts": "video/mp2t",
+	".mov":  "video/quicktime",
+	".avi":  "video/x-msvideo",
+	".flv":  "video/x-flv",
+}
+
+// streamContentType 按扩展名决定 Content-Type，始终返回非空值，
+// 确保 http.ServeContent 绝不回跳偏移 0 嗅探。
+func streamContentType(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	if ct, ok := fallbackMediaTypes[ext]; ok {
+		return ct
+	}
+	return "application/octet-stream"
 }
 
 func streamNotFound(w http.ResponseWriter) {
@@ -102,9 +170,9 @@ func isLowerHex(s string) bool {
 	return true
 }
 
-// rangeStart 取出请求区间的起点，只认最常见的 "bytes=<start>-[end]"。
+// rangeStart 取出请求区间的起点，支持 "bytes=<start>-[end]" 与后缀式 "bytes=-<suffix>"。
 // 取不到就当 0 —— 这只是给优先级窗口的提示，真正的区间语义由 ServeContent 决定。
-func rangeStart(header string) int64 {
+func rangeStart(header string, fileLen int64) int64 {
 	const prefix = "bytes="
 	if !strings.HasPrefix(header, prefix) {
 		return 0
@@ -113,16 +181,27 @@ func rangeStart(header string) int64 {
 	if i := strings.IndexByte(spec, ','); i >= 0 {
 		spec = spec[:i]
 	}
+	spec = strings.TrimSpace(spec)
 	dash := strings.IndexByte(spec, '-')
-	if dash <= 0 {
-		// 后缀式 "-500"（最后 500 字节）没有可用的起点，交给 ServeContent。
+	if dash < 0 {
 		return 0
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(spec[:dash]), 10, 64)
-	if err != nil || n < 0 {
+	if dash == 0 {
+		// 后缀式 "-65536"（最后 65536 字节）：按文件长度换算出尾部起点。
+		if fileLen <= 0 {
+			return 0
+		}
+		suffix, err := strconv.ParseUint(strings.TrimSpace(spec[1:]), 10, 63)
+		if err != nil || suffix == 0 {
+			return 0
+		}
+		return max(fileLen-int64(suffix), 0)
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(spec[:dash]), 10, 63)
+	if err != nil {
 		return 0
 	}
-	return n
+	return int64(n)
 }
 
 // streamFor 实现 streamSource：只有与当前会话完全对上的 infohash + index 才给流。
@@ -163,6 +242,7 @@ func (s *session) target(infohash string, index int) *streamTarget {
 	}
 	return &streamTarget{
 		name: name,
+		size: file.Length(),
 		open: func(ctx context.Context, startAt int64) (io.ReadSeekCloser, error) {
 			return openReader(ctx, file, pm, startAt, 0), nil
 		},

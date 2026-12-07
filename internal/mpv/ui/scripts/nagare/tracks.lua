@@ -94,7 +94,11 @@ function M.subtitle_items()
 			items[#items + 1] = {
 				label = track_label(t),
 				checked = (not none) and t.id == S.sid,
-				action = function() mp.set_property_number("sid", t.id) end,
+				action = function()
+					mp.set_property_number("sid", t.id)
+					-- 用户按过 v 或在无对白字幕集藏过弹幕会把 sub-visibility 关掉，选轨时一并恢复显示
+					mp.set_property_bool("sub-visibility", true)
+				end,
 			}
 		end
 	end

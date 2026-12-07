@@ -27,19 +27,18 @@ import (
 	"github.com/nagare-project/nagare/internal/library"
 )
 
-// 读位置前后四档窗口的宽度（字节），从窗口起点（读位置回退 subtitleClusterBack 之后）量起。
+// 读位置前后各档窗口的宽度（字节）。
 //
-// 数值取 seanime 在 1MB 分片下的「2 / 5 / 30 / 30 片」，那才是它实际调过的字节量。
-// 原先按片数计：16MB 分片的合集里光 Now 一档就是 80MB，比 anacrolix 默认的 64MB
-// 未校验预算还大 —— Next / Readahead 永远轮不到，启动期的头部钉住与之平级混在一起。
+// 当前读位置所在的单一片独享 Now，避免 anacrolix 在 Now 档内按稀有度/随机顺序把 seek
+// 目标片饿死在相邻分片后面；紧随其后的 Next 与 Readahead 按字节计，分片再大每档也至少占
+// minBandPieces 片。
 const (
 	highBeforeBytes = 2 << 20
-	nowBytes        = 5 << 20
 	nextBytes       = 30 << 20
 	readaheadBytes  = 30 << 20
 
-	// minBandPieces：每档至少比上一档多占这么多片。分片比档宽还大时（16MB 分片对 5MB
-	// 的 Now），按字节算出的终点会落进上一档已占的分片里，这一档就整个消失了。
+	// minBandPieces：每档至少比上一档多占这么多片。分片比档宽还大时，
+	// 按字节算出的终点可能落进上一档已占的分片里，这一档就会消失。
 	minBandPieces = 1
 )
 
@@ -60,10 +59,14 @@ const (
 	// 第一次拖进度条只能现等。
 	startupWindow = 60 * time.Second
 
-	// startupTailBytes：钉住的尾部长度。
+	// startupTailBytes：钉住的尾部总长度。
 	// 修正 2 的后半 —— 尾部是 MKV 的 Cues（seek 索引），顺序下载永远拿不到，
 	// 没有它进度条就是死的。
 	startupTailBytes = 4 * 1024 * 1024
+
+	// startupTailCuesBytes：文件最末尾这一段（MKV Cues 实际所在）给 Next，
+	// 其余尾部（前面的 3MB）给 Readahead，避免最后几 KB 的 Cues 被前面 3MB 拖慢。
+	startupTailCuesBytes = 1 * 1024 * 1024
 )
 
 // startupHeadBytes 是钉住的头部长度，直接取 library.Hash16MBytes。
@@ -77,9 +80,8 @@ type band struct {
 	bytes int64
 }
 
-// forwardBands 从窗口起点往后依次排开。
+// forwardBands 从当前读位置所在分片之后依次排开。
 var forwardBands = [...]band{
-	{torrent.PiecePriorityNow, nowBytes},
 	{torrent.PiecePriorityNext, nextBytes},
 	{torrent.PiecePriorityReadahead, readaheadBytes},
 }
@@ -143,6 +145,10 @@ func (w *windowBuilder) raiseBytes(lo, hi int64, prio torrent.PiecePriority) {
 }
 
 // addReader 画一个 reader 的四档窗口。
+//
+// 只有当前读位置 pos 所在的【单一片】给 Now：anacrolix 在 Now 档内按稀有度加随机顺序排请求，
+// 把前后多片一起放进 Now 会让 seek 目标片被前面（更小下标）或随机片饿死。
+// 字幕回退（subtitleClusterBack）与 pos 之后的缓冲给 Next，更远段给 Readahead（顺序）。
 func (w *windowBuilder) addReader(r readerSpan) {
 	length := w.in.fileLength
 	limit := length
@@ -158,7 +164,14 @@ func (w *windowBuilder) addReader(r readerSpan) {
 	w.raisePieces(w.in.pieceAt(clampOffset(start-highBeforeBytes, length)), first, torrent.PiecePriorityHigh)
 
 	stop := w.in.pieceAt(limit-1) + 1 // 这个 reader 用得到的最后一片之后
-	cursor, off := first, start
+	curPos := clampOffset(r.pos, limit)
+	curPiece := w.in.pieceAt(curPos)
+	w.raise(curPiece, torrent.PiecePriorityNow)
+
+	// 字幕回退区间 [start, curPos) 落在 curPiece 之前的分片给 Next，不与 curPiece 抢 Now。
+	w.raisePieces(first, curPiece, torrent.PiecePriorityNext)
+
+	cursor, off := curPiece+1, curPos
 	for _, b := range forwardBands {
 		off += b.bytes
 		end := max(w.in.pieceAt(clampOffset(off-1, limit))+1, cursor+minBandPieces)
@@ -173,9 +186,9 @@ func (w *windowBuilder) addReader(r readerSpan) {
 //   - 起播门槛 [0, bufferStartBytes) 给 Now，而且【只有】它是 Now：Now 档内是随机分片
 //     顺序，门槛又要等其中每一片都到齐 —— 原先整个 16MB 头部都是 Now，门槛实际要等
 //     头部下到九成五以上，起播慢了将近一倍。
-//   - 尾部给 Next：Cues 要在第一次拖进度条（或续播的 --start）之前到位；但不能和门槛
-//     平级，否则就成了「进度条能拖，迟迟不起播」。
-//   - 弹幕哈希头部余下的 [门槛, 16MB) 给 Readahead：低于门槛与尾部，而且 Readahead
+//   - 最末 startupTailCuesBytes（1MB，MKV Cues 实际所在）给 Next，尾部前半段（此前 3MB）
+//     给 Readahead：这样 Cues 既在第一次拖进度条之前到位，又不会被前面 3MB 尾部拖慢。
+//   - 弹幕哈希头部余下的 [门槛, 16MB) 给 Readahead：低于门槛与最末 Cues，而且 Readahead
 //     是 anacrolix 唯一按文件顺序请求的档 —— 这正是 mpv 起播后紧接着要读的那段。
 //
 // 缓冲期（门槛还没放行）只钉门槛：别的分片哪怕档位更低，只要可请求，就会被填进与门槛
@@ -188,7 +201,10 @@ func (w *windowBuilder) addStartupPins() {
 	if w.in.buffering {
 		return
 	}
-	w.raiseBytes(max(length-startupTailBytes, 0), length, torrent.PiecePriorityNext)
+	tailStart := max(length-startupTailBytes, 0)
+	cuesStart := max(length-startupTailCuesBytes, 0)
+	w.raiseBytes(tailStart, cuesStart, torrent.PiecePriorityReadahead)
+	w.raiseBytes(cuesStart, length, torrent.PiecePriorityNext)
 	w.raiseBytes(gateEnd, min(startupHeadBytes, length), torrent.PiecePriorityReadahead)
 }
 

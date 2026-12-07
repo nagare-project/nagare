@@ -319,9 +319,10 @@ func (s *session) run(ctx context.Context, req PrepareRequest) (PrepareResult, e
 		return PrepareResult{}, err
 	}
 	s.openGate()
-	s.setPhase(PhaseReady)
 	s.logBuffered(tor, time.Since(bufferStarted), usefulBytesRead(tor)-readBefore)
-	return PrepareResult{Source: s.newSource()}, nil
+	subPaths := s.downloadSubtitles(ctx, tor, sel.Index, sel.Item)
+	s.setPhase(PhaseReady)
+	return PrepareResult{Source: s.newSource(subPaths...)}, nil
 }
 
 // usefulBytesRead 是这个种子迄今收到的有效数据字节（不含重复与作废的块）。

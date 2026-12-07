@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,6 +38,7 @@ func (f *fakeStreamSource) streamFor(infohash string, index int) *streamTarget {
 	}
 	return &streamTarget{
 		name: f.name,
+		size: int64(len(f.data)),
 		open: func(context.Context, int64) (io.ReadSeekCloser, error) {
 			return nopSeekCloser{bytes.NewReader(f.data)}, nil
 		},
@@ -142,21 +145,237 @@ func TestStreamHandlerAcceptsUppercaseInfohash(t *testing.T) {
 
 func TestRangeStart(t *testing.T) {
 	tests := []struct {
-		header string
-		want   int64
+		name    string
+		header  string
+		fileLen int64
+		want    int64
 	}{
-		{"", 0},
-		{"bytes=0-", 0},
-		{"bytes=1234-", 1234},
-		{"bytes=1234-5678", 1234},
-		{"bytes=100-200,300-400", 100},
-		{"bytes=-500", 0}, // 后缀式没有可用起点，交给 ServeContent
-		{"bytes=abc-", 0},
-		{"items=1-2", 0},
+		{"空头", "", 10000, 0},
+		{"从头开放区间", "bytes=0-", 10000, 0},
+		{"开放区间", "bytes=1234-", 10000, 1234},
+		{"闭区间", "bytes=1234-5678", 10000, 1234},
+		{"多区间取首段", "bytes=100-200,300-400", 10000, 100},
+		{"后缀区间算出尾部起点", "bytes=-500", 10000, 9500},
+		{"后缀区间带空白", "bytes= -65536", 1000000, 934464},
+		{"后缀长度大于文件长夹回 0", "bytes=-500", 200, 0},
+		{"后缀区间但文件长度未知", "bytes=-500", 0, 0},
+		{"后缀为 0", "bytes=-0", 10000, 0},
+		{"后缀非法负号", "bytes=--500", 10000, 0},
+		{"后缀非法正号", "bytes=-+500", 10000, 0},
+		{"后缀溢出", "bytes=-99999999999999999999999", 10000, 0},
+		{"起点非法", "bytes=abc-", 10000, 0},
+		{"起点无连字符", "bytes=1234", 10000, 0},
+		{"单位不对", "items=1-2", 10000, 0},
 	}
 	for _, tc := range tests {
-		t.Run(tc.header, func(t *testing.T) {
-			assert.Equal(t, tc.want, rangeStart(tc.header))
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, rangeStart(tc.header, tc.fileLen))
 		})
 	}
+}
+
+func TestFlushHeaderWriterPreservesUnwrapAndFlusher(t *testing.T) {
+	rec := httptest.NewRecorder()
+	fw := &flushHeaderWriter{ResponseWriter: rec}
+
+	assert.Same(t, rec, fw.Unwrap())
+	fw.WriteHeader(http.StatusPartialContent)
+	assert.True(t, rec.Flushed, "WriteHeader 后必须立刻 flush")
+	assert.Equal(t, http.StatusPartialContent, rec.Code)
+
+	// 重复 WriteHeader 无副作用。
+	fw.WriteHeader(http.StatusInternalServerError)
+	assert.Equal(t, http.StatusPartialContent, rec.Code)
+
+	// ResponseController 可穿透 Unwrap 调用 Flush。
+	require.NoError(t, http.NewResponseController(fw).Flush())
+}
+
+func TestStreamContentTypeFallback(t *testing.T) {
+	assert.Equal(t, "application/octet-stream", streamContentType("video.unknownext"))
+	assert.Equal(t, "application/octet-stream", streamContentType("noext"))
+	for _, ext := range []string{".mkv", ".MKV", ".mp4", ".m4v", ".webm", ".ts", ".m2ts", ".mov", ".avi", ".flv"} {
+		ct := streamContentType("sample" + ext)
+		assert.NotEmpty(t, ct, "扩展名 %s 必须返回非空 Content-Type", ext)
+		assert.NotEqual(t, "application/octet-stream", ct, "常见视频扩展名 %s 不应退化为 octet-stream", ext)
+	}
+}
+
+// blockingReader 允许 Seek 立即完成，但首次 Read 在收到 release 信号前一直阻塞，
+// 用来验证 206 响应头是否在 body.Read 阻塞之前就已经刷给客户端。
+type blockingReader struct {
+	*bytes.Reader
+	ctx         context.Context
+	readEntered chan struct{}
+	enterOnce   sync.Once
+	release     <-chan struct{}
+}
+
+func (b *blockingReader) Read(p []byte) (int, error) {
+	b.enterOnce.Do(func() { close(b.readEntered) })
+	select {
+	case <-b.release:
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	}
+	return b.Reader.Read(p)
+}
+
+func (b *blockingReader) Close() error { return nil }
+
+type customTargetSource struct {
+	target func() *streamTarget
+}
+
+func (c customTargetSource) streamFor(infohash string, index int) *streamTarget {
+	if infohash != testInfohash || index != 3 {
+		return nil
+	}
+	return c.target()
+}
+
+// 回归测试：http.ServeContent 在 WriteHeader(206) 后紧接着阻塞在 body.Read()，
+// 响应头必须在此之前就 flush 出去，否则 FFmpeg 的 http_seek_internal 不会关闭旧连接。
+func TestStreamHandlerFlushes206HeadersBeforeBlockingRead(t *testing.T) {
+	data := []byte("0123456789abcdefghij")
+	readEntered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	h := streamHandler{src: customTargetSource{target: func() *streamTarget {
+		return &streamTarget{
+			name: "episode.mkv",
+			open: func(ctx context.Context, _ int64) (io.ReadSeekCloser, error) {
+				return &blockingReader{
+					Reader:      bytes.NewReader(data),
+					ctx:         ctx,
+					readEntered: readEntered,
+					release:     release,
+				}, nil
+			},
+		}
+	}}}
+
+	srv := httptest.NewServer(h)
+	// 先注册 srv.Close，再注册 unblock：LIFO 确保就算测试失败也会先放行阻塞的 Read，再关 server。
+	defer srv.Close()
+	defer unblock()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.URL+"/t/"+testInfohash+"/3", nil)
+	require.NoError(t, err)
+	req.Header.Set("Range", "bytes=4-9")
+
+	type respResult struct {
+		resp *http.Response
+		err  error
+	}
+	respCh := make(chan respResult, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		respCh <- respResult{resp: resp, err: err}
+	}()
+
+	select {
+	case <-readEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler 未进入 body.Read()")
+	}
+
+	// 此时 release 尚未关闭，body.Read() 仍在阻塞；206 响应头必须已经抵达客户端。
+	var resp *http.Response
+	select {
+	case res := <-respCh:
+		require.NoError(t, res.err)
+		resp = res.resp
+	case <-time.After(1 * time.Second):
+		t.Fatal("206 响应头在 body.Read() 阻塞期间没有被 flush 出去")
+	}
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusPartialContent, resp.StatusCode)
+	assert.Equal(t, "bytes 4-9/20", resp.Header.Get("Content-Range"))
+	assert.Equal(t, "video/x-matroska", resp.Header.Get("Content-Type"))
+
+	// 放行 Read，确认响应体字节完整无损。
+	unblock()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "456789", string(body))
+}
+
+// spyReader 记录每一次 Read 发生时的文件偏移，用于断言 ServeContent 从不回跳 0 嗅探。
+type spyReader struct {
+	*bytes.Reader
+	pos         int64
+	readOffsets []int64
+}
+
+func (s *spyReader) Read(p []byte) (int, error) {
+	s.readOffsets = append(s.readOffsets, s.pos)
+	n, err := s.Reader.Read(p)
+	s.pos += int64(n)
+	return n, err
+}
+
+func (s *spyReader) Seek(offset int64, whence int) (int64, error) {
+	pos, err := s.Reader.Seek(offset, whence)
+	if err == nil {
+		s.pos = pos
+	}
+	return pos, err
+}
+
+func (s *spyReader) Close() error { return nil }
+
+// 回归测试：未知扩展名（或系统缺少 mime 表项的 .mkv/.ts）绝不能触发 ServeContent
+// 回跳偏移 0 读 512 字节嗅探 Content-Type，否则会污染 trackedReader 上报位置。
+func TestStreamHandlerNeverSniffsOffsetZero(t *testing.T) {
+	data := []byte("0123456789abcdefghij")
+	tests := []struct {
+		name     string
+		fileName string
+		wantCT   string
+	}{
+		{"未知扩展名", "episode.unknownext", "application/octet-stream"},
+		{"无扩展名", "episode", "application/octet-stream"},
+		{"MKV 兜底", "episode.mkv", "video/x-matroska"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var spy *spyReader
+			h := streamHandler{src: customTargetSource{target: func() *streamTarget {
+				return &streamTarget{
+					name: tc.fileName,
+					open: func(context.Context, int64) (io.ReadSeekCloser, error) {
+						spy = &spyReader{Reader: bytes.NewReader(data)}
+						return spy, nil
+					},
+				}
+			}}}
+
+			rec := doGet(h, "/t/"+testInfohash+"/3", "bytes=10-15")
+			require.Equal(t, http.StatusPartialContent, rec.Code)
+			assert.Equal(t, "abcdef", rec.Body.String())
+			assert.Equal(t, tc.wantCT, rec.Header().Get("Content-Type"))
+			require.NotNil(t, spy)
+			require.NotEmpty(t, spy.readOffsets)
+			for _, off := range spy.readOffsets {
+				assert.GreaterOrEqual(t, off, int64(10), "绝不能在偏移 0 读字节嗅探 Content-Type")
+			}
+		})
+	}
+}
+
+// 回归测试：后缀 Range（bytes=-6）应按文件长度算出尾部起点传给 open，而不是 0。
+func TestStreamHandlerSuffixRangePassesTailStart(t *testing.T) {
+	h, src := newTestHandler()
+	rec := doGet(h, "/t/"+testInfohash+"/3", "bytes=-6")
+
+	require.Equal(t, http.StatusPartialContent, rec.Code)
+	assert.Equal(t, "efghij", rec.Body.String())
+	assert.Equal(t, "bytes 14-19/20", rec.Header().Get("Content-Range"))
+	assert.Equal(t, int64(14), src.lastStart, "后缀 Range 应把计算出的尾部起点传给优先级窗口")
 }
