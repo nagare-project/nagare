@@ -515,8 +515,17 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	mode := backgroundMode(f.noTray, apiOnly, window)
 	apiHandler, sourcesHandler, updater := buildHandlers(configDir, svc, cancel, mode)
 
-	srv, ln, port, err := listenAndBuild(cfg, configDir, webFS, apiHandler, sourcesHandler, updater, windowShower(window))
+	artLn, artPort := listenArtServer(artSameOriginEnabled(), httpserver.ListenArt)
+	artOrigin := ""
+	if artLn != nil {
+		artOrigin = fmt.Sprintf("http://127.0.0.1:%d", artPort)
+	}
+
+	srv, ln, port, err := listenAndBuild(cfg, configDir, webFS, apiHandler, sourcesHandler, updater, windowShower(window), artOrigin)
 	if err != nil {
+		if artLn != nil {
+			_ = artLn.Close()
+		}
 		return err
 	}
 	defer httpserver.ClearInstance(configDir)
@@ -542,7 +551,7 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	}
 
 	// 封面端点与封面缓存（artcache.go）。起不来只是界面没图，不阻断启动。
-	artStopped := setupArtCache(ctx, configDir, srv, apiHandler, svc)
+	artSrv, artStopped := setupArtCache(ctx, configDir, srv, artLn, artPort, apiHandler, svc)
 
 	// 本地媒体流（浏览器内播放）。决议 A5 原本不做这件事，用户 2026-09-03
 	// 要求接上；正常播放路径仍是 mpv，这条只是补一个「手边没有 mpv 时」的出路。
@@ -574,7 +583,7 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	}()
 	// 收尾完成 = 播放、磁力等停好之后，封面缓存的索引也刷完（最多等 artCacheFlushWait）。
 	// macOS ⌘Q 走 NSTerminateLater 时 tray.Run 不返回，进程在 Done 关闭后由系统结束，所以要并进同一个信号
-	stopped := afterArtCache(teardownOnCancel(ctx, srv, svc.player, svc.torrent, svc.downloads, svc.sourcePlugin), artStopped)
+	stopped := afterArtCache(teardownOnCancel(ctx, srv, artSrv, svc.player, svc.torrent, svc.downloads, svc.sourcePlugin), artStopped)
 
 	configPath, _ := config.Path()
 	log.Printf("nagare %s 已启动：http://127.0.0.1:%d/（token 见 %s）", version, port, configPath)
@@ -738,6 +747,7 @@ func listenAndBuild(
 	sourcesHandler *sources.Handler,
 	updater *update.Checker,
 	showWindow httpserver.ShowWindowFunc,
+	artOrigin string,
 ) (*httpserver.Server, net.Listener, int, error) {
 	registerAPI := registerRoutes(apiHandler, sourcesHandler, updater)
 
@@ -766,5 +776,6 @@ func listenAndBuild(
 		Version:     version,
 		RegisterAPI: registerAPI,
 		ShowWindow:  showWindow,
+		ArtOrigin:   artOrigin,
 	}), ln, port, nil
 }

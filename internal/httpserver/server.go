@@ -45,6 +45,9 @@ type Options struct {
 	RegisterAPI func(mux *http.ServeMux)
 	// ShowWindow 是第二次启动时 POST /api/window/show 要做的事（见 window.go）；nil 表示没有桌面窗口。
 	ShowWindow ShowWindowFunc
+	// ArtOrigin 是独立封面服务的源（形如 http://127.0.0.1:<port>）。
+	// 非空时经严格校验并拼入 CSP 的 img-src；空值保持仅同源。
+	ArtOrigin string
 }
 
 // Server 承载路由、鉴权中间件与流端点能力注册表。
@@ -69,10 +72,15 @@ type Server struct {
 	media   http.Handler
 }
 
-// New 组装完整的中间件链与路由。Token 为空是编程错误，直接 panic。
+// New 组装完整的中间件链与路由。Token 为空或 ArtOrigin 非法属编程错误，直接 panic。
 func New(opts Options) *Server {
 	if opts.Token == "" {
 		panic("httpserver: token 不能为空")
+	}
+	if opts.ArtOrigin != "" {
+		if err := validateArtOrigin(opts.ArtOrigin); err != nil {
+			panic(err.Error())
+		}
 	}
 	s := &Server{opts: opts, caps: NewCapabilities()}
 
@@ -92,7 +100,7 @@ func New(opts Options) *Server {
 	root.HandleFunc("GET /media/{capability}/{path...}", s.handleMedia)
 	root.Handle("/", s.staticHandler())
 
-	s.handler = securityHeaders(checkHost(opts.Port, root))
+	s.handler = securityHeaders(buildContentSecurityPolicy(opts.ArtOrigin), checkHost(opts.Port, root))
 	s.httpSrv = &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -110,6 +118,9 @@ func (s *Server) Serve(ln net.Listener) error { return s.httpSrv.Serve(ln) }
 // 让 POST /api/shutdown 的响应有机会送达后再收尾。
 // 早于 Serve 调用也安全：net/http 会记住关闭状态，之后的 Serve 立刻返回 ErrServerClosed。
 func (s *Server) Shutdown(ctx context.Context) error { return s.httpSrv.Shutdown(ctx) }
+
+// Close 立即关闭监听与所有活跃连接，用作 Shutdown 超时后的兜底收尾。
+func (s *Server) Close() error { return s.httpSrv.Close() }
 
 // StreamCapability 返回当前流端点的能力段（拼流 URL 用）。
 func (s *Server) StreamCapability() string { return s.caps.Stream() }

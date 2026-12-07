@@ -24,6 +24,7 @@ import (
 func teardownOnCancel(
 	ctx context.Context,
 	srv *httpserver.Server,
+	artSrv *httpserver.ArtServer,
 	p *player.Manager,
 	engine *torrentstream.Engine,
 	downloads *torrentstream.Downloader,
@@ -34,14 +35,25 @@ func teardownOnCancel(
 		defer close(stopped)
 		<-ctx.Done()
 		log.Print("正在退出：停止播放并回写进度…")
+		// 独立封面服务直接关闭，不消耗主服务优雅停机宽限期（在途封面已随 ctx 取消）。
+		if artSrv != nil {
+			if err := artSrv.Close(); err != nil {
+				log.Printf("关闭封面服务：%v", err)
+			}
+		}
 		// 在跑的「看完」补发先停下：它可能挂在 /api/player/sync/retry 的请求里，Shutdown 会等它
-		p.StopRetrying()
+		if p != nil {
+			p.StopRetrying()
+		}
 		graceCtx, cancelGrace := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancelGrace()
 		if err := srv.Shutdown(graceCtx); err != nil {
 			log.Printf("关闭 HTTP 服务：%v", err)
+			_ = srv.Close()
 		}
-		p.Stop()
+		if p != nil {
+			p.Stop()
+		}
 		if plugin != nil {
 			plugin.Stop()
 		}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -12,6 +13,10 @@ import (
 	"github.com/nagare-project/nagare/internal/store"
 )
 
+type artOpener interface {
+	Open(ctx context.Context, rawURL string) (artcache.File, error)
+}
+
 // ArtHandler 按 fileId 提供番剧封面。
 //
 // 挂在能力 URL 下（/art/<能力段>/<fileId>），能力段在转发前已被剥掉，
@@ -21,14 +26,26 @@ import (
 // 客户端给的是 fileId，不是图片地址 —— 真实地址从本机 store 的匹配结果里查。
 // 这条设计是有意的：它让「让 nagare 去请求任意 URL」这个入口在客户端侧根本不存在。
 type ArtHandler struct {
-	st     *store.Store
-	cache  *artcache.Cache
-	remote RemoteArtSource
+	st          *store.Store
+	cache       artOpener
+	remote      RemoteArtSource
+	shutdownCtx context.Context
 }
 
 // NewArtHandler 构造封面处理器。
 func NewArtHandler(st *store.Store, cache *artcache.Cache, remote RemoteArtSource) *ArtHandler {
-	return &ArtHandler{st: st, cache: cache, remote: remote}
+	var opener artOpener
+	if cache != nil {
+		opener = cache
+	}
+	return &ArtHandler{st: st, cache: opener, remote: remote}
+}
+
+// WithShutdownContext 绑定进程退出取消上下文（须在开始服务前调用）：
+// 退出时立即取消在途封面下载，同源降级模式下也不阻塞主服务优雅停机。
+func (h *ArtHandler) WithShutdownContext(ctx context.Context) *ArtHandler {
+	h.shutdownCtx = ctx
+	return h
 }
 
 func (h *ArtHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,18 +70,33 @@ func (h *ArtHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		source, ok = b.CoverURL, found
 	}
 
-	if !ok || source == "" {
+	if !ok || source == "" || h.cache == nil {
 		// 没匹配过、或匹配结果里没有图 —— 都是常态，界面走无图版式。
 		http.NotFound(w, r)
 		return
 	}
+	if h.shutdownCtx != nil && h.shutdownCtx.Err() != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	openCtx := r.Context()
+	if h.shutdownCtx != nil {
+		var cancel context.CancelFunc
+		openCtx, cancel = context.WithCancel(openCtx)
+		stop := context.AfterFunc(h.shutdownCtx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
 
 	// Open 而不是 Get + os.Open：文件在转发完（Close）之前不会被后台淘汰或清空删掉
-	f, err := h.cache.Open(r.Context(), source)
+	f, err := h.cache.Open(openCtx, source)
 	if err != nil {
 		// 不记录 URL：请求 URL 与上游地址都不进日志（见 middleware.go 的约束），
 		// 这里只说哪个 fileId 失败了。
-		if !errors.Is(err, r.Context().Err()) {
+		if openCtx.Err() == nil || !errors.Is(err, openCtx.Err()) {
 			log.Printf("art: 取封面失败（%q）：%v", fileID, withoutURL(err))
 		}
 		http.NotFound(w, r)
