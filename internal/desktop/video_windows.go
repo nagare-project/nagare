@@ -36,7 +36,6 @@ import (
 const (
 	// childSearchLimit 是等 mpv 建好子窗口的上限（mpv 在初始化 VO 时才建窗口，慢机器上要一两秒）。
 	childSearchLimit = 30 * time.Second
-	childSearchStep  = 50 * time.Millisecond
 	// hungStrikes：IsHungAppWindow 连续这么多秒为真（它自己要 5 秒没处理消息才算）就结束 mpv。宁可晚一点：
 	// mpv 的窗口线程跨线程等我们的窗口时（系统菜单这类模态循环）也会被系统算作「没响应」，误杀等于用户的播放没了。
 	hungStrikes  = 10
@@ -58,7 +57,9 @@ type sessionPrep struct {
 	host uintptr
 }
 
-// beginSession（界面线程）：换到画面层、开一个新会话号。网页层坏了就不在窗口里播（ok 为假，单独开 mpv 窗口）。
+// beginSession（界面线程）：校验窗口与网页层、分配新会话号，保持当前层（首次播放停在网页层，
+// 等 mpv 子窗口就绪或兜底超时再切入画面层，避免提前黑屏）。
+// 网页层坏了就不在窗口里播（ok 为假，单独开 mpv 窗口）。
 func (a *app) beginSession() sessionPrep {
 	if a.top == 0 || a.quitting {
 		return sessionPrep{}
@@ -67,25 +68,68 @@ func (a *app) beginSession() sessionPrep {
 	if a.webFailed != "" {
 		return sessionPrep{}
 	}
+	if prev := a.session; prev != nil {
+		prev.stopFallbackTimer()
+	}
 	a.seq++
 	a.sessionID = a.seq
 	a.session = nil // 上一个会话（若还在退出）的消息从此对不上号，忽略
-	a.showVideo()
+	a.quitOnAttach = false
+	a.layer.hasTopWindow = true
+	a.layer.mode = a.mode
+	a.layer.begin(a.seq)
 	a.bringToFront()
+	// 最小化/隐藏起播时 bringToFront 会还原窗口，显式排版一次确保隐藏的 videoHost 具备非零最新客户区尺寸。
+	a.layout()
 	return sessionPrep{ok: true, id: a.seq, host: a.videoHost}
 }
 
 // attachSession（界面线程）：起播成功，记下这个会话。起播期间用户已经关了窗口（closeToBackground 那时还没有会话
-// 可停）就马上停掉它。
+// 可停）就马上停掉它、不启动兜底定时器；否则安排 1.5s 兜底切层。
 func (a *app) attachSession(s *videoSession) {
 	if a.sessionID != s.id {
 		return
 	}
 	a.session = s
-	if a.quitOnAttach {
+	a.layer.hasTopWindow = a.top != 0
+	a.layer.quitting = a.quitting
+	a.layer.quitOnAttach = a.quitOnAttach
+	shouldQuit, scheduleFallback := a.layer.attach(s.id)
+	if shouldQuit {
 		a.quitOnAttach = false
+		s.closing.Store(true)
+		s.stopFallbackTimer()
 		log.Print("desktop: 起播时窗口已经关了：停止播放")
 		s.quit()
+		return
+	}
+	if scheduleFallback {
+		s.startFallbackTimer(videoFallbackDelay, func() {
+			a.q.post(func() { a.enterVideoMode(s) })
+		})
+	}
+}
+
+// enterVideoMode（界面线程）：单一状态跃迁入口，将当前活跃会话切入画面层（幂等）。
+// 关窗、退后台、进程退出或过期会话一律拦截；切层前暂存的 mpv 全屏意图在切层后统一对账落地。
+func (a *app) enterVideoMode(s *videoSession) {
+	if s == nil || a.sessionID != s.id || a.session != s || a.quitting || a.quitOnAttach || s.closing.Load() || a.top == 0 {
+		return
+	}
+	a.layer.hasTopWindow = true
+	a.layer.quitting = a.quitting
+	a.layer.quitOnAttach = a.quitOnAttach
+	a.layer.closing = s.closing.Load()
+	entered, pendingFS := a.layer.enterVideo(s.id)
+	if !entered {
+		return
+	}
+	s.stopFallbackTimer()
+	a.showVideo()
+	if pendingFS != nil && *pendingFS {
+		a.setFullscreen(true)
+	} else if s.sync != nil {
+		a.settleChild(s)
 	}
 }
 
@@ -96,17 +140,30 @@ func (a *app) dropOrphanSession() {
 	}
 }
 
-// endSession（界面线程）：会话结束（或起播失败），换回网页。
+// endSession（界面线程）：会话结束（或起播失败），停止兜底定时器并按需换回网页。
+// 若起播失败时仍停在 modeWeb，则仅清理会话状态，不闪切 showWeb。
 func (a *app) endSession(id uint64) {
 	if a.sessionID != id {
 		return // 过期的：早被新的会话顶掉了
 	}
+	if s := a.session; s != nil {
+		s.stopFallbackTimer()
+	}
+	_, needShowWeb := a.layer.end(id)
 	a.sessionID = 0
 	a.session = nil
 	a.quitOnAttach = false
-	if a.top != 0 {
-		a.showWeb()
+	if a.top == 0 {
+		return
 	}
+	if needShowWeb {
+		a.showWeb()
+		return
+	}
+	if a.topmost {
+		a.setTopmost(false)
+	}
+	setWindowText(a.top, windowTitle)
 }
 
 // seedSession（界面线程）：连上 IPC 之后先把宿主的状态写给 mpv、再开始观察 —— 观察报回来的初值与宿主一致，
@@ -128,11 +185,12 @@ func (a *app) seedSession(s *videoSession) {
 	a.settleChild(s) // 子窗口建好、第一次显示时的 WM_SIZE 可能比这里写的晚到（窗口本来就最大化着时会被盖掉）
 }
 
-// attachChild（界面线程）：mpv 的子窗口找到了。
+// attachChild（界面线程）：mpv 的子窗口找到了。首次接管时由 enterVideoMode 切入画面层。
 func (a *app) attachChild(s *videoSession) {
-	if a.sessionID != s.id {
+	if a.sessionID != s.id || a.session != s {
 		return
 	}
+	a.enterVideoMode(s)
 	a.layout()
 	if s.sync != nil {
 		a.settleChild(s) // 见 seedSession（还没连上 IPC 时由 seedSession 安排）
@@ -186,6 +244,10 @@ type videoSession struct {
 	// enabling：正有一个 goroutine 在等 EnableWindow 回来（见 enableAsync），同一时间只放一个
 	enabling atomic.Bool
 	killed   atomic.Bool
+	closing  atomic.Bool // 关窗/退出标记：置位后禁止该会话切入 modeVideo
+
+	timerMu       sync.Mutex
+	fallbackTimer *time.Timer
 
 	sync *windowSync    // 界面线程
 	rec  reconcileState // 界面线程（winsync_windows.go）
@@ -195,11 +257,42 @@ type videoSession struct {
 }
 
 func newVideoSession(id uint64, p *mpv.Player, host uintptr) *videoSession {
-	return &videoSession{id: id, player: p, host: host, ipcOnce: make(chan struct{}), props: map[string]json.RawMessage{}}
+	s := &videoSession{id: id, player: p, host: host, ipcOnce: make(chan struct{}), props: map[string]json.RawMessage{}}
+	if p != nil {
+		if pid := p.PID(); pid > 0 {
+			s.pid.Store(uint32(pid))
+		}
+	}
+	return s
+}
+
+func (s *videoSession) startFallbackTimer(d time.Duration, fn func()) {
+	s.timerMu.Lock()
+	if s.fallbackTimer != nil {
+		s.fallbackTimer.Stop()
+	}
+	s.fallbackTimer = time.AfterFunc(d, fn)
+	s.timerMu.Unlock()
+}
+
+func (s *videoSession) stopFallbackTimer() {
+	s.timerMu.Lock()
+	t := s.fallbackTimer
+	s.fallbackTimer = nil
+	s.timerMu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
 }
 
 // run：连 IPC、找子窗口、看门狗，等 mpv 退出后通知界面换回网页。
+// 已知精确 PID 时立即并行启动 findChild（并跳过 get_property pid）；
+// PID 为 0（如 attach 模式）时必须等 ipcOnce（查完 pid）后再找，避免误抓旧 mpv 子窗口。
 func (s *videoSession) run() {
+	hasPID := shouldStartFindChildImmediately(s.pid.Load())
+	if hasPID {
+		go s.findChild(false)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), ipcDialLimit)
 	go func() { // mpv 一起来就死了：不用等满 ipcDialLimit 才换回网页
 		select {
@@ -217,16 +310,20 @@ func (s *videoSession) run() {
 			ui.q.post(func() { ui.onProperty(s, name, data) })
 		})
 		s.ipc.Store(c)
-		if raw, err := c.request(ipcReplyWait, "get_property", "pid"); err == nil {
-			var pid uint32
-			if json.Unmarshal(raw, &pid) == nil {
-				s.pid.Store(pid)
+		if !hasPID {
+			if raw, err := c.request(ipcReplyWait, "get_property", "pid"); err == nil {
+				var pid uint32
+				if json.Unmarshal(raw, &pid) == nil && pid > 0 {
+					s.pid.Store(pid)
+				}
 			}
 		}
 		ui.q.post(func() { ui.seedSession(s) })
 	}
 	close(s.ipcOnce)
-	go s.findChild()
+	if !hasPID {
+		go s.findChild(true)
+	}
 	go s.watchdog()
 	<-s.player.Done()
 	if c := s.ipc.Load(); c != nil {
@@ -249,6 +346,9 @@ func (s *videoSession) write(ws []mpvWrite) {
 // quit 结束这次播放（关窗口时）。IPC 没连上就走 internal/player 那条连接（会等回复，放到后台）。
 func (s *videoSession) quit() {
 	if c := s.ipc.Load(); c != nil && c.send("quit") {
+		return
+	}
+	if s.player == nil {
 		return
 	}
 	go func() {
@@ -277,9 +377,18 @@ func (s *videoSession) snapshot() map[string]json.RawMessage {
 // findChild 等 mpv 建好子窗口：窗口类 "mpv"（w32_common.c 的 MPV_WINDOW_CLASS_NAME）、属于这个 mpv 进程
 // （换集换片时画面层下面可能还挂着上一个正在退出的 mpv 的窗口）。找到就重新启用它 —— 在这个 goroutine 上做：
 // EnableWindow 要等 mpv 的窗口线程处理 WM_ENABLE，不能让界面线程等。
-func (s *videoSession) findChild() {
-	<-s.ipcOnce
-	deadline := time.Now().Add(childSearchLimit)
+func (s *videoSession) findChild(waitIPC bool) {
+	if waitIPC {
+		<-s.ipcOnce
+	}
+	started := time.Now()
+	deadline := started.Add(childSearchLimit)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for time.Now().Before(deadline) {
 		select {
 		case <-s.player.Done():
@@ -289,7 +398,17 @@ func (s *videoSession) findChild() {
 		if s.adoptChild() {
 			return
 		}
-		time.Sleep(childSearchStep)
+		step := childSearchStepFor(time.Since(started))
+		if timer == nil {
+			timer = time.NewTimer(step)
+		} else {
+			timer.Reset(step)
+		}
+		select {
+		case <-s.player.Done():
+			return
+		case <-timer.C:
+		}
 	}
 	log.Printf("desktop: %s 内没等到 mpv 的窗口（画面可能不在 nagare 的窗口里）", childSearchLimit)
 }

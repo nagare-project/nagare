@@ -110,6 +110,7 @@ func (a *app) createWindows() error {
 		return err
 	}
 	useDarkTitleBar(a.top)
+	a.layer.hasTopWindow = true
 	a.restorePlacement()
 	a.layout()
 	return nil
@@ -137,6 +138,7 @@ func (a *app) destroyWindows() {
 		}
 	}
 	a.webHost, a.videoHost = 0, 0
+	a.layer.hasTopWindow = false
 }
 
 // layout 让两个子窗口都铺满客户区（同一时刻只露一个），mpv 的子窗口也跟着改：它自己靠跨进程的 WinEvent 钩子
@@ -211,6 +213,7 @@ func (a *app) bringToFront() {
 
 func (a *app) showVideo() {
 	a.mode = modeVideo
+	a.layer.mode = modeVideo
 	if a.web != nil {
 		a.web.setVisible(false)
 	}
@@ -227,6 +230,7 @@ func (a *app) showWeb() {
 	a.setTopmost(false) // 「窗口置顶」只管播放的时候
 	setWindowText(a.top, windowTitle)
 	a.mode = modeWeb
+	a.layer.mode = modeWeb
 	pShowWindow.Call(a.videoHost, swHide)
 	if a.webFailed != "" {
 		// 网页层在播放的时候坏了：窗口里没东西可看，藏起来；窗口本来露着（不是用户关的）才把界面开到浏览器里
@@ -343,14 +347,17 @@ func (a *app) hostChanged() {
 
 // apply 执行 winstate 给出的动作。
 func (a *app) apply(acts []winAction) {
+	a.layer.mode = a.mode
 	for _, act := range acts {
 		switch act {
 		case winEnterFullscreen:
-			if a.mode == modeVideo {
+			if a.layer.handleFullscreenAction(true) {
 				a.setFullscreen(true)
 			}
 		case winExitFullscreen:
-			a.setFullscreen(false)
+			if a.layer.handleFullscreenAction(false) || a.fs.on {
+				a.setFullscreen(false)
+			}
 		case winMaximize:
 			pShowWindow.Call(a.top, swMaximize)
 		case winMinimize:
@@ -369,10 +376,14 @@ func (a *app) apply(acts []winAction) {
 // 进度落盘、OnSessionEnd 都跟着 mpv 的退出走），然后藏起窗口 —— nagare 照旧在后台，托盘再打开。
 func (a *app) closeToBackground() {
 	if s := a.session; s != nil {
+		s.closing.Store(true)
+		s.stopFallbackTimer()
+		a.layer.closeRequested()
 		log.Print("desktop: 关窗口：停止播放")
 		s.quit()
 	} else if a.sessionID != 0 {
 		a.quitOnAttach = true // 正在起播、mpv 还没接上：接上时再停
+		a.layer.closeRequested()
 	}
 	if a.fs.on {
 		a.setFullscreen(false)
@@ -384,6 +395,11 @@ func (a *app) closeToBackground() {
 // beginQuit：nagare 要退出了。窗口藏起来（播放由主进程的收尾停掉），之后的 Show / 播放都不再理会。
 func (a *app) beginQuit() {
 	a.quitting = true
+	a.layer.beginQuit()
+	if s := a.session; s != nil {
+		s.closing.Store(true)
+		s.stopFallbackTimer()
+	}
 	if a.fs.on {
 		a.setFullscreen(false)
 	}
