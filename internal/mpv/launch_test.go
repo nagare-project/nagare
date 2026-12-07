@@ -109,3 +109,47 @@ func TestBuildArgsParentWindow(t *testing.T) {
 		assert.NotContains(t, a, "drag-and-drop")
 	}
 }
+
+// 多条外挂字幕（如磁力种子配对的简体 + 繁体）：SubPath 在前、ExtraSubPaths 在后，去空去重；
+// Argv 逐条输出 --sub-file=，Libmpv 输出多元素 sub-files 列表。
+func TestLaunchSpecMultipleSubPaths(t *testing.T) {
+	spec := NewLaunchSpec(LaunchOptions{
+		MediaPath:     "http://127.0.0.1:8823/stream/cap/t/hash/0",
+		SubPath:       "/subs/ep01.sc.ass",
+		ExtraSubPaths: []string{"", "/subs/ep01.tc.ass", "/subs/ep01.sc.ass", "/subs/ep01.jp.srt"},
+	}, "/run/nagare.sock")
+
+	argv := spec.Argv()
+	var subArgs []string
+	for _, a := range argv {
+		if len(a) >= len("--sub-file=") && a[:len("--sub-file=")] == "--sub-file=" {
+			subArgs = append(subArgs, a)
+		}
+	}
+	assert.Equal(t, []string{
+		"--sub-file=/subs/ep01.sc.ass",
+		"--sub-file=/subs/ep01.tc.ass",
+		"--sub-file=/subs/ep01.jp.srt",
+	}, subArgs)
+
+	lib, err := spec.Libmpv()
+	require.NoError(t, err)
+	var subOpt *LibmpvOption
+	for i := range lib.BeforeLoad {
+		if lib.BeforeLoad[i].Name == "sub-files" {
+			subOpt = &lib.BeforeLoad[i]
+			break
+		}
+	}
+	require.NotNil(t, subOpt, "BeforeLoad 里要有 sub-files")
+	assert.Equal(t, OptionList, subOpt.Kind)
+	assert.Equal(t, []string{"/subs/ep01.sc.ass", "/subs/ep01.tc.ass", "/subs/ep01.jp.srt"}, subOpt.List)
+
+	// 只有 ExtraSubPaths、SubPath 为空时同样生效
+	extraOnly := NewLaunchSpec(LaunchOptions{
+		MediaPath:     "/v/ep01.mkv",
+		ExtraSubPaths: []string{"/subs/a.ass", "/subs/b.ass"},
+	}, "/run/nagare.sock")
+	assert.Contains(t, extraOnly.Argv(), "--sub-file=/subs/a.ass")
+	assert.Contains(t, extraOnly.Argv(), "--sub-file=/subs/b.ass")
+}

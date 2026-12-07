@@ -29,12 +29,13 @@ const (
 
 // LaunchOptions 是 Launch 的启动参数。
 type LaunchOptions struct {
-	MPVPath   string  // mpv 可执行文件路径（用 Detect 的结果）
-	MediaPath string  // 要播放的文件；留空则以 --idle=yes 启动（集成测试/预热用）
-	SubPath   string  // 可选：外挂字幕（弹幕 ASS），--sub-file
-	Title     string  // 可选：窗口标题
-	StartAt   float64 // 可选：起播秒数（>0 生效），--start=+N
-	SocketDir string  // socket/管道所在目录（调用方给运行时目录；留空用系统临时目录）
+	MPVPath       string   // mpv 可执行文件路径（用 Detect 的结果）
+	MediaPath     string   // 要播放的文件；留空则以 --idle=yes 启动（集成测试/预热用）
+	SubPath       string   // 可选：主外挂字幕，--sub-file
+	ExtraSubPaths []string // 可选：额外外挂字幕（如磁力种子内的繁体字幕），紧随 SubPath 一并挂载供切换
+	Title         string   // 可选：窗口标题
+	StartAt       float64  // 可选：起播秒数（>0 生效），--start=+N
+	SocketDir     string   // socket/管道所在目录（调用方给运行时目录；留空用系统临时目录）
 	// HTTPHeaders 只用于当前远程媒体会话，不写入配置文件或日志。
 	HTTPHeaders map[string]string
 	// RedactMediaDiagnostics 禁止捕获 mpv stderr，避免签名 URL 或临时请求头
@@ -178,8 +179,8 @@ func NewLaunchSpec(opts LaunchOptions, endpoint string) LaunchSpec {
 		// 窗口标题之外，界面顶栏读的是 media-title：不强制的话那里显示的是文件名
 		o = append(o, stringOption("force-media-title", opts.Title).perFile())
 	}
-	if opts.SubPath != "" {
-		o = append(o, listOption("sub-files", "sub-file", []string{opts.SubPath}).perFile())
+	if subs := collectSubPaths(opts.SubPath, opts.ExtraSubPaths); len(subs) > 0 {
+		o = append(o, listOption("sub-files", "sub-file", subs).perFile())
 	}
 	if opts.StartAt > 0 {
 		o = append(o, stringOption("start", fmt.Sprintf("+%.3f", opts.StartAt)).perFile())
@@ -209,6 +210,30 @@ func NewLaunchSpec(opts LaunchOptions, endpoint string) LaunchSpec {
 		)
 	}
 	return LaunchSpec{Options: o, Media: opts.MediaPath}
+}
+
+// collectSubPaths 合并主外挂字幕与额外外挂字幕，去空、去重并保持顺序。
+func collectSubPaths(primary string, extra []string) []string {
+	if primary == "" && len(extra) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, 1+len(extra))
+	subs := make([]string, 0, 1+len(extra))
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		subs = append(subs, p)
+	}
+	add(primary)
+	for _, p := range extra {
+		add(p)
+	}
+	return subs
 }
 
 // connectWithRetry 轮询连接 mpv 的 IPC 端点，同时监听「进程秒退」与 ctx 取消。

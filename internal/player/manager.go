@@ -252,10 +252,12 @@ func (m *Manager) Play(ctx context.Context, src MediaSource, subPath string) (Pl
 		mpvPath, thumbMPV = path, path
 	}
 	configDir, noConfig, volume := m.uiLaunchOptions()
+	firstSub, extraSubs := sidecarSubPaths(src, subPath)
 	pl, err := m.opts.Launch(ctx, mpv.LaunchOptions{
 		MPVPath:                mpvPath,
 		MediaPath:              src.MPVPath(),
-		SubPath:                subPath,
+		SubPath:                firstSub,
+		ExtraSubPaths:          extraSubs,
 		Title:                  title,
 		StartAt:                startAt,
 		SocketDir:              m.opts.RuntimeDir,

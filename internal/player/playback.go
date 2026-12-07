@@ -113,8 +113,9 @@ type episodeLoop struct {
 	// closing：到尾之后由我们关窗（提前断供或没有下一集了）。之后 eof-reached 落下是文件被卸载，
 	// 不是用户拖回去了，不能把 sawEOF 清掉。
 	closing bool
-	// sidecar 是换过来的这一集要外挂的对白字幕，文件加载好时 sub-add 一次（开播那一集走 --sub-file）。
-	sidecar string
+	// sidecars 是换过来的这一集要外挂的对白字幕（按优先级排：第一条 select，其余 auto），
+	// 文件加载好时 sub-add 一次（开播那一集走 --sub-file）。
+	sidecars []string
 	// keepOpenDropped：这一集里 keep-open 是我们关掉的（没有下一集了，或者关的时候窗口已经在关）。
 	// 关的时候没看到这一集到尾，不等于 mpv 没停住：它可能在关之前就停在了最后一帧，到尾的事件还排在
 	// 通道里，而停住的文件不会因为 keep-open 关了就结束（见 upnext.go）。所以之后再来的到尾要盯着，见 reachedEOF。

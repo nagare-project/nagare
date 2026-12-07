@@ -563,3 +563,118 @@ assert_eq(last_overlay_data:find("正在缓冲", 1, true), nil, "spinner hides o
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "nagare Lua UI behavior test failed:\n%s", string(out))
 }
+
+func TestNagareUITracksSelectRestoresSubVisibility(t *testing.T) {
+	luajit, err := exec.LookPath("luajit")
+	if err != nil {
+		t.Skip("luajit not found in PATH")
+	}
+	dir := t.TempDir()
+	root, err := PrepareUIConfig(dir)
+	require.NoError(t, err)
+
+	scriptDir := filepath.Join(root, "scripts", "nagare")
+	harnessPath := filepath.Join(dir, "test_nagare_tracks.lua")
+	const harness = `
+local script_dir = arg[1]
+package.path = script_dir .. "/?.lua;" .. package.path
+
+local calls = {}
+local mp = {}
+function mp.get_time() return 0 end
+function mp.get_property() return nil end
+function mp.get_property_bool() return false end
+function mp.get_property_number(_, def) return def or 0 end
+function mp.set_property(name, val)
+	calls[#calls + 1] = { fn = "set_property", name = name, val = val }
+end
+function mp.set_property_bool(name, val)
+	calls[#calls + 1] = { fn = "set_property_bool", name = name, val = val }
+end
+function mp.set_property_number(name, val)
+	calls[#calls + 1] = { fn = "set_property_number", name = name, val = val }
+end
+function mp.set_property_native() end
+function mp.enable_key_bindings() end
+function mp.disable_key_bindings() end
+function mp.register_script_message() end
+function mp.add_key_binding() end
+function mp.set_key_bindings() end
+function mp.observe_property() end
+function mp.register_event() end
+function mp.commandv() end
+function mp.add_timeout(_, fn)
+	return { kill = function() end, fn = fn }
+end
+function mp.add_periodic_timer()
+	return { kill = function() end }
+end
+function mp.create_osd_overlay()
+	return { res_x = 0, res_y = 0, data = "", update = function() end }
+end
+
+package.preload["mp"] = function() return mp end
+package.preload["mp.utils"] = function()
+	return { parse_json = function() return nil end }
+end
+
+local function assert_eq(got, want, msg)
+	if got ~= want then
+		error(string.format("%s: got %s, want %s", msg, tostring(got), tostring(want)), 2)
+	end
+end
+
+local core = require("core")
+local tracks = require("tracks")
+local S = core.S
+
+S.tracks = {
+	{ id = 1, type = "sub", lang = "chs", title = "简日双语", external = false },
+	{ id = 2, type = "sub", lang = "cht", title = "繁日双语", external = true },
+	{ id = 3, type = "sub", title = "nagare-danmaku", external = true },
+}
+S.sid = false
+S.sub_visible = false
+
+local items = tracks.subtitle_items()
+-- 关闭字幕 + 2 条对白字幕（弹幕轨不出现）
+assert_eq(#items, 3, "subtitle menu count")
+assert_eq(items[1].label, "关闭字幕", "first item is off")
+assert_eq(items[1].checked, true, "off item checked when sid is false")
+
+-- 选中第 1 条对白字幕：必须同时设 sid=1 与 sub-visibility=true
+calls = {}
+items[2].action()
+assert_eq(#calls, 2, "selecting subtitle emits two property sets")
+assert_eq(calls[1].fn, "set_property_number", "first call uses set_property_number")
+assert_eq(calls[1].name, "sid", "first call sets sid")
+assert_eq(calls[1].val, 1, "first call selects track 1")
+assert_eq(calls[2].fn, "set_property_bool", "second call uses set_property_bool")
+assert_eq(calls[2].name, "sub-visibility", "second call sets sub-visibility")
+assert_eq(calls[2].val, true, "second call restores sub-visibility to true")
+
+-- 选中第 2 条外挂对白字幕同样设 sid=2 与 sub-visibility=true
+calls = {}
+items[3].action()
+assert_eq(#calls, 2, "selecting second subtitle emits two property sets")
+assert_eq(calls[1].name, "sid", "sets sid for track 2")
+assert_eq(calls[1].val, 2, "selects track 2")
+assert_eq(calls[2].name, "sub-visibility", "restores sub-visibility for track 2")
+assert_eq(calls[2].val, true, "sub-visibility is true for track 2")
+
+-- 关闭字幕：当主轨不是弹幕时只设 sid="no"
+S.sid = 2
+items = tracks.subtitle_items()
+calls = {}
+items[1].action()
+assert_eq(#calls, 1, "disabling subtitle emits one call")
+assert_eq(calls[1].fn, "set_property", "disabling uses set_property")
+assert_eq(calls[1].name, "sid", "disabling sets sid")
+assert_eq(calls[1].val, "no", "disabling sets sid=no")
+`
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harness), 0o600))
+
+	cmd := exec.Command(luajit, harnessPath, scriptDir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "nagare Lua tracks test failed:\n%s", string(out))
+}

@@ -39,8 +39,9 @@ func (n Neighbors) toward(dir Direction) *Neighbor {
 
 // Opened 是切过去之前准备好的下一集：可以交给 mpv 的媒体源，以及配对的外挂对白字幕（可空）。
 type Opened struct {
-	Source  MediaSource
-	SubPath string
+	Source        MediaSource
+	SubPath       string
+	ExtraSubPaths []string
 	// Discard 在准备好的这一集最终没换上去时调用（换集被取消了、loadfile 没发出去），可为 nil。
 	// 磁力要把种子换回原来那一集：不然窗口还在播旧的一集，种子却在下新的一集。
 	// 播放层在后台 goroutine 里调它，它可以阻塞。
