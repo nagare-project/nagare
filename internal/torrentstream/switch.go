@@ -149,9 +149,10 @@ func (e *Engine) switchFile(ctx context.Context, from *Source, dir int) (*Source
 		return nil, switchFailure(ctx, sess, dir, err)
 	}
 	sess.openGate()
-	sess.setPhase(PhaseReady)
 	sess.logBuffered(tor, time.Since(started), usefulBytesRead(tor)-readBefore)
-	out := sess.newSource()
+	subPaths := sess.downloadSubtitles(ctx, tor, target.index, target.item)
+	sess.setPhase(PhaseReady)
+	out := sess.newSource(subPaths...)
 	gen := sess.bumpFileGen()
 	out.discard = func() { e.revertSwitch(sess, gen, back) }
 	return out, nil

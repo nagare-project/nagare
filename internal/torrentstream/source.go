@@ -23,6 +23,8 @@ type Source struct {
 	// 播放管线拿它校验弹幕匹配没有认成别的作品；只在本机用，磁力本身从不随它发往任何地方。
 	anilistID int
 	titles    []string
+	// subPaths 是本集随种子落盘到缓存目录的匹配外挂字幕路径（简体优先，繁体次之）。构造后只读。
+	subPaths []string
 	// discard 只在合集里换集得到的 Source 上有：窗口最终没换上这一集时把种子换回原来那一集（见 switch.go）。
 	discard func()
 }
@@ -32,7 +34,21 @@ func (s *Source) WithMatchHints(anilistID int, titles []string) *Source {
 	out := *s
 	out.anilistID = anilistID
 	out.titles = append([]string(nil), titles...)
+	if len(s.subPaths) > 0 {
+		out.subPaths = append([]string(nil), s.subPaths...)
+	} else {
+		out.subPaths = nil
+	}
 	return &out
+}
+
+// SubPaths 返回本集随种子下载到本地缓存的匹配外挂字幕路径（简体优先，繁体次之）。
+// 返回新副本，无字幕时返回 nil。
+func (s *Source) SubPaths() []string {
+	if len(s.subPaths) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.subPaths...)
 }
 
 // MatchHints 交出目录作品身份：anilistID 用来校验关键词匹配没有命中别的作品，
@@ -42,10 +58,14 @@ func (s *Source) MatchHints() (int, []string) {
 }
 
 // newSource 由会话在缓冲完成后构造。
-func (s *session) newSource() *Source {
+func (s *session) newSource(subPaths ...string) *Source {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return &Source{sess: s, item: s.item, infohash: s.infohash, index: s.index}
+	var subs []string
+	if len(subPaths) > 0 {
+		subs = append([]string(nil), subPaths...)
+	}
+	return &Source{sess: s, item: s.item, infohash: s.infohash, index: s.index, subPaths: subs}
 }
 
 // Item 返回走同一条解析链派生的库条目：下游（弹幕匹配、进度回写、看完同步）
