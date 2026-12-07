@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nagare-project/nagare/internal/procutil"
 )
 
 const (
@@ -29,6 +32,21 @@ type Manager struct {
 	client *Client
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
+	done   <-chan struct{}
+}
+
+type procWait struct {
+	done chan struct{}
+	err  error
+}
+
+func startWait(cmd *exec.Cmd) *procWait {
+	w := &procWait{done: make(chan struct{})}
+	go func() {
+		w.err = cmd.Wait()
+		close(w.done)
+	}()
+	return w
 }
 
 func NewManager() *Manager {
@@ -54,6 +72,7 @@ func (m *Manager) Start(config LaunchConfig) error {
 		arguments = []string{"serve", "--root", config.Root, "--listen", "127.0.0.1:0", "--version", config.Version}
 	}
 	command := exec.CommandContext(processContext, config.Executable, arguments...)
+	procutil.HideConsole(command)
 	command.Stdin = nil
 	stdout, err := command.StdoutPipe()
 	if err != nil {
@@ -69,8 +88,10 @@ func (m *Manager) Start(config LaunchConfig) error {
 		m.setFailed(err)
 		return err
 	}
-	wait := make(chan error, 1)
-	go func() { wait <- command.Wait() }()
+	if err := procutil.BindKillOnExit(command.Process); err != nil {
+		log.Printf("sourceplugin: failed to bind child process to exit job: %v", err)
+	}
+	proc := startWait(command)
 	ready := readReadyLine(stdout)
 
 	timer := time.NewTimer(startupTimeout)
@@ -84,16 +105,16 @@ func (m *Manager) Start(config LaunchConfig) error {
 		} else {
 			line = result.line
 		}
-	case waitErr := <-wait:
+	case <-proc.done:
 		reaped = true
-		err = fmt.Errorf("source plugin exited before readiness: %v", waitErr)
+		err = fmt.Errorf("source plugin exited before readiness: %v", proc.err)
 	case <-timer.C:
 		err = errors.New("source plugin readiness timed out")
 	}
 	if err != nil {
 		cancel()
 		if !reaped {
-			killAndWait(command, wait)
+			killAndWait(command, proc.done)
 		}
 		m.setFailed(err)
 		return err
@@ -102,7 +123,7 @@ func (m *Manager) Start(config LaunchConfig) error {
 	event, err := parseReadyEvent(line)
 	if err != nil {
 		cancel()
-		killAndWait(command, wait)
+		killAndWait(command, proc.done)
 		m.setFailed(err)
 		return err
 	}
@@ -115,15 +136,15 @@ func (m *Manager) Start(config LaunchConfig) error {
 		if err == nil {
 			now := time.Now().UnixMilli()
 			m.mu.Lock()
-			m.client, m.cmd, m.cancel = client, command, cancel
+			m.client, m.cmd, m.cancel, m.done = client, command, cancel, proc.done
 			m.status = Status{Phase: "ready", URL: event.URL, Manifest: &manifest, StartedAt: &now}
 			m.mu.Unlock()
-			go m.watch(command, wait)
+			go m.watch(command, proc)
 			return nil
 		}
 	}
 	cancel()
-	killAndWait(command, wait)
+	killAndWait(command, proc.done)
 	m.setFailed(err)
 	return err
 }
@@ -197,8 +218,8 @@ func (m *Manager) Stop() {
 
 func (m *Manager) stopLocked(phase string) {
 	m.mu.Lock()
-	cancel, command, client := m.cancel, m.cmd, m.client
-	m.cancel, m.cmd, m.client = nil, nil, nil
+	cancel, command, client, done := m.cancel, m.cmd, m.client, m.done
+	m.cancel, m.cmd, m.client, m.done = nil, nil, nil, nil
 	m.status = Status{Phase: phase}
 	m.mu.Unlock()
 	if client != nil {
@@ -207,36 +228,46 @@ func (m *Manager) stopLocked(phase string) {
 	if cancel != nil {
 		cancel()
 	}
-	if command != nil && command.Process != nil {
-		_ = command.Process.Kill()
+	if command != nil {
+		killAndWait(command, done)
 	}
 }
 
-func killAndWait(command *exec.Cmd, wait <-chan error) {
+func killAndWait(command *exec.Cmd, done <-chan struct{}) {
 	if command.Process != nil {
 		_ = command.Process.Kill()
 	}
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(shutdownTimeout)
+	defer timer.Stop()
 	select {
-	case <-wait:
-	case <-time.After(shutdownTimeout):
+	case <-done:
+	case <-timer.C:
 	}
 }
 
-func (m *Manager) watch(command *exec.Cmd, wait <-chan error) {
-	err := <-wait
+func (m *Manager) watch(command *exec.Cmd, proc *procWait) {
+	<-proc.done
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cmd != command {
+		m.mu.Unlock()
 		return
 	}
-	if m.client != nil {
-		m.client.Close()
-	}
-	m.client, m.cmd, m.cancel = nil, nil, nil
-	if err == nil {
+	client, cancel := m.client, m.cancel
+	m.client, m.cmd, m.cancel, m.done = nil, nil, nil, nil
+	if proc.err == nil {
 		m.status = Status{Phase: "stopped", Error: "source plugin exited"}
 	} else {
 		m.status = Status{Phase: "failed", Error: "source plugin exited unexpectedly"}
+	}
+	m.mu.Unlock()
+	if client != nil {
+		client.Close()
+	}
+	if cancel != nil {
+		cancel()
 	}
 }
 

@@ -1,6 +1,6 @@
 //go:build windows
 
-package mpv
+package procutil
 
 import (
 	"os/exec"
@@ -12,15 +12,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// 起来的子进程（真机上是 mpv）进了 KILL_ON_JOB_CLOSE 的作业：nagare 被硬杀时系统会把它一起结束。
+// 子进程进入 KILL_ON_JOB_CLOSE 作业后，宿主异常退出时系统会将其一并终止。
 func TestChildJoinsKillOnCloseJob(t *testing.T) {
 	cmd := exec.Command("cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul")
+	HideConsole(cmd)
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
-	require.NoError(t, assignToJob(cmd.Process.Pid))
+	require.NoError(t, BindKillOnExit(cmd.Process))
 
 	j, err := killOnExitJob()
 	require.NoError(t, err)

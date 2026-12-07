@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nagare-project/nagare/internal/procutil"
 )
 
 // MinVersion 是允许的最低 mpv 版本。
@@ -99,6 +101,7 @@ func realRunMPVVersion(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeoutForTest)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--version")
+	procutil.HideConsole(cmd)
 	cmd.WaitDelay = versionKillGrace
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
