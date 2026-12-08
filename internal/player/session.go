@@ -52,6 +52,9 @@ type session struct {
 	uiCtx context.Context
 	// assWriteMu 串行化对 sess.assTarget 的原子写盘，避免拖动样式滑块与切源并发 rename 竞争。
 	assWriteMu sync.Mutex
+	// trackMu 串行化对 mpv 弹幕轨的挂载与热重载，避免初始编排与手动换源并发重复 sub-add。
+	trackMu      sync.Mutex
+	trackMounted bool
 	// endOnce：收尾（最后一次进度、删弹幕文件、回写账号）每集恰好一次。
 	endOnce sync.Once
 	// syncOnce：「看完」回写每集至多发一次。
@@ -130,7 +133,8 @@ func (s *session) applyDanmaku(binding store.Binding, title, assPath string, dan
 }
 
 // applyDanmakuResolved 一次性写入后台弹幕解析的全部产出（绑定、ASS、原始评论缓存、热力图与剧集列表）。
-// 若解析途中用户已经手动切换过弹幕源（dmSeq > 0），保留用户的手动弹幕，只按需补全用于进度回写的作品身份。
+// 若解析途中用户已经手动切换过弹幕源（dmSeq > 0），保留用户的手动弹幕，只按需补全用于进度回写的作品身份，
+// 并返回合并后的 Binding 与 shouldPersist=true，由调用方在锁外回写 Store 保证持久化一致。
 func (s *session) applyDanmakuResolved(
 	binding store.Binding,
 	title, assPath string,
@@ -140,9 +144,11 @@ func (s *session) applyDanmakuResolved(
 	heatmapWithDuration bool,
 	episodes []uiDanmakuEpisode,
 	allLoaded bool,
-) {
+) (store.Binding, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var merged store.Binding
+	shouldPersist := false
 	if s.dmSeq == 0 {
 		s.binding = binding
 		if title != "" {
@@ -170,6 +176,10 @@ func (s *session) applyDanmakuResolved(
 		if s.binding.CoverURL == "" && binding.CoverURL != "" {
 			s.binding.CoverURL = binding.CoverURL
 		}
+		if s.binding.DandanEpisodeID > 0 {
+			merged = s.binding
+			shouldPersist = true
+		}
 	}
 	if s.dmEpSeq == 0 {
 		if binding.DandanAnimeID > 0 {
@@ -186,6 +196,7 @@ func (s *session) applyDanmakuResolved(
 			s.dmAllLoaded = allLoaded
 		}
 	}
+	return merged, shouldPersist
 }
 
 func (s *session) degradeDanmaku(reason string) {
@@ -241,8 +252,30 @@ type mpvTrack struct {
 //
 // 任何一步失败都只降级弹幕，绝不影响播放本身。
 func (m *Manager) arrangeTracks(sess *session) {
+	if sess == nil || sess.player == nil {
+		return
+	}
+	sess.trackMu.Lock()
+	defer sess.trackMu.Unlock()
+	m.arrangeTracksLocked(sess, false)
+}
+
+// arrangeTracksLocked 需由调用方持有 sess.trackMu。若本会话已经成功 sub-add 过 nagare-danmaku，
+// 仅按需热重载或恢复可见性，绝不重复 sub-add 同名外挂轨。
+func (m *Manager) arrangeTracksLocked(sess *session, forceVisible bool) {
 	assPath := sess.assPathSnapshot()
 	if assPath == "" {
+		return
+	}
+	if sess.trackMounted {
+		if forceVisible {
+			if existingID, dialogueSubs, err := findDanmakuTrack(sess.player); err == nil && existingID > 0 {
+				if err := sess.player.ReloadSubID(existingID); err != nil {
+					log.Printf("player: 热重载弹幕轨失败：%v", err)
+				}
+				setDanmakuVisibility(sess.player, dialogueSubs, true)
+			}
+		}
 		return
 	}
 	// 第三参 "auto"：只挂载不选中，选择权留给下面的编排。
@@ -250,6 +283,7 @@ func (m *Manager) arrangeTracks(sess *session) {
 		sess.degradeDanmaku("挂载弹幕轨失败：" + err.Error())
 		return
 	}
+	sess.trackMounted = true
 
 	danmakuID, dialogueSubs, err := findDanmakuTrack(sess.player)
 	if err != nil {
@@ -277,6 +311,10 @@ func (m *Manager) arrangeTracks(sess *session) {
 			sess.degradeDanmaku("选中弹幕轨失败：" + err.Error())
 			return
 		}
+	}
+	if forceVisible {
+		setDanmakuVisibility(sess.player, dialogueSubs, true)
+		return
 	}
 	// 用户在播放器里关过弹幕：这一集也先关着（界面上的「弹」按钮随时能再打开）
 	if m.opts.Store.PlayerConfig().DanmakuHidden {

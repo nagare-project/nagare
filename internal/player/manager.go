@@ -394,7 +394,9 @@ func (m *Manager) resolveDanmaku(sess *session) {
 			}
 		}
 	}
-	sess.applyDanmakuResolved(binding, pickTitle(binding, sess.item), assPath, dan, comments, hm, hmWithDur, eps, allLoaded)
+	if merged, shouldPersist := sess.applyDanmakuResolved(binding, pickTitle(binding, sess.item), assPath, dan, comments, hm, hmWithDur, eps, allLoaded); shouldPersist && sess.item.FileID != "" && m.opts.Store != nil {
+		m.saveBinding(sess.item.FileID, merged)
+	}
 	if binding.Episode > 0 {
 		m.warmEpisodeSpace(binding.AnilistID)
 	}

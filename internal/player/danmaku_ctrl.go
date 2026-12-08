@@ -511,13 +511,15 @@ func (m *Manager) reloadDanmakuTrack(sess *session) error {
 	if sess == nil || sess.player == nil {
 		return nil
 	}
+	sess.trackMu.Lock()
+	defer sess.trackMu.Unlock()
 	danmakuID, _, err := findDanmakuTrack(sess.player)
 	if err != nil {
 		return err
 	}
 	if danmakuID == 0 {
 		if sess.assPathSnapshot() != "" {
-			m.arrangeTracks(sess)
+			m.arrangeTracksLocked(sess, false)
 		}
 		return nil
 	}
@@ -534,18 +536,9 @@ func (m *Manager) mountOrReloadDanmakuTrack(sess *session) {
 	if sess == nil || sess.player == nil {
 		return
 	}
-	danmakuID, dialogueSubs, err := findDanmakuTrack(sess.player)
-	if err == nil && danmakuID > 0 {
-		if err := sess.player.ReloadSubID(danmakuID); err != nil {
-			log.Printf("player: 热重载弹幕轨失败：%v", err)
-		}
-		setDanmakuVisibility(sess.player, dialogueSubs, true)
-		return
-	}
-	m.arrangeTracks(sess)
-	if _, dialogueSubs, err := findDanmakuTrack(sess.player); err == nil {
-		setDanmakuVisibility(sess.player, dialogueSubs, true)
-	}
+	sess.trackMu.Lock()
+	defer sess.trackMu.Unlock()
+	m.arrangeTracksLocked(sess, true)
 }
 
 func setDanmakuVisibility(pl *mpv.Player, dialogueSubs int, visible bool) {
@@ -727,11 +720,35 @@ func (m *Manager) handleDanmakuSource(sess *session, args []string) {
 			hmWithDur = dur > 0
 		}
 
+		// 若初始解析已落盘但尚未写回内存，落盘前先继承 Store 中已有的作品身份，防止覆盖丢失 AnilistID/Episode。
+		var persisted store.Binding
+		hasPersisted := false
+		if sess.item.FileID != "" && m.opts.Store != nil {
+			if cur, ok := m.opts.Store.Binding(sess.item.FileID); ok && m.agreesWithAssociation(sess.item.FileID, cur) {
+				persisted = cur
+				hasPersisted = true
+			}
+		}
+
 		var updatedBinding store.Binding
 		sess.mu.Lock()
 		if sess.dmSeq != seq || baseCtx.Err() != nil {
 			sess.mu.Unlock()
 			return
+		}
+		if hasPersisted {
+			if sess.binding.AnilistID == 0 && persisted.AnilistID > 0 {
+				sess.binding.AnilistID = persisted.AnilistID
+			}
+			if sess.binding.Episode == 0 && persisted.Episode > 0 {
+				sess.binding.Episode = persisted.Episode
+			}
+			if sess.binding.Title == "" && persisted.Title != "" {
+				sess.binding.Title = persisted.Title
+			}
+			if sess.binding.CoverURL == "" && persisted.CoverURL != "" {
+				sess.binding.CoverURL = persisted.CoverURL
+			}
 		}
 		sess.comments = comments
 		sess.heatmap = hm
@@ -997,6 +1014,9 @@ func (m *Manager) startDanmakuSearch(sess *session, kw string) {
 		} else {
 			items := make([]uiDanmakuSearchItem, 0, len(res))
 			for _, r := range res {
+				if r.DandanAnimeID <= 0 && r.BgmID <= 0 {
+					continue
+				}
 				items = append(items, uiDanmakuSearchItem{
 					Source:        r.Source,
 					Title:         firstNonEmpty(r.TitleChinese, r.Title),
@@ -1053,6 +1073,7 @@ func (m *Manager) handleDanmakuPickAnime(sess *session, args []string) {
 	dandanAnimeID, err1 := strconv.ParseInt(args[1], 10, 64)
 	bgmID, err2 := strconv.Atoi(args[2])
 	if err1 != nil || err2 != nil || (dandanAnimeID <= 0 && bgmID <= 0) {
+		m.uiToast(sess, "无法载入该作品剧集", "缺少弹幕来源标识")
 		return
 	}
 	title := strings.TrimSpace(strings.Join(args[3:], " "))

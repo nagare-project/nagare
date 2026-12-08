@@ -889,6 +889,8 @@ function M.draw(c)
 		border = math.max(1, s),
 		border_color = T.color.popover_border,
 	})
+	-- 登记卡片底板兜底热区，阻止卡片内留白区域的点击穿透到底下进度条或下一集卡片
+	core.add_element("dm_card_bg", x1, y1, x2, y2, nil)
 
 	local ix1, ix2, iy = x1 + PAD * s, x2 - PAD * s, y1 + PAD * s
 	if view == "tune" then

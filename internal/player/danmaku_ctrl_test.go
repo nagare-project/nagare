@@ -734,3 +734,154 @@ func TestDanmakuSearchRaceStaleResultDropped(t *testing.T) {
 	assert.Equal(t, "NEW-RESULT", st.Danmaku.SearchResults[0].Title)
 	assert.Equal(t, "new", st.Danmaku.SearchQuery)
 }
+
+func TestDanmakuSourceRaceWithResolvePreservesIdentityAndAvoidsDuplicateSubAdd(t *testing.T) {
+	autoStarted := make(chan struct{})
+	autoRelease := make(chan struct{})
+	var autoOnce sync.Once
+
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     154587,
+			DandanAnimeID: 18430,
+			BgmID:         400602,
+			TitleChinese:  "葬送的芙莉莲",
+			EpisodeMap: map[int]animego.EpisodeRef{
+				3: {DandanEpisodeID: 184300003, Title: "第3话"},
+				4: {DandanEpisodeID: 184300004, Title: "第4话"},
+			},
+		},
+		commentsFn: func(_ context.Context, episodeID int64) ([]danmaku.Comment, error) {
+			if episodeID == 184300003 {
+				autoOnce.Do(func() { close(autoStarted) })
+				<-autoRelease
+				return sampleComments("auto"), nil
+			}
+			return sampleComments("manual"), nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	var tracksMu sync.Mutex
+	tracks := []mpvTrack{
+		{ID: 1, Type: "sub", Title: "简中", External: false},
+	}
+	nextID := 2
+	h.fake.OnCommand("get_property", func(cmd []any) *mpvtest.Reply {
+		if len(cmd) >= 2 && cmd[1] == "track-list" {
+			tracksMu.Lock()
+			cp := append([]mpvTrack(nil), tracks...)
+			tracksMu.Unlock()
+			return &mpvtest.Reply{Data: cp}
+		}
+		return nil
+	})
+	h.fake.OnCommand("sub-add", func(cmd []any) *mpvtest.Reply {
+		if len(cmd) >= 4 && cmd[3] == danmakuTrackTitle {
+			tracksMu.Lock()
+			tracks = append(tracks, mpvTrack{ID: nextID, Type: "sub", Title: danmakuTrackTitle, External: true})
+			nextID++
+			tracksMu.Unlock()
+		}
+		return nil
+	})
+
+	_, pb := h.play(t)
+	defer h.m.Stop()
+	fileID := h.item.FileID
+
+	// 等到 resolveDanmaku 已完成 ensureBinding 并卡在拉取自动匹配的评论处
+	select {
+	case <-autoStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("初始弹幕拉取未启动")
+	}
+
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+	pushUIEvent(t, h.fake, "ready")
+
+	// 在 resolveDanmaku 尚未结束前，用户提前手动切到第 4 集
+	pushUIEvent(t, h.fake, "danmaku-source", "184300004")
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && !st.Danmaku.Loading && st.Danmaku.EpisodeID == 184300004
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 此时 Store 里必须已经保住 AnilistID/Episode，同时记录手动弹幕剧集 ID
+	bMid, ok := h.st.Binding(fileID)
+	require.True(t, ok)
+	assert.Equal(t, 154587, bMid.AnilistID, "切源落盘不得抹掉 Store 中已有的 AnilistID")
+	assert.Equal(t, 3, bMid.Episode, "切源落盘不得抹掉 Store 中已有的 Episode")
+	assert.Equal(t, int64(184300004), bMid.DandanEpisodeID)
+
+	// 放行初始 resolveDanmaku，触发 maybeArrange(w)
+	close(autoRelease)
+	require.True(t, waitTimeout(&h.m.resolving, 3*time.Second))
+
+	// 等待 watchWindow 消费完 danmakuReady
+	require.Eventually(t, func() bool {
+		select {
+		case <-pb.episode().danmakuReady:
+			return true
+		default:
+			return false
+		}
+	}, 3*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+
+	// 绝不能重复 sub-add 两条 nagare-danmaku
+	subAdds := h.fake.CommandsWith("sub-add")
+	assert.Len(t, subAdds, 1, "并发手动换源后 maybeArrange 不得重复 sub-add 第二条弹幕轨")
+
+	// 最终 Store 与内存都必须保留 AnilistID/Episode + 手动弹幕 ID
+	bFinal, ok := h.st.Binding(fileID)
+	require.True(t, ok)
+	assert.Equal(t, 154587, bFinal.AnilistID)
+	assert.Equal(t, 3, bFinal.Episode)
+	assert.Equal(t, int64(184300004), bFinal.DandanEpisodeID)
+
+	memFinal := pb.episode().bindingSnapshot()
+	assert.Equal(t, 154587, memFinal.AnilistID)
+	assert.Equal(t, 3, memFinal.Episode)
+	assert.Equal(t, int64(184300004), memFinal.DandanEpisodeID)
+}
+
+func TestDanmakuSearchFiltersMissingIDsAndPickAnimeInvalidToasts(t *testing.T) {
+	client := &dandanFakeClient{
+		searchFn: func(_ context.Context, _ string) ([]animego.DandanSearchResult, error) {
+			return []animego.DandanSearchResult{
+				{Source: "animeCache", Title: "无弹幕ID缓存项", AnilistID: 999, DandanAnimeID: 0, BgmID: 0},
+				{Source: "dandanplay", Title: "有效弹幕作品", DandanAnimeID: 18430, Episodes: 28},
+			}, nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	h.play(t)
+	defer h.m.Stop()
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+	pushUIEvent(t, h.fake, "ready")
+
+	pushUIEvent(t, h.fake, "danmaku-search", "芙莉莲")
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && !st.Danmaku.Searching && st.Danmaku.SearchQuery == "芙莉莲"
+	}, 3*time.Second, 10*time.Millisecond)
+
+	st, ok := latestUIState(t, h.fake)
+	require.True(t, ok)
+	require.Len(t, st.Danmaku.SearchResults, 1, "同时缺 dandanAnimeId 和 bgmId 的不可选结果必须过滤")
+	assert.Equal(t, "有效弹幕作品", st.Danmaku.SearchResults[0].Title)
+
+	pushUIEvent(t, h.fake, "danmaku-pick-anime", "0", "0", "无效作品")
+	require.Eventually(t, func() bool {
+		for _, c := range h.fake.CommandsWith("script-message-to", "nagare", "toast") {
+			if len(c) >= 4 && c[3] == "无法载入该作品剧集" {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 10*time.Millisecond)
+}

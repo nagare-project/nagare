@@ -240,6 +240,7 @@ int nagare_desktop_prompt_text(uint64_t token, const char *title, const char *pl
 
 void nagare_desktop_prompt_cancel(uint64_t token) {
   NagarePromptState *state = nil;
+  BOOL shouldSignal = NO;
   pthread_mutex_lock(&gPromptMu);
   if (token > gMaxCancelledToken) {
     gMaxCancelledToken = token;
@@ -250,14 +251,18 @@ void nagare_desktop_prompt_cancel(uint64_t token) {
     state.cancelled = YES;
     if (!state.signaled) {
       state.signaled = YES;
-      dispatch_semaphore_signal(state.sem);
+      shouldSignal = YES;
     }
   }
   pthread_mutex_unlock(&gPromptMu);
   if (!state) return;
+  // 先把 dismissOnMain 排入主队列再唤醒 Go 信号量，确保后续重入的 presentPrompt 一定排在关闭动作之后。
   nagareOnMain(^{
     [state dismissOnMain];
   });
+  if (shouldSignal) {
+    dispatch_semaphore_signal(state.sem);
+  }
 }
 
 void nagare_desktop_prompt_focus(void) {
