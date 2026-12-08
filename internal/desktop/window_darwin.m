@@ -575,7 +575,7 @@ WKWebView *nagareWebView(void) {
 
 // 把窗口提到前面：关掉的（红钮 / ⌘W 只是藏起来）、最小化的、⌘H 隐藏的都算。点 Dock、托盘「打开 nagare」、
 // 访达里再开一次 .app、终端里再启动一次（POST /api/window/show）都走这里。
-static void bringToFront(void) {
+void nagareBringToFront(void) {
   gHideAfterFullscreen = NO;  // 全屏时关了窗、正在退全屏：用户又要它了，退完别再藏
   if (NSApp.isHidden) [NSApp unhide:nil];
   if (gWin.isMiniaturized) [gWin deminiaturize:nil];
@@ -584,6 +584,11 @@ static void bringToFront(void) {
   // 终端里再启动一次时前台是终端：macOS 14 起激活要「协商」，系统可以不让我们抢前台（用新 SDK 链接时）。
   // 那样窗口至少要浮到别的应用前面让人看见，键盘焦点留在原处。已经激活了的话这一句什么都不改。
   [gWin orderFrontRegardless];
+}
+
+void nagareRestoreFocus(void) {
+  if (!gWin) return;
+  [gWin makeFirstResponder:(gPlaying ? gVideo : gWeb)];
 }
 
 // ───────────────────────── C 接口 ─────────────────────────
@@ -659,7 +664,7 @@ void nagare_desktop_init(const char *url, const char *origin) {
 void nagare_desktop_show(void) {
   nagareOnMain(^{
     ensureWindow();
-    bringToFront();
+    nagareBringToFront();
   });
 }
 
@@ -669,7 +674,7 @@ void nagare_desktop_open(const char *url) {
     ensureWindow();
     NSURL *nu = [NSURL URLWithString:u];
     if (nu) [gWeb loadRequest:[NSURLRequest requestWithURL:nu]];
-    bringToFront();
+    nagareBringToFront();
   });
 }
 

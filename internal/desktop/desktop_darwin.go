@@ -15,14 +15,84 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/nagare-project/nagare/internal/mpv"
 )
 
+var (
+	promptBusy atomic.Bool
+	promptSeq  atomic.Uint64
+
+	// 测试钩子：默认指向真实 cgo 调用，单测可替换以验证并发守卫、裁剪与取消路径。
+	promptRunFn    = cPromptRun
+	promptCancelFn = cPromptCancel
+	promptFocusFn  = cPromptFocus
+)
+
 // Available 报告这个构建里有没有桌面窗口：带 libmpv 标签的 macOS cgo 构建恒为真。
 // 能不能用还要看有没有 Cocoa 事件循环（托盘），由调用方判断。
 func Available() bool { return true }
+
+// SupportsPrompt 报告当前构建是否支持原生文本输入弹窗（完整支持 macOS 原生中文输入法）。
+func SupportsPrompt() bool { return true }
+
+// PromptText 在桌面窗口上弹出原生文本输入框，阻塞直到用户确认、取消或 ctx 结束。
+// 返回去除首尾空白后的输入文本；用户取消、并发重入或 ctx 取消时返回 "", false。
+func PromptText(ctx context.Context, title, placeholder, initial string) (string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "", false
+	}
+	if !promptBusy.CompareAndSwap(false, true) {
+		promptFocusFn()
+		return "", false
+	}
+	defer promptBusy.Store(false)
+
+	token := promptSeq.Add(1)
+	stopCancel := context.AfterFunc(ctx, func() {
+		promptCancelFn(token)
+	})
+	defer stopCancel()
+
+	text, ok := promptRunFn(token, title, placeholder, initial)
+	if !ok || ctx.Err() != nil {
+		return "", false
+	}
+	return strings.TrimSpace(text), true
+}
+
+func cPromptRun(token uint64, title, placeholder, initial string) (string, bool) {
+	ct := C.CString(title)
+	cp := C.CString(placeholder)
+	ci := C.CString(initial)
+	defer C.free(unsafe.Pointer(ct))
+	defer C.free(unsafe.Pointer(cp))
+	defer C.free(unsafe.Pointer(ci))
+
+	var out *C.char
+	ok := C.nagare_desktop_prompt_text(C.uint64_t(token), ct, cp, ci, &out)
+	if out != nil {
+		defer C.free(unsafe.Pointer(out))
+	}
+	if ok == 0 {
+		return "", false
+	}
+	return C.GoString(out), true
+}
+
+func cPromptCancel(token uint64) {
+	C.nagare_desktop_prompt_cancel(C.uint64_t(token))
+}
+
+func cPromptFocus() {
+	C.nagare_desktop_prompt_focus()
+}
 
 // Init 记下界面地址与允许的源，不建窗口（NSApp 那时可能还没跑起来）。
 func Init(o Options) {

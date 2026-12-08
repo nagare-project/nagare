@@ -3,6 +3,8 @@
 #ifndef NAGARE_DESKTOP_DARWIN_H
 #define NAGARE_DESKTOP_DARWIN_H
 
+#include <stdint.h>
+
 // 桌面窗口的 C 接口（desktop_darwin.go 调用）。任意线程可调：内部一律切到主线程做
 // （AppKit 与 render API 都要求主线程；切换时连 NSTerminateLater 期间的模态 run loop 也算进去）。
 
@@ -38,6 +40,16 @@ int nagare_desktop_start(const nagare_mpv_opt *opts, int n, char **err);
 int nagare_desktop_load(const nagare_mpv_opt *opts, int n, const char *media, char **err);
 // 起播半路失败：收掉这个会话并换回网页。
 void nagare_desktop_abort(void);
+
+// 弹出原生文本输入框（挂在桌面窗口上的 sheet，没有可见窗口时退到模态框）：阻塞到用户确认、取消或被
+// nagare_desktop_prompt_cancel 打断；主线程事件循环全程不阻塞（画面照常播放、中文输入法正常工作）。
+// 返回 1 表示用户确认且 *outText 是 malloc 出来的 UTF-8 字符串（调用方 free）；返回 0 表示取消或不可用。
+int nagare_desktop_prompt_text(uint64_t token, const char *title, const char *placeholder, const char *initial,
+                               char **outText);
+// 取消正在进行或排队的 token 对应输入框（任意线程可调；已关闭时为空操作）。
+void nagare_desktop_prompt_cancel(uint64_t token);
+// 若已有打开的输入框，把它提到前面并把焦点放回输入栏（任意线程可调）。
+void nagare_desktop_prompt_focus(void);
 
 // 网页层导航规则（nav_darwin.m）的 C 入口，给测试用：返回 0 放行、1 在窗口里开、2 交给默认浏览器、3 拦下。
 int nagare_nav_decision(const char *url, int newWindow, int subframe, const char *origin);

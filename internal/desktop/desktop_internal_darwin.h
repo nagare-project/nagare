@@ -52,5 +52,9 @@ NagareNav nagareNavDecision(NSURL *u, BOOL newWindow, BOOL subframe, NSString *o
 // ── window_darwin.m ──
 // 把当前的屏幕缩放发给界面（user-data/nagare/hidpi）；换屏、改缩放时调。
 void nagarePublishHidpi(void);
+// 把主窗口提到前面（只在主线程调）。
+void nagareBringToFront(void);
+// 把焦点放回当前可见层（播放时为画面层，否则为网页层；只在主线程调）。
+void nagareRestoreFocus(void);
 
 #endif

@@ -21,6 +21,12 @@ func Ready() error { return errors.New("这个构建没有桌面窗口") }
 // InProcess 报告 mpv 是不是跑在 nagare 进程里（桩里没有窗口，无从谈起）。
 func InProcess() bool { return false }
 
+// SupportsPrompt 报告当前构建是否支持原生文本输入弹窗（桩里永远为假）。
+func SupportsPrompt() bool { return false }
+
+// PromptText 在桩里不可用。
+func PromptText(context.Context, string, string, string) (string, bool) { return "", false }
+
 // Init 在桩里什么都不做。
 func Init(Options) {}
 
