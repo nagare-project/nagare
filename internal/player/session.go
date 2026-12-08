@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nagare-project/nagare/internal/danmaku"
 	"github.com/nagare-project/nagare/internal/library"
 	"github.com/nagare-project/nagare/internal/mpv"
 	"github.com/nagare-project/nagare/internal/store"
@@ -46,6 +47,11 @@ type session struct {
 	// 只有在同一个窗口里换到别的集时，才由换集那边调 cancel 让被换走那一集的解析收手。
 	ctx    context.Context
 	cancel context.CancelFunc
+	// uiCtx 用于弹幕面板触发的交互式后台动作（换源、全集载入、搜番、原生输入弹窗）：
+	// 换集或关窗任一发生即取消，避免关窗后弹窗滞留或向已关闭的 mpv 发 IPC。
+	uiCtx context.Context
+	// assWriteMu 串行化对 sess.assTarget 的原子写盘，避免拖动样式滑块与切源并发 rename 竞争。
+	assWriteMu sync.Mutex
 	// endOnce：收尾（最后一次进度、删弹幕文件、回写账号）每集恰好一次。
 	endOnce sync.Once
 	// syncOnce：「看完」回写每集至多发一次。
@@ -60,6 +66,26 @@ type session struct {
 	// nav 是这一集的前后邻居（开播时问一次 Navigator；切集失败时重问）。界面状态从网页那边
 	// （RefreshShaders）也会推，所以同样走 mu。
 	nav Neighbors
+
+	// 弹幕控制状态与本地缓存（同样走 mu）：
+	comments            []danmaku.Comment
+	heatmap             []float64
+	heatmapWithDuration bool
+	dmEpisodes          []uiDanmakuEpisode
+	dmAllLoaded         bool
+	dmLoadingAll        bool
+	dmLoading           bool
+	dmAnimeID           int64
+	dmBgmID             int
+	dmAnimeTitle        string
+	dmEpisodeLabel      string
+	dmSearching         bool
+	dmSearchQuery       string
+	dmSearchResults     []uiDanmakuSearchItem
+	dmSearchError       string
+	dmSeq               uint64
+	dmEpSeq             uint64
+	dmSearchSeq         uint64
 }
 
 func (s *session) navSnapshot() Neighbors {
@@ -100,14 +126,66 @@ func (s *session) assPathSnapshot() string {
 
 // applyDanmaku 是后台解析的落点：一次性写入匹配结果、字幕路径与弹幕状态。
 func (s *session) applyDanmaku(binding store.Binding, title, assPath string, dan DanmakuInfo) {
+	s.applyDanmakuResolved(binding, title, assPath, dan, nil, nil, false, nil, false)
+}
+
+// applyDanmakuResolved 一次性写入后台弹幕解析的全部产出（绑定、ASS、原始评论缓存、热力图与剧集列表）。
+// 若解析途中用户已经手动切换过弹幕源（dmSeq > 0），保留用户的手动弹幕，只按需补全用于进度回写的作品身份。
+func (s *session) applyDanmakuResolved(
+	binding store.Binding,
+	title, assPath string,
+	dan DanmakuInfo,
+	comments []danmaku.Comment,
+	heatmap []float64,
+	heatmapWithDuration bool,
+	episodes []uiDanmakuEpisode,
+	allLoaded bool,
+) {
 	s.mu.Lock()
-	s.binding = binding
-	if title != "" {
-		s.title = title
+	defer s.mu.Unlock()
+	if s.dmSeq == 0 {
+		s.binding = binding
+		if title != "" {
+			s.title = title
+		}
+		s.assPath = assPath
+		s.danmaku = dan
+		s.comments = comments
+		s.heatmap = heatmap
+		s.heatmapWithDuration = heatmapWithDuration
+		if assPath != "" || binding.DandanEpisodeID > 0 {
+			s.dmEpisodeLabel = episodeLabelForBinding(binding, s.item, episodes)
+		}
+	} else {
+		// 用户已手动换源：不覆盖手动弹幕，仅在尚未有作品身份时补上 AnilistID/Episode/Title/CoverURL 供回写。
+		if s.binding.AnilistID == 0 && binding.AnilistID > 0 {
+			s.binding.AnilistID = binding.AnilistID
+		}
+		if s.binding.Episode == 0 && binding.Episode > 0 {
+			s.binding.Episode = binding.Episode
+		}
+		if s.binding.Title == "" && binding.Title != "" {
+			s.binding.Title = binding.Title
+		}
+		if s.binding.CoverURL == "" && binding.CoverURL != "" {
+			s.binding.CoverURL = binding.CoverURL
+		}
 	}
-	s.assPath = assPath
-	s.danmaku = dan
-	s.mu.Unlock()
+	if s.dmEpSeq == 0 {
+		if binding.DandanAnimeID > 0 {
+			s.dmAnimeID = binding.DandanAnimeID
+		}
+		if binding.BgmID > 0 {
+			s.dmBgmID = binding.BgmID
+		}
+		if s.dmAnimeTitle == "" {
+			s.dmAnimeTitle = firstNonEmpty(binding.Title, parsedTitle(s.item))
+		}
+		if len(episodes) > 0 {
+			s.dmEpisodes = cloneEpisodes(episodes)
+			s.dmAllLoaded = allLoaded
+		}
+	}
 }
 
 func (s *session) degradeDanmaku(reason string) {
@@ -173,21 +251,10 @@ func (m *Manager) arrangeTracks(sess *session) {
 		return
 	}
 
-	var tracks []mpvTrack
-	if err := sess.player.GetProperty("track-list", &tracks); err != nil {
+	danmakuID, dialogueSubs, err := findDanmakuTrack(sess.player)
+	if err != nil {
 		sess.degradeDanmaku("读取轨道列表失败：" + err.Error())
 		return
-	}
-	danmakuID, dialogueSubs := 0, 0
-	for _, t := range tracks {
-		if t.Type != "sub" {
-			continue
-		}
-		if t.External && t.Title == danmakuTrackTitle {
-			danmakuID = t.ID
-			continue
-		}
-		dialogueSubs++
 	}
 	if danmakuID == 0 {
 		sess.degradeDanmaku("弹幕轨挂载后未在轨道列表中出现")

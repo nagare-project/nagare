@@ -1,0 +1,736 @@
+package player
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/nagare-project/nagare/internal/animego"
+	"github.com/nagare-project/nagare/internal/danmaku"
+	"github.com/nagare-project/nagare/internal/mpv/mpvtest"
+	"github.com/nagare-project/nagare/internal/store"
+)
+
+// dandanFakeClient 实现 AnimegoClient + dandanClient，供弹幕控制全链路测试使用。
+type dandanFakeClient struct {
+	mu sync.Mutex
+
+	matchRes   animego.MatchResult
+	matchErr   error
+	matchCalls atomic.Int32
+
+	commentsFn    func(ctx context.Context, episodeID int64) ([]danmaku.Comment, error)
+	commentsCalls atomic.Int32
+
+	searchFn    func(ctx context.Context, keyword string) ([]animego.DandanSearchResult, error)
+	searchCalls atomic.Int32
+
+	episodesFn    func(ctx context.Context, dandanAnimeID int64, bgmID int) (animego.DandanEpisodeList, error)
+	episodesCalls atomic.Int32
+}
+
+func (c *dandanFakeClient) Match(_ context.Context, _ animego.MatchInput) (animego.MatchResult, error) {
+	c.matchCalls.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.matchRes, c.matchErr
+}
+
+func (c *dandanFakeClient) Comments(ctx context.Context, episodeID int64) ([]danmaku.Comment, error) {
+	c.commentsCalls.Add(1)
+	c.mu.Lock()
+	fn := c.commentsFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, episodeID)
+	}
+	return nil, nil
+}
+
+func (c *dandanFakeClient) EnsureSubscription(context.Context, int) error { return nil }
+func (c *dandanFakeClient) MarkWatched(context.Context, int, int) error   { return nil }
+func (c *dandanFakeClient) LoggedIn() bool                                { return false }
+
+func (c *dandanFakeClient) DandanSearch(ctx context.Context, keyword string) ([]animego.DandanSearchResult, error) {
+	c.searchCalls.Add(1)
+	c.mu.Lock()
+	fn := c.searchFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, keyword)
+	}
+	return nil, nil
+}
+
+func (c *dandanFakeClient) DandanEpisodes(ctx context.Context, dandanAnimeID int64, bgmID int) (animego.DandanEpisodeList, error) {
+	c.episodesCalls.Add(1)
+	c.mu.Lock()
+	fn := c.episodesFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, dandanAnimeID, bgmID)
+	}
+	return animego.DandanEpisodeList{}, nil
+}
+
+func pushUIEvent(t *testing.T, f *mpvtest.Fake, args ...string) {
+	t.Helper()
+	all := make([]any, 0, len(args)+1)
+	all = append(all, "nagare-event")
+	for _, a := range args {
+		all = append(all, a)
+	}
+	f.Push(t, map[string]any{"event": "client-message", "args": all})
+}
+
+func latestUIState(t *testing.T, f *mpvtest.Fake) (uiState, bool) {
+	t.Helper()
+	cmds := f.CommandsWith("script-message-to", "nagare", "state")
+	if len(cmds) == 0 {
+		return uiState{}, false
+	}
+	last := cmds[len(cmds)-1]
+	if len(last) < 4 {
+		return uiState{}, false
+	}
+	raw, ok := last[3].(string)
+	if !ok {
+		return uiState{}, false
+	}
+	var st uiState
+	require.NoError(t, json.Unmarshal([]byte(raw), &st))
+	return st, true
+}
+
+func sampleComments(tag string) []danmaku.Comment {
+	return []danmaku.Comment{
+		{CID: 1, P: "10.0,1,16777215", Text: tag + "-a"},
+		{CID: 2, P: "120.0,1,16777215", Text: tag + "-b"},
+		{CID: 3, P: "600.0,5,16777215", Text: tag + "-c"},
+	}
+}
+
+func TestDanmakuStyleLocalHotReloadAndReset(t *testing.T) {
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     154587,
+			DandanAnimeID: 18430,
+			BgmID:         400602,
+			TitleChinese:  "葬送的芙莉莲",
+			EpisodeMap: map[int]animego.EpisodeRef{
+				3: {DandanEpisodeID: 184300003, Title: "第3话"},
+			},
+		},
+		commentsFn: func(_ context.Context, _ int64) ([]danmaku.Comment, error) {
+			return sampleComments("orig"), nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	// 同时存在对白字幕轨(id=1)与弹幕轨(id=2)：热重载必须只重载 id=2，绝不碰 id=1。
+	h.fake.SetProp("track-list", []map[string]any{
+		{"id": 1, "type": "sub", "title": "简体中文", "external": false},
+		{"id": 2, "type": "sub", "title": danmakuTrackTitle, "external": true},
+	})
+	_, pb := h.play(t)
+	h.fake.PushProperty(t, "duration", 1440.0)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+	require.Eventually(t, func() bool {
+		return len(h.fake.CommandsWith("set_property", "secondary-sid", 2)) == 1
+	}, 3*time.Second, 10*time.Millisecond)
+
+	sess := pb.episode()
+	beforeASS, err := os.ReadFile(sess.assTarget)
+	require.NoError(t, err)
+	assert.Contains(t, string(beforeASS), "orig-a")
+	assert.Equal(t, int32(1), client.commentsCalls.Load())
+
+	// 发送样式微调：持久化、零网络本地重渲染 ASS、仅调用 sub-reload 2。
+	pushUIEvent(t, h.fake, "danmaku-style", "50", "0.5", "64", "8.5")
+
+	require.Eventually(t, func() bool {
+		return len(h.fake.CommandsWith("sub-reload", 2)) == 1
+	}, 3*time.Second, 10*time.Millisecond, "样式微调必须只对弹幕轨 id=2 发 sub-reload")
+
+	assert.Empty(t, h.fake.CommandsWith("sub-reload", 1), "绝不能重载对白字幕轨 id=1")
+	assert.Equal(t, int32(1), client.commentsCalls.Load(), "样式微调必须零网络请求")
+
+	cfg := h.st.PlayerConfig()
+	require.NotNil(t, cfg.Danmaku)
+	require.NotNil(t, cfg.Danmaku.Opacity)
+	assert.Equal(t, 50, *cfg.Danmaku.Opacity)
+	assert.InDelta(t, 0.5, *cfg.Danmaku.DisplayRatio, 1e-6)
+	assert.Equal(t, 64, *cfg.Danmaku.FontSize)
+	assert.InDelta(t, 8.5, *cfg.Danmaku.ScrollDur, 1e-6)
+
+	styledASS, err := os.ReadFile(sess.assTarget)
+	require.NoError(t, err)
+	assert.NotEqual(t, string(beforeASS), string(styledASS), "ASS 文件应按新样式重新生成")
+	assert.Contains(t, string(styledASS), ",64,")
+
+	// 恢复默认：清空 Danmaku 配置、零网络重渲染并推回默认状态 + toast。
+	pushUIEvent(t, h.fake, "danmaku-reset")
+
+	require.Eventually(t, func() bool {
+		return len(h.fake.CommandsWith("sub-reload", 2)) == 2
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), client.commentsCalls.Load(), "恢复默认必须零网络请求")
+	assert.Nil(t, h.st.PlayerConfig().Danmaku)
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil &&
+			st.Danmaku.Opacity == danmakuDefaultOpacity &&
+			st.Danmaku.Area == danmakuDefaultArea &&
+			st.Danmaku.FontSize == danmakuDefaultFontSize &&
+			st.Danmaku.ScrollDur == danmakuDefaultScrollDur
+	}, 3*time.Second, 10*time.Millisecond)
+
+	toasts := h.fake.CommandsWith("script-message-to", "nagare", "toast", "弹幕显示已恢复默认")
+	assert.NotEmpty(t, toasts)
+
+	resetASS, err := os.ReadFile(sess.assTarget)
+	require.NoError(t, err)
+	assert.Equal(t, string(beforeASS), string(resetASS), "恢复默认后 ASS 应与默认生成一致")
+}
+
+func TestDanmakuSourceSwitchPreservesProgressBindingAndRestoresVisibility(t *testing.T) {
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     154587,
+			DandanAnimeID: 18430,
+			BgmID:         400602,
+			TitleChinese:  "葬送的芙莉莲",
+			EpisodeMap: map[int]animego.EpisodeRef{
+				3: {DandanEpisodeID: 184300003, Title: "第3话"},
+				4: {DandanEpisodeID: 184300004, Title: "第4话 魂眠之地"},
+			},
+		},
+		commentsFn: func(_ context.Context, epID int64) ([]danmaku.Comment, error) {
+			if epID == 184300004 {
+				return []danmaku.Comment{
+					{CID: 10, P: "100.0,1,16777215", Text: "ep4-danmaku-1"},
+					{CID: 11, P: "105.0,1,16777215", Text: "ep4-danmaku-2"},
+				}, nil
+			}
+			return sampleComments("ep3"), nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	// 先模拟用户之前关掉了弹幕。
+	_, err := h.st.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = true })
+	require.NoError(t, err)
+	h.fake.SetProp("track-list", []map[string]any{
+		{"id": 1, "type": "sub", "title": "简体中文", "external": false},
+		{"id": 2, "type": "sub", "title": danmakuTrackTitle, "external": true},
+	})
+
+	_, pb := h.play(t)
+	h.fake.PushProperty(t, "duration", 1440.0)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+	require.Eventually(t, func() bool {
+		return len(h.fake.CommandsWith("set_property", "secondary-sub-visibility", false)) == 1
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 切换到第 4 集的弹幕源。
+	pushUIEvent(t, h.fake, "danmaku-source", "184300004")
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && !st.Danmaku.Loading && st.Danmaku.EpisodeID == 184300004
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 必须只更新 DandanEpisodeID / EpisodeTitle，绝不改 AnilistID / Episode（保护看完回写）。
+	sess := pb.episode()
+	b := sess.bindingSnapshot()
+	assert.Equal(t, 154587, b.AnilistID)
+	assert.Equal(t, 3, b.Episode, "本地文件的集号绝不能被弹幕切源覆盖")
+	assert.Equal(t, int64(184300004), b.DandanEpisodeID)
+	assert.Equal(t, "第4话 魂眠之地", b.EpisodeTitle)
+
+	persisted, ok := h.st.Binding(h.item.FileID)
+	require.True(t, ok)
+	assert.Equal(t, 154587, persisted.AnilistID)
+	assert.Equal(t, 3, persisted.Episode)
+	assert.Equal(t, int64(184300004), persisted.DandanEpisodeID)
+
+	// 热重载弹幕轨 + 强制打开弹幕可见性。
+	assert.NotEmpty(t, h.fake.CommandsWith("sub-reload", 2))
+	assert.NotEmpty(t, h.fake.CommandsWith("set_property", "secondary-sub-visibility", true))
+	assert.False(t, h.st.PlayerConfig().DanmakuHidden)
+
+	st, ok := latestUIState(t, h.fake)
+	require.True(t, ok)
+	require.NotNil(t, st.Danmaku)
+	assert.Equal(t, "第 4 集", st.Danmaku.EpLabel)
+	assert.Equal(t, 2, st.Danmaku.Count)
+	assert.Len(t, st.Danmaku.Heatmap, danmakuHeatmapBuckets)
+
+	assData, err := os.ReadFile(sess.assTarget)
+	require.NoError(t, err)
+	assert.Contains(t, string(assData), "ep4-danmaku-1")
+	assert.NotContains(t, string(assData), "ep3-a")
+}
+
+// 并发竞态回归测试：两次 danmaku-source 并发发起，第一个被通道卡住并在第二个完成后才返回；
+// 验证过期的第一个响应绝不能覆盖较新的第二个响应（内存状态、磁盘 ASS、持久化 Binding 均保持第二个）。
+func TestDanmakuSourceRaceStaleResponseDoesNotOverwriteNewer(t *testing.T) {
+	ep1Started := make(chan struct{})
+	ep1Release := make(chan struct{})
+	ep1Done := make(chan struct{})
+
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     100,
+			DandanAnimeID: 1000,
+			TitleChinese:  "竞态番",
+			EpisodeMap: map[int]animego.EpisodeRef{
+				3: {DandanEpisodeID: 100003, Title: "第3话"},
+				4: {DandanEpisodeID: 100004, Title: "第4话"},
+				5: {DandanEpisodeID: 100005, Title: "第5话"},
+			},
+		},
+		commentsFn: func(_ context.Context, epID int64) ([]danmaku.Comment, error) {
+			switch epID {
+			case 100004:
+				close(ep1Started)
+				<-ep1Release
+				defer close(ep1Done)
+				return []danmaku.Comment{
+					{CID: 41, P: "5.0,1,16777215", Text: "STALE-EP4"},
+				}, nil
+			case 100005:
+				return []danmaku.Comment{
+					{CID: 51, P: "5.0,1,16777215", Text: "FRESH-EP5-A"},
+					{CID: 52, P: "15.0,1,16777215", Text: "FRESH-EP5-B"},
+				}, nil
+			default:
+				return sampleComments("init"), nil
+			}
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	_, pb := h.play(t)
+	h.fake.PushProperty(t, "duration", 1440.0)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+	require.Eventually(t, func() bool {
+		return h.m.Status().Danmaku.State == "ok"
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 1. 发起较早的 ep4 切源，并等待其真正进入 Comments 阻塞在通道上。
+	pushUIEvent(t, h.fake, "danmaku-source", "100004")
+	select {
+	case <-ep1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("第一次 danmaku-source 未进入 Comments")
+	}
+
+	// 2. 在 ep4 仍在途时发起较新的 ep5 切源，等 ep5 彻底落定。
+	pushUIEvent(t, h.fake, "danmaku-source", "100005")
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && !st.Danmaku.Loading && st.Danmaku.EpisodeID == 100005
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 3. 放行滞后的 ep4，并等待其 goroutine 完全退出。
+	close(ep1Release)
+	select {
+	case <-ep1Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("滞后的 ep4 Comments 未返回")
+	}
+	require.True(t, waitTimeout(&h.m.resolving, 3*time.Second))
+
+	// 4. 验证状态、磁盘 ASS 与 store Binding 全部保持 ep5，未被滞后的 ep4 覆盖。
+	sess := pb.episode()
+	assert.Equal(t, int64(100005), sess.bindingSnapshot().DandanEpisodeID)
+	assert.Equal(t, 2, sess.danmakuInfo().Count)
+
+	persisted, ok := h.st.Binding(h.item.FileID)
+	require.True(t, ok)
+	assert.Equal(t, int64(100005), persisted.DandanEpisodeID)
+
+	assData, err := os.ReadFile(sess.assTarget)
+	require.NoError(t, err)
+	assert.Contains(t, string(assData), "FRESH-EP5-A")
+	assert.NotContains(t, string(assData), "STALE-EP4")
+}
+
+func TestDanmakuLoadAllCachesFullEpisodesAcrossSessions(t *testing.T) {
+	ep1, ep2 := 1, 2
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     154587,
+			DandanAnimeID: 18430,
+			BgmID:         400602,
+			TitleChinese:  "葬送的芙莉莲",
+			EpisodeMap: map[int]animego.EpisodeRef{
+				1: {DandanEpisodeID: 184300001, Title: "第1话"},
+				3: {DandanEpisodeID: 184300003, Title: "第3话"},
+			},
+		},
+		commentsFn: func(_ context.Context, _ int64) ([]danmaku.Comment, error) {
+			return sampleComments("ep3"), nil
+		},
+		episodesFn: func(_ context.Context, danID int64, bgmID int) (animego.DandanEpisodeList, error) {
+			assert.Equal(t, int64(18430), danID)
+			assert.Equal(t, 400602, bgmID)
+			return animego.DandanEpisodeList{
+				DandanAnimeID: 18430,
+				BgmID:         400602,
+				Title:         "葬送的芙莉莲",
+				Episodes: []animego.DandanEpisode{
+					{DandanEpisodeID: 184300001, Number: &ep1, RawEpisodeNumber: "1", Title: "冒险的终点"},
+					{DandanEpisodeID: 184300002, Number: &ep2, RawEpisodeNumber: "2", Title: "哪怕不是魔法"},
+					{DandanEpisodeID: 184309001, RawEpisodeNumber: "O1", Title: "OVA 特别篇"},
+					{DandanEpisodeID: 184309002, RawEpisodeNumber: "S1", Title: "SP 短片"},
+				},
+			}, nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	_, pb := h.play(t)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+	// 初始匹配零额外请求就有正片剧集列表（排序并格式化为 "01", "03"）。
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && len(st.Danmaku.Episodes) == 2 && !st.Danmaku.AllLoaded
+	}, 3*time.Second, 10*time.Millisecond)
+	st, _ := latestUIState(t, h.fake)
+	assert.Equal(t, []uiDanmakuEpisode{
+		{ID: 184300001, Num: "01", Title: "第1话"},
+		{ID: 184300003, Num: "03", Title: "第3话"},
+	}, st.Danmaku.Episodes)
+	assert.Equal(t, int32(0), client.episodesCalls.Load())
+
+	// 点「载入全部剧集」：发起一次 DandanEpisodes 并缓存全集（含 O1 / S1）。
+	pushUIEvent(t, h.fake, "danmaku-load-all")
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.AllLoaded && len(st.Danmaku.Episodes) == 4
+	}, 3*time.Second, 10*time.Millisecond)
+	st, _ = latestUIState(t, h.fake)
+	assert.Equal(t, "O1", st.Danmaku.Episodes[2].Num)
+	assert.Equal(t, "S1", st.Danmaku.Episodes[3].Num)
+	assert.Equal(t, int32(1), client.episodesCalls.Load())
+
+	// 再次在同一个会话点 load-all：直接 no-op，0 网络请求。
+	pushUIEvent(t, h.fake, "danmaku-load-all")
+	assert.Equal(t, int32(1), client.episodesCalls.Load())
+
+	// 关掉窗口后用同一 Manager 重播该文件（走 store.Binding 缓存）：
+	// Match 0 次，DandanEpisodes 0 次，且直接拿到全集缓存！
+	h.fake.Quit(t)
+	awaitWindowEnd(t, pb)
+
+	h.fake = h.newFake(t)
+	_, pb2 := h.play(t)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.AllLoaded && len(st.Danmaku.Episodes) == 4
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), client.matchCalls.Load(), "重播应命中 store.Binding 缓存")
+	assert.Equal(t, int32(1), client.episodesCalls.Load(), "重播应命中 Manager 全集缓存，0 次 DandanEpisodes")
+
+	// 新会话即使把 dmAllLoaded 设回 false 再点 load-all，也应命中 Manager.dmFullEpisodes，0 请求。
+	sess2 := pb2.episode()
+	sess2.mu.Lock()
+	sess2.dmAllLoaded = false
+	sess2.dmEpisodes = nil
+	sess2.mu.Unlock()
+	pushUIEvent(t, h.fake, "danmaku-load-all")
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.AllLoaded && len(st.Danmaku.Episodes) == 4
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), client.episodesCalls.Load())
+}
+
+func TestDanmakuSearchPromptAndPickAnimeEndToEnd(t *testing.T) {
+	ep1 := 1
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{Matched: false},
+		searchFn: func(_ context.Context, kw string) ([]animego.DandanSearchResult, error) {
+			assert.Equal(t, "芙莉莲", kw)
+			return []animego.DandanSearchResult{
+				{Source: "animeCache", Title: "Sousou no Frieren", TitleChinese: "葬送的芙莉莲", DandanAnimeID: 18430, BgmID: 400602, Episodes: 28},
+				{Source: "dandanplay", Title: "葬送的芙莉莲 小剧场", DandanAnimeID: 19999, Episodes: 11},
+			}, nil
+		},
+		episodesFn: func(_ context.Context, danID int64, bgmID int) (animego.DandanEpisodeList, error) {
+			assert.Equal(t, int64(18430), danID)
+			assert.Equal(t, 400602, bgmID)
+			return animego.DandanEpisodeList{
+				DandanAnimeID: 18430,
+				BgmID:         400602,
+				Title:         "葬送的芙莉莲",
+				Episodes: []animego.DandanEpisode{
+					{DandanEpisodeID: 184300001, Number: &ep1, Title: "冒险的终点"},
+				},
+			}, nil
+		},
+		commentsFn: func(_ context.Context, epID int64) ([]danmaku.Comment, error) {
+			assert.Equal(t, int64(184300001), epID)
+			return sampleComments("picked"), nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	// 未匹配成功时起初没有弹幕轨，之后由 danmaku-source 挂载上去。
+	h.fake.SetProp("track-list", []map[string]any{})
+	var promptCalled atomic.Int32
+	h.m.opts.PromptText = func(_ context.Context, title, placeholder, _ string) (string, bool) {
+		promptCalled.Add(1)
+		assert.Equal(t, "搜索弹幕番剧", title)
+		assert.Equal(t, "输入番剧名，按回车搜索", placeholder)
+		return "  芙莉莲  ", true
+	}
+
+	_, pb := h.play(t)
+	h.fake.PushProperty(t, "duration", 1440.0)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.NativePrompt && !st.Danmaku.HasTrack
+	}, 3*time.Second, 10*time.Millisecond)
+
+	// 1. 触发原生搜索弹窗：自动搜番并切到 search 视图。
+	pushUIEvent(t, h.fake, "danmaku-search-prompt")
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && !st.Danmaku.Searching && len(st.Danmaku.SearchResults) == 2
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), promptCalled.Load())
+	assert.NotEmpty(t, h.fake.CommandsWith("script-message-to", "nagare", "danmaku-view", "search"))
+
+	st, _ := latestUIState(t, h.fake)
+	assert.Equal(t, "芙莉莲", st.Danmaku.SearchQuery)
+	assert.Equal(t, "葬送的芙莉莲", st.Danmaku.SearchResults[0].Title, "应优先使用中文名 TitleChinese")
+	assert.Equal(t, "葬送的芙莉莲 小剧场", st.Danmaku.SearchResults[1].Title)
+
+	// 2. 选中作品：拉取全集、切到 source 视图并提示。
+	pushUIEvent(t, h.fake, "danmaku-pick-anime", "18430", "400602", "葬送的芙莉莲")
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.AllLoaded && len(st.Danmaku.Episodes) == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.NotEmpty(t, h.fake.CommandsWith("script-message-to", "nagare", "danmaku-view", "source"))
+	assert.NotEmpty(t, h.fake.CommandsWith("script-message-to", "nagare", "toast", "已切换作品：葬送的芙莉莲"))
+
+	// 3. 在未曾挂过弹幕轨的会话里选中一集：应走 sub-add 挂载并选中（模拟真 mpv 在 sub-add 后把轨放进 track-list）。
+	h.fake.OnCommand("sub-add", func(_ []any) *mpvtest.Reply {
+		h.fake.SetProp("track-list", []map[string]any{
+			{"id": 1, "type": "sub", "title": danmakuTrackTitle, "external": true},
+		})
+		return nil
+	})
+	pushUIEvent(t, h.fake, "danmaku-source", "184300001")
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.HasTrack && st.Danmaku.EpisodeID == 184300001
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.NotEmpty(t, h.fake.CommandsWith("sub-add", pb.episode().assTarget, "auto", danmakuTrackTitle))
+	assert.NotEmpty(t, h.fake.CommandsWith("set_property", "sid", 1))
+}
+
+func TestDanmakuHeatmapRecomputedWhenDurationArrives(t *testing.T) {
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     154587,
+			DandanAnimeID: 18430,
+			TitleChinese:  "葬送的芙莉莲",
+			EpisodeMap:    map[int]animego.EpisodeRef{3: {DandanEpisodeID: 184300003, Title: "第3话"}},
+		},
+		commentsFn: func(_ context.Context, _ int64) ([]danmaku.Comment, error) {
+			return []danmaku.Comment{
+				{CID: 1, P: "100.0,1,16777215", Text: "early"},
+				{CID: 2, P: "200.0,1,16777215", Text: "early2"},
+			}, nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	_, pb := h.play(t)
+
+	// 先不推 duration，等弹幕解析完成：此时热力图按兜底跨度（maxStart=200s）算，最后一个桶有值。
+	sess := pb.episode()
+	select {
+	case <-sess.danmakuReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("danmakuReady 未就绪")
+	}
+	sess.mu.Lock()
+	fallbackHM := cloneFloats(sess.heatmap)
+	withDurBefore := sess.heatmapWithDuration
+	sess.mu.Unlock()
+	require.Len(t, fallbackHM, danmakuHeatmapBuckets)
+	assert.False(t, withDurBefore)
+	assert.Greater(t, fallbackHM[danmakuHeatmapBuckets-1], 0.0, "兜底跨度下最后一条弹幕落入末尾桶")
+
+	// 播放器报出真实时长 1440s 并触发 file-loaded：热力图应按 1440s 重算，末尾桶归零。
+	h.fake.PushProperty(t, "duration", 1440.0)
+	require.Eventually(t, func() bool {
+		return pb.player.State().Duration == 1440.0
+	}, 3*time.Second, 10*time.Millisecond)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && len(st.Danmaku.Heatmap) == danmakuHeatmapBuckets && st.Danmaku.Heatmap[danmakuHeatmapBuckets-1] == 0
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestDanmakuGracefulWithNilClientAndErrors(t *testing.T) {
+	m, _, dir := newTestManager(t, nil)
+	sess := &session{
+		src:       NewLocalSource(testItem(t, dir, 1)),
+		item:      testItem(t, dir, 1),
+		assTarget: filepath.Join(dir, "danmaku-nil.ass"),
+	}
+	// 纯离线模式下触发所有弹幕控制消息都不能 panic。
+	m.handleUIMessage(sess, []string{"danmaku-source", "12345"})
+	m.handleUIMessage(sess, []string{"danmaku-load-all"})
+	m.handleUIMessage(sess, []string{"danmaku-search", "芙莉莲"})
+	m.handleUIMessage(sess, []string{"danmaku-search-prompt"})
+	m.handleUIMessage(sess, []string{"danmaku-pick-anime", "18430", "0", "葬送的芙莉莲"})
+	m.handleUIMessage(sess, []string{"danmaku-style", "bad", "0.5", "48", "11"})
+	m.handleUIMessage(sess, []string{"danmaku-style", "50", "NaN", "48", "11"})
+
+	// 搜索失败时如实记录 searchError 且停止 searching。
+	errClient := &dandanFakeClient{
+		searchFn: func(context.Context, string) ([]animego.DandanSearchResult, error) {
+			return nil, errors.New("boom")
+		},
+	}
+	m2, _, dir2 := newTestManager(t, errClient)
+	sess2 := &session{
+		src:       NewLocalSource(testItem(t, dir2, 1)),
+		item:      testItem(t, dir2, 1),
+		assTarget: filepath.Join(dir2, "danmaku-err.ass"),
+	}
+	m2.handleUIMessage(sess2, []string{"danmaku-search", "出错番"})
+	require.True(t, waitTimeout(&m2.resolving, 3*time.Second))
+	st := m2.uiStateFor(sess2)
+	require.NotNil(t, st.Danmaku)
+	assert.False(t, st.Danmaku.Searching)
+	assert.NotEmpty(t, st.Danmaku.SearchError)
+}
+
+func TestDanmakuLoadAllFallbackSearchWhenIDsMissing(t *testing.T) {
+	ep1 := 1
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:      true,
+			AnilistID:    200,
+			TitleChinese: "旧缓存番剧",
+			EpisodeMap:   map[int]animego.EpisodeRef{3: {DandanEpisodeID: 200003, Title: "第3话"}},
+		},
+		commentsFn: func(_ context.Context, _ int64) ([]danmaku.Comment, error) {
+			return sampleComments("old"), nil
+		},
+		searchFn: func(_ context.Context, kw string) ([]animego.DandanSearchResult, error) {
+			assert.Equal(t, "旧缓存番剧", kw)
+			return []animego.DandanSearchResult{
+				{Source: "dandanplay", Title: "旧缓存番剧", DandanAnimeID: 7777, Episodes: 12},
+			}, nil
+		},
+		episodesFn: func(_ context.Context, danID int64, bgmID int) (animego.DandanEpisodeList, error) {
+			assert.Equal(t, int64(7777), danID)
+			assert.Equal(t, 0, bgmID)
+			return animego.DandanEpisodeList{
+				DandanAnimeID: 7777,
+				Title:         "旧缓存番剧",
+				Episodes: []animego.DandanEpisode{
+					{DandanEpisodeID: 7777001, Number: &ep1, Title: "第1话"},
+					{DandanEpisodeID: 7777901, RawEpisodeNumber: "O1", Title: "OVA"},
+				},
+			}, nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	h.play(t)
+	h.fake.Push(t, map[string]any{"event": "file-loaded"})
+	require.Eventually(t, func() bool {
+		return h.m.Status().Danmaku.State == "ok"
+	}, 3*time.Second, 10*time.Millisecond)
+
+	pushUIEvent(t, h.fake, "danmaku-load-all")
+	require.Eventually(t, func() bool {
+		st, ok := latestUIState(t, h.fake)
+		return ok && st.Danmaku != nil && st.Danmaku.AllLoaded && len(st.Danmaku.Episodes) == 2
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), client.searchCalls.Load())
+	assert.Equal(t, int32(1), client.episodesCalls.Load())
+}
+
+func TestDanmakuSearchRaceStaleResultDropped(t *testing.T) {
+	s1Started := make(chan struct{})
+	s1Release := make(chan struct{})
+	s1Done := make(chan struct{})
+
+	client := &dandanFakeClient{
+		searchFn: func(_ context.Context, kw string) ([]animego.DandanSearchResult, error) {
+			if kw == "old" {
+				close(s1Started)
+				<-s1Release
+				defer close(s1Done)
+				return []animego.DandanSearchResult{{Source: "dandanplay", Title: "STALE-RESULT", DandanAnimeID: 1}}, nil
+			}
+			return []animego.DandanSearchResult{{Source: "dandanplay", Title: "NEW-RESULT", DandanAnimeID: 2}}, nil
+		},
+	}
+
+	m, _, dir := newTestManager(t, client)
+	sess := &session{
+		src:       NewLocalSource(testItem(t, dir, 1)),
+		item:      testItem(t, dir, 1),
+		assTarget: filepath.Join(dir, "danmaku-search-race.ass"),
+	}
+
+	m.handleUIMessage(sess, []string{"danmaku-search", "old"})
+	select {
+	case <-s1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("第一次搜索未启动")
+	}
+
+	m.handleUIMessage(sess, []string{"danmaku-search", "new"})
+	require.Eventually(t, func() bool {
+		st := m.uiStateFor(sess)
+		return st.Danmaku != nil && !st.Danmaku.Searching && len(st.Danmaku.SearchResults) == 1 && st.Danmaku.SearchResults[0].Title == "NEW-RESULT"
+	}, 3*time.Second, 10*time.Millisecond)
+
+	close(s1Release)
+	<-s1Done
+	require.True(t, waitTimeout(&m.resolving, 3*time.Second))
+
+	st := m.uiStateFor(sess)
+	require.Len(t, st.Danmaku.SearchResults, 1)
+	assert.Equal(t, "NEW-RESULT", st.Danmaku.SearchResults[0].Title)
+	assert.Equal(t, "new", st.Danmaku.SearchQuery)
+}

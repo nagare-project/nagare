@@ -348,6 +348,10 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 	// 只有 macOS 的窗口是进程内 libmpv（不要 mpv 可执行文件）；Windows 的窗口里放的仍是内置的 mpv.exe
 	inProcess := window && desktop.InProcess()
+	var promptText func(ctx context.Context, title, placeholder, initial string) (string, bool)
+	if window && desktop.SupportsPrompt() {
+		promptText = desktop.PromptText
+	}
 	uiPreparer := mpv.NewUIConfigPreparer(runtimeDir)
 	mgr := player.New(player.Options{
 		Launch:        launch,
@@ -374,6 +378,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 		// 播放器界面（nagare 自己的 mpv 配置目录）由准备器串行缓存与探活
 		UIConfigDir:   uiPreparer.Prepare,
 		ScreenshotDir: screenshotDir(),
+		PromptText:    promptText,
 		// 桌面窗口：在窗口里放（播放从哪个网页发起都一样）；进程内 libmpv 时不要 mpv 可执行文件
 		EmbeddedMPV: inProcess,
 		// 用户直接关掉 mpv 窗口时没有任何 API 请求发生，没有这个回调，

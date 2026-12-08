@@ -156,3 +156,65 @@ func TestUIScriptOptsPassMPVPathToThumbnailer(t *testing.T) {
 	assert.Equal(t, []string{"thumbfast-mpv_path=C:\\nagare\\mpv\\mpv.exe"}, uiScriptOpts("/cfg", "C:\\nagare\\mpv\\mpv.exe"))
 	assert.Nil(t, uiScriptOpts("", "/usr/bin/mpv"), "没有 nagare 的界面配置时不传：那时也没有 thumbfast")
 }
+
+func TestDanmakuOptionsDefaultsAndClamping(t *testing.T) {
+	opts, style := danmakuOptionsFromConfig(store.PlayerConfig{})
+	assert.Equal(t, uiDanmakuStyle{Opacity: 75, Area: 0.75, FontSize: 48, ScrollDur: 11.0}, style)
+	assert.InDelta(t, 0.75, opts.Opacity, 1e-6)
+	assert.InDelta(t, 0.75, opts.DisplayRatio, 1e-6)
+	assert.Equal(t, 48, opts.FontSize)
+	assert.InDelta(t, 11.0, opts.ScrollDuration, 1e-6)
+
+	loOp, hiFS := 1, 999
+	loArea, hiDur := 0.01, 99.0
+	opts, style = danmakuOptionsFromConfig(store.PlayerConfig{
+		Danmaku: &store.DanmakuConfig{
+			Opacity:      &loOp,
+			DisplayRatio: &loArea,
+			FontSize:     &hiFS,
+			ScrollDur:    &hiDur,
+		},
+	})
+	assert.Equal(t, uiDanmakuStyle{Opacity: 10, Area: 0.25, FontSize: 80, ScrollDur: 24.0}, style)
+	assert.InDelta(t, 0.10, opts.Opacity, 1e-6)
+	assert.InDelta(t, 0.25, opts.DisplayRatio, 1e-6)
+	assert.Equal(t, 80, opts.FontSize)
+	assert.InDelta(t, 24.0, opts.ScrollDuration, 1e-6)
+}
+
+func TestUIStateForCarriesDanmakuContract(t *testing.T) {
+	m, st, _ := newTestManager(t, nil)
+	m.opts.PromptText = func(context.Context, string, string, string) (string, bool) { return "", false }
+	op := 60
+	_, err := st.UpdatePlayerConfig(func(c *store.PlayerConfig) {
+		c.Danmaku = &store.DanmakuConfig{Opacity: &op}
+	})
+	require.NoError(t, err)
+
+	item := library.Item{FileName: "ep.mkv", ParsedTitle: strPtr("Frieren"), Episode: intPtr(11)}
+	sess := &session{
+		src:            NewLocalSource(item),
+		item:           item,
+		binding:        store.Binding{Title: "葬送的芙莉莲", Episode: 11, DandanEpisodeID: 184300011},
+		assPath:        "/tmp/dm.ass",
+		danmaku:        DanmakuInfo{State: "ok", Count: 123},
+		dmEpisodeLabel: "第 11 集",
+	}
+
+	got := m.uiStateFor(sess)
+	require.NotNil(t, got.Danmaku)
+	assert.True(t, got.Danmaku.HasTrack)
+	assert.False(t, got.Danmaku.Loading)
+	assert.Equal(t, "第 11 集", got.Danmaku.EpLabel)
+	assert.Equal(t, 123, got.Danmaku.Count)
+	assert.Equal(t, "葬送的芙莉莲", got.Danmaku.AnimeTitle)
+	assert.Equal(t, int64(184300011), got.Danmaku.EpisodeID)
+	assert.Equal(t, 60, got.Danmaku.Opacity)
+	assert.True(t, got.Danmaku.NativePrompt)
+
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"nativePrompt":true`)
+	assert.Contains(t, string(raw), `"episodeId":184300011`)
+	assert.Contains(t, string(raw), `"epLabel":"第 11 集"`)
+}

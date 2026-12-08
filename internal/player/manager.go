@@ -99,6 +99,9 @@ type Options struct {
 	// 可为 nil：窗口里不切集，播完即关窗，与没有这个功能时完全一样（不设 keep-open，
 	// 界面状态里的 nav 恒为两个 false）。
 	Navigator Navigator
+	// PromptText 在支持原生输入弹窗的桌面窗口里拉起系统文本框（如 macOS 搜索弹幕番剧，完整支持中文 IME）。
+	// 为 nil 时界面回落到播放器内置输入。
+	PromptText func(ctx context.Context, title, placeholder, initial string) (string, bool)
 }
 
 // DanmakuInfo 是弹幕链路的结果状态 —— 失败必须可见（CQ3：不静默）。
@@ -202,6 +205,17 @@ type Manager struct {
 	// kicked 数着 KickPendingSyncs 起的后台轮次：退出不等它们（随 retryLife 停下），只有测试要等。
 	retryQueued atomic.Bool
 	kicked      sync.WaitGroup
+
+	// 弹幕剧集列表内存缓存（带容量上限，见 danmaku_ctrl.go）：
+	// dmMatchEpisodes 缓存 Match 返回的正片剧集（重播或同番换集时零网络立即可用）；
+	// dmFullEpisodes 缓存 DandanEpisodes 返回的全集（含 OVA/SP），一次载入整个应用存活期复用。
+	dmCacheMu       sync.Mutex
+	dmMatchEpisodes map[int][]uiDanmakuEpisode
+	dmMatchOrder    []int
+	dmMatchByKey    map[string][]uiDanmakuEpisode
+	dmMatchKeyOrder []string
+	dmFullEpisodes  map[string][]uiDanmakuEpisode
+	dmFullOrder     []string
 }
 
 // New 构造 Manager。
@@ -359,32 +373,55 @@ func (m *Manager) resolveDanmaku(sess *session) {
 	defer cancel()
 
 	binding, dan := m.ensureBinding(ctx, sess.src, sess.item)
+	eps, allLoaded := m.cachedEpisodesFor(binding, sess.item.FileID)
 	assPath := ""
+	var comments []danmaku.Comment
+	var hm []float64
+	hmWithDur := false
 	if dan.State == "ok" {
-		if count, err := m.writeDanmakuASS(ctx, sess.assTarget, binding.DandanEpisodeID); err != nil {
+		loaded, count, err := m.fetchAndWriteDanmakuASS(ctx, sess, binding.DandanEpisodeID)
+		if err != nil {
 			dan = DanmakuInfo{State: "unavailable", Reason: err.Error()}
 		} else {
-			assPath, dan.Count = sess.assTarget, count
+			assPath, dan.Count, comments = sess.assTarget, count, loaded
+			if count > 0 {
+				dur := 0.0
+				if sess.player != nil {
+					dur = sess.player.State().Duration
+				}
+				hm = danmaku.Heatmap(loaded, dur, danmakuHeatmapBuckets)
+				hmWithDur = dur > 0
+			}
 		}
 	}
-	sess.applyDanmaku(binding, pickTitle(binding, sess.item), assPath, dan)
+	sess.applyDanmakuResolved(binding, pickTitle(binding, sess.item), assPath, dan, comments, hm, hmWithDur, eps, allLoaded)
 	if binding.Episode > 0 {
 		m.warmEpisodeSpace(binding.AnilistID)
 	}
 }
 
-// writeDanmakuASS 拉取弹幕并写到 path（每会话唯一，避免并发解析互相覆盖），
-// 返回弹幕条数。
-func (m *Manager) writeDanmakuASS(ctx context.Context, path string, episodeID int64) (int, error) {
+// fetchAndWriteDanmakuASS 拉取弹幕并按当前用户弹幕配置写到 sess.assTarget（带写锁，
+// 且在用户已手动切换弹幕源时不再覆盖磁盘上的手动弹幕）。
+func (m *Manager) fetchAndWriteDanmakuASS(ctx context.Context, sess *session, episodeID int64) ([]danmaku.Comment, int, error) {
 	comments, err := m.opts.Client.Comments(ctx, episodeID)
 	if err != nil {
-		return 0, fmt.Errorf("拉取弹幕失败：%s", classifyAnimegoErr(err))
+		return nil, 0, fmt.Errorf("拉取弹幕失败：%s", classifyAnimegoErr(err))
 	}
-	stats, err := danmaku.WriteFile(path, comments, danmaku.Options{})
+	if sess.hasManualDanmaku() {
+		return nil, 0, nil
+	}
+	opts, _ := danmakuOptionsFromConfig(m.opts.Store.PlayerConfig())
+	sess.assWriteMu.Lock()
+	if sess.hasManualDanmaku() {
+		sess.assWriteMu.Unlock()
+		return nil, 0, nil
+	}
+	stats, err := danmaku.WriteFile(sess.assTarget, comments, opts)
+	sess.assWriteMu.Unlock()
 	if err != nil {
-		return 0, fmt.Errorf("生成弹幕字幕失败：%w", err)
+		return nil, 0, fmt.Errorf("生成弹幕字幕失败：%w", err)
 	}
-	return stats.Converted, nil
+	return comments, stats.Converted, nil
 }
 
 // 起播失败时给用户的恢复办法。命令行 mpv 是「确认装好了」；桌面窗口里的 mpv 在进程里、随 nagare 一起，

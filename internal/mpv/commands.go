@@ -51,6 +51,14 @@ func (p *Player) ReloadSub() error {
 	return nil
 }
 
+// ReloadSubID 只重载指定 id 的外挂字幕轨（热更新弹幕 ASS 时不动对白字幕轨，避免画面闪烁）。
+func (p *Player) ReloadSubID(id int) error {
+	if _, err := p.ipc.call("sub-reload", id); err != nil {
+		return fmt.Errorf("mpv 重载字幕轨 %d 失败：%w", id, err)
+	}
+	return nil
+}
+
 // GetProperty 读取任意 mpv 属性并反序列化到 out（out 为 nil 时仅探测可读性）。
 func (p *Player) GetProperty(name string, out any) error {
 	data, err := p.ipc.call("get_property", name)
@@ -154,6 +162,12 @@ func (p *Player) SendUIUpNext(card any) error {
 // ClearUIUpNext 收起「下一集」卡片。
 func (p *Player) ClearUIUpNext() error {
 	_, err := p.Command("script-message-to", "nagare", "upnext-clear")
+	return err
+}
+
+// SendUIDanmakuView 通知播放器界面把弹幕浮层切到指定视图（"tune" / "source" / "search"）。
+func (p *Player) SendUIDanmakuView(view string) error {
+	_, err := p.Command("script-message-to", "nagare", "danmaku-view", view)
 	return err
 }
 

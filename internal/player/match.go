@@ -128,18 +128,23 @@ func (m *Manager) matchBindingAt(ctx context.Context, src MediaSource, item libr
 		}
 		return store.Binding{}, DanmakuInfo{State: "unmatched", Reason: "未匹配到对应剧集，弹幕不可用"}, false
 	}
-	ref, ok := res.EpisodeMap[episode]
-	if !ok {
-		return store.Binding{}, DanmakuInfo{State: "unmatched", Reason: fmt.Sprintf("匹配结果里没有第 %d 集", episode)}, true
-	}
-
 	anilistID := res.AnilistID
 	if anilistID == 0 {
 		// phase1 命中可能不带 anilistId；作品身份已知时用它，进度才能回写到正确的作品。
 		anilistID = q.wantAnilist
 	}
+	if eps := episodesFromMatchMap(res.EpisodeMap); len(eps) > 0 {
+		m.putMatchEpisodes(anilistID, res.DandanAnimeID, res.BgmID, item.FileID, eps)
+	}
+	ref, ok := res.EpisodeMap[episode]
+	if !ok {
+		return store.Binding{}, DanmakuInfo{State: "unmatched", Reason: fmt.Sprintf("匹配结果里没有第 %d 集", episode)}, true
+	}
+
 	return store.Binding{
 		AnilistID:       anilistID,
+		DandanAnimeID:   res.DandanAnimeID,
+		BgmID:           res.BgmID,
 		DandanEpisodeID: ref.DandanEpisodeID,
 		Episode:         episodeNumber(item),
 		Title:           firstNonEmpty(res.TitleChinese, res.TitleNative, parsedTitle(item)),
