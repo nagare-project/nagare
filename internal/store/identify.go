@@ -91,6 +91,12 @@ func mergeIdentified(d *Data, clusterKey, fileID string, b Binding) IdentifyOutc
 	if merged.DandanEpisodeID == 0 && b.DandanEpisodeID != 0 {
 		merged.DandanEpisodeID, merged.EpisodeTitle, merged.Episode = b.DandanEpisodeID, b.EpisodeTitle, b.Episode
 	}
+	if merged.DandanAnimeID == 0 && b.DandanAnimeID != 0 {
+		merged.DandanAnimeID = b.DandanAnimeID
+	}
+	if merged.BgmID == 0 && b.BgmID != 0 {
+		merged.BgmID = b.BgmID
+	}
 	if merged == prev {
 		return IdentifyUnchanged
 	}

@@ -1,8 +1,11 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -12,7 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func intPtr(v int) *int { return &v }
+func intPtr(v int) *int             { return &v }
+func float64Ptr(v float64) *float64 { return &v }
 
 // fullNonZeroData 构造一个 Data 全部字段均非零值的测试夹具。
 func fullNonZeroData() Data {
@@ -27,6 +31,8 @@ func fullNonZeroData() Data {
 		Bindings: map[string]Binding{
 			"file-1": {
 				AnilistID:       154587,
+				DandanAnimeID:   18430,
+				BgmID:           400602,
 				DandanEpisodeID: 184300001,
 				Episode:         1,
 				Title:           "葬送的芙莉莲",
@@ -108,6 +114,12 @@ func fullNonZeroData() Data {
 			Anime4K:       "hq",
 			Volume:        intPtr(85),
 			DanmakuHidden: true,
+			Danmaku: &DanmakuConfig{
+				Opacity:      intPtr(80),
+				DisplayRatio: float64Ptr(0.75),
+				FontSize:     intPtr(48),
+				ScrollDur:    float64Ptr(11),
+			},
 		},
 	}
 }
@@ -194,6 +206,10 @@ func TestCloneDataDeepCopiesAllFields(t *testing.T) {
 	dl.Paths[0] = "/tampered.mkv"
 	cloned.Downloads["dl-1"] = dl
 	*cloned.Player.Volume = 10
+	*cloned.Player.Danmaku.Opacity = 20
+	*cloned.Player.Danmaku.DisplayRatio = 0.25
+	*cloned.Player.Danmaku.FontSize = 36
+	*cloned.Player.Danmaku.ScrollDur = 5.5
 
 	assert.Equal(t, fullNonZeroData(), src, "修改克隆副本绝不能影响源 Data")
 
@@ -207,9 +223,19 @@ func TestCloneDataDeepCopiesAllFields(t *testing.T) {
 	require.True(t, reflect.DeepEqual(fullNonZeroData(), snap), "Snapshot 应包含 Data 全部字段")
 	assertNoSharedPointers(t, "Snapshot", reflect.ValueOf(s.data), reflect.ValueOf(snap))
 	*snap.Player.Volume = 0
+	*snap.Player.Danmaku.Opacity = 15
+	*snap.Player.Danmaku.DisplayRatio = 0.5
+	*snap.Player.Danmaku.FontSize = 64
+	*snap.Player.Danmaku.ScrollDur = 18
 	snap.Torrent.Trackers[0] = "udp://tampered:2"
 	snap.Rules.Disabled[0] = "tampered"
-	assert.Equal(t, 85, *s.PlayerConfig().Volume)
+	pc := s.PlayerConfig()
+	assert.Equal(t, 85, *pc.Volume)
+	require.NotNil(t, pc.Danmaku)
+	assert.Equal(t, 80, *pc.Danmaku.Opacity)
+	assert.Equal(t, 0.75, *pc.Danmaku.DisplayRatio)
+	assert.Equal(t, 48, *pc.Danmaku.FontSize)
+	assert.Equal(t, 11.0, *pc.Danmaku.ScrollDur)
 	assert.Equal(t, "udp://tracker.example:6969", s.TorrentConfig().Trackers[0])
 	assert.Equal(t, "rule-a", s.RulesConfig().Disabled[0])
 }
@@ -233,6 +259,122 @@ func TestPlayerConfigVolumeIsDeepCopied(t *testing.T) {
 	readAgain := s.PlayerConfig()
 	require.NotNil(t, readAgain.Volume)
 	assert.Equal(t, 70, *readAgain.Volume, "修改 PlayerConfig 返回值指针不能污染内部状态")
+}
+
+// TestPlayerConfigDanmakuDeepCopyAndJSON 校验 DanmakuConfig 的指针读写隔离、
+// JSON 往返持久化（含缺省字段省略）以及旧版无 danmaku 字段状态文件的向后兼容。
+func TestPlayerConfigDanmakuDeepCopyAndJSON(t *testing.T) {
+	s, path := newStore(t)
+	got, err := s.UpdatePlayerConfig(func(c *PlayerConfig) {
+		c.Danmaku = &DanmakuConfig{
+			Opacity:      intPtr(75),
+			DisplayRatio: float64Ptr(0.5),
+			FontSize:     intPtr(56),
+			ScrollDur:    float64Ptr(8.5),
+		}
+	})
+	require.NoError(t, err)
+	require.NotNil(t, got.Danmaku)
+
+	// 修改 UpdatePlayerConfig 返回值里的全部指针字段，不得污染内部状态。
+	*got.Danmaku.Opacity = 10
+	*got.Danmaku.DisplayRatio = 0.25
+	*got.Danmaku.FontSize = 36
+	*got.Danmaku.ScrollDur = 18
+	got.Danmaku = nil
+
+	read := s.PlayerConfig()
+	require.NotNil(t, read.Danmaku)
+	assert.Equal(t, 75, *read.Danmaku.Opacity)
+	assert.Equal(t, 0.5, *read.Danmaku.DisplayRatio)
+	assert.Equal(t, 56, *read.Danmaku.FontSize)
+	assert.Equal(t, 8.5, *read.Danmaku.ScrollDur)
+
+	// 修改 PlayerConfig() 返回值里的指针字段，同样不得污染内部状态。
+	*read.Danmaku.Opacity = 99
+	*read.Danmaku.DisplayRatio = 0.95
+	*read.Danmaku.FontSize = 64
+	*read.Danmaku.ScrollDur = 5.5
+
+	readAgain := s.PlayerConfig()
+	require.NotNil(t, readAgain.Danmaku)
+	assert.Equal(t, 75, *readAgain.Danmaku.Opacity)
+	assert.Equal(t, 0.5, *readAgain.Danmaku.DisplayRatio)
+	assert.Equal(t, 56, *readAgain.Danmaku.FontSize)
+	assert.Equal(t, 8.5, *readAgain.Danmaku.ScrollDur)
+
+	// 落盘后重新打开：所有 DanmakuConfig 字段与 JSON 键完整往返。
+	reopened, err := Open(path)
+	require.NoError(t, err)
+	reCfg := reopened.PlayerConfig()
+	require.NotNil(t, reCfg.Danmaku)
+	assert.Equal(t, 75, *reCfg.Danmaku.Opacity)
+	assert.Equal(t, 0.5, *reCfg.Danmaku.DisplayRatio)
+	assert.Equal(t, 56, *reCfg.Danmaku.FontSize)
+	assert.Equal(t, 8.5, *reCfg.Danmaku.ScrollDur)
+
+	// 部分字段为 nil 时，未设置项在 JSON 中省略、重开后仍为 nil。
+	_, err = reopened.UpdatePlayerConfig(func(c *PlayerConfig) {
+		c.Danmaku = &DanmakuConfig{Opacity: intPtr(60)}
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	playerObj := doc["player"].(map[string]any)
+	danmakuObj := playerObj["danmaku"].(map[string]any)
+	assert.Equal(t, float64(60), danmakuObj["opacity"])
+	assert.NotContains(t, danmakuObj, "displayRatio")
+	assert.NotContains(t, danmakuObj, "fontSize")
+	assert.NotContains(t, danmakuObj, "scrollDur")
+
+	// 重置为 nil 后，player.danmaku 键在 JSON 中省略。
+	_, err = reopened.UpdatePlayerConfig(func(c *PlayerConfig) {
+		c.Danmaku = nil
+	})
+	require.NoError(t, err)
+	raw, err = os.ReadFile(path)
+	require.NoError(t, err)
+	doc = nil
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	playerObj = doc["player"].(map[string]any)
+	assert.NotContains(t, playerObj, "danmaku")
+
+	// 向后兼容：打开不含 player.danmaku 与 binding.dandanAnimeId/bgmId 的 v2 旧状态文件。
+	legacyDir := t.TempDir()
+	legacyPath := filepath.Join(legacyDir, "state.json")
+	legacyJSON := `{
+		"schemaVersion": 2,
+		"folders": [],
+		"hashes": {},
+		"bindings": {
+			"f1": {"anilistId": 154587, "dandanEpisodeId": 184300001, "episode": 1, "title": "芙莉莲", "matchedAt": 100}
+		},
+		"progress": {},
+		"associations": {},
+		"player": {"anime4k": "fast", "volume": 80, "danmakuHidden": true}
+	}`
+	require.NoError(t, os.WriteFile(legacyPath, []byte(legacyJSON), 0o600))
+
+	legacyStore, err := Open(legacyPath)
+	require.NoError(t, err)
+	assert.Equal(t, SchemaVersion, legacyStore.Snapshot().SchemaVersion)
+	lpc := legacyStore.PlayerConfig()
+	assert.Equal(t, "fast", lpc.Anime4K)
+	require.NotNil(t, lpc.Volume)
+	assert.Equal(t, 80, *lpc.Volume)
+	assert.True(t, lpc.DanmakuHidden)
+	assert.Nil(t, lpc.Danmaku, "旧文件缺席 danmaku 时应保持 nil")
+	lb, ok := legacyStore.Binding("f1")
+	require.True(t, ok)
+	assert.Equal(t, int64(0), lb.DandanAnimeID)
+	assert.Equal(t, 0, lb.BgmID)
+
+	// 纯追加可选字段不触发 schema 升级备份。
+	entries, err := os.ReadDir(legacyDir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
 }
 
 // TestBlockedSaveDoesNotBlockReadsOrExposeDirtyState 通过故障注入把写盘阻塞在通道上，

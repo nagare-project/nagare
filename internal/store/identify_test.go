@@ -19,7 +19,7 @@ func openTemp(t *testing.T) (*Store, string) {
 // 识别结果的落盘：一把锁内核对关联、合并已有的匹配、记下问过了、缓存指纹，并且真的写到了盘上。
 func TestSaveIdentifiedOutcomes(t *testing.T) {
 	s, path := openTemp(t)
-	full := Binding{AnilistID: 1, DandanEpisodeID: 11, Episode: 1, Title: "作品", CoverURL: "https://c/1", MatchedAt: 5}
+	full := Binding{AnilistID: 1, DandanAnimeID: 1001, BgmID: 2002, DandanEpisodeID: 11, Episode: 1, Title: "作品", CoverURL: "https://c/1", MatchedAt: 5}
 
 	out, err := s.SaveIdentified("k", "f1", "hash1", 100, full)
 	require.NoError(t, err)
@@ -43,6 +43,8 @@ func TestSaveIdentifiedOutcomes(t *testing.T) {
 	assert.Equal(t, IdentifySaved, out)
 	b, _ = s.Binding("f3")
 	assert.Equal(t, "https://c/1", b.CoverURL)
+	assert.Equal(t, int64(1001), b.DandanAnimeID)
+	assert.Equal(t, 2002, b.BgmID)
 	assert.Equal(t, int64(33), b.DandanEpisodeID)
 	assert.Equal(t, int64(5), b.MatchedAt)
 
