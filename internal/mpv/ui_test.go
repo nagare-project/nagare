@@ -678,3 +678,487 @@ assert_eq(calls[1].val, "no", "disabling sets sid=no")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "nagare Lua tracks test failed:\n%s", string(out))
 }
+
+func TestNagareUIDanmakuPanelAndHeatmap(t *testing.T) {
+	luajit, err := exec.LookPath("luajit")
+	if err != nil {
+		t.Skip("luajit not found in PATH")
+	}
+	dir := t.TempDir()
+	root, err := PrepareUIConfig(dir)
+	require.NoError(t, err)
+
+	scriptDir := filepath.Join(root, "scripts", "nagare")
+	harnessPath := filepath.Join(dir, "test_nagare_danmaku.lua")
+	const harness = `
+local script_dir = arg[1]
+package.path = script_dir .. "/?.lua;" .. package.path
+
+local now = 10.0
+local observers = {}
+local events = {}
+local script_messages = {}
+local key_bindings = {}
+local enabled_sections = {}
+local timers = {}
+local periodic_timers = {}
+local commands = {}
+local last_overlay_data = ""
+local json_fixtures = {}
+
+local function make_timer(due, fn)
+	local tm = { due = due, fn = fn, killed = false }
+	function tm:kill()
+		self.killed = true
+	end
+	timers[#timers + 1] = tm
+	return tm
+end
+
+local mp = {}
+function mp.get_time() return now end
+function mp.get_property(name)
+	if name == "platform" then return "darwin" end
+	return nil
+end
+function mp.get_property_bool() return false end
+function mp.get_property_number(_, def) return def or 0 end
+function mp.set_property() end
+function mp.set_property_bool(name, val)
+	for _, fn in ipairs(observers[name] or {}) do
+		fn(name, val)
+	end
+end
+function mp.set_property_number() end
+function mp.set_property_native() end
+function mp.enable_key_bindings(section)
+	enabled_sections[section] = true
+end
+function mp.disable_key_bindings(section)
+	enabled_sections[section] = false
+end
+function mp.register_script_message(name, fn)
+	script_messages[name] = fn
+end
+function mp.add_key_binding() end
+function mp.commandv(...)
+	commands[#commands + 1] = { ... }
+end
+function mp.create_osd_overlay()
+	local o = { res_x = 0, res_y = 0, data = "" }
+	function o:update()
+		last_overlay_data = self.data or ""
+	end
+	return o
+end
+function mp.observe_property(name, _, fn)
+	observers[name] = observers[name] or {}
+	observers[name][#observers[name] + 1] = fn
+end
+function mp.register_event(name, fn)
+	events[name] = events[name] or {}
+	events[name][#events + 1] = fn
+end
+function mp.set_key_bindings(list, section)
+	key_bindings[section] = {}
+	for _, entry in ipairs(list) do
+		key_bindings[section][entry[1]] = { up = entry[2], down = entry[3] }
+	end
+end
+function mp.add_timeout(sec, fn)
+	return make_timer(now + sec, fn)
+end
+function mp.add_periodic_timer(interval, fn)
+	local tm = { interval = interval, next_due = now + interval, fn = fn, killed = false }
+	function tm:kill() self.killed = true end
+	periodic_timers[#periodic_timers + 1] = tm
+	return tm
+end
+
+package.preload["mp"] = function() return mp end
+package.preload["mp.utils"] = function()
+	return {
+		parse_json = function(s) return json_fixtures[s] end,
+	}
+end
+
+local function emit_prop(name, val)
+	for _, fn in ipairs(observers[name] or {}) do
+		fn(name, val)
+	end
+end
+
+local function emit_event(name)
+	for _, fn in ipairs(events[name] or {}) do
+		fn()
+	end
+end
+
+local function push_state(key, tbl)
+	json_fixtures[key] = tbl
+	script_messages["state"](key)
+end
+
+local function advance(dt)
+	local target = now + dt
+	while true do
+		local next_t, next_kind, next_item = nil, nil, nil
+		for _, tm in ipairs(timers) do
+			if not tm.killed and tm.due <= target + 1e-9 then
+				if not next_t or tm.due < next_t then
+					next_t, next_kind, next_item = tm.due, "once", tm
+				end
+			end
+		end
+		for _, pt in ipairs(periodic_timers) do
+			if not pt.killed and pt.next_due <= target + 1e-9 then
+				if not next_t or pt.next_due < next_t then
+					next_t, next_kind, next_item = pt.next_due, "periodic", pt
+				end
+			end
+		end
+		if not next_t then
+			break
+		end
+		now = next_t
+		if next_kind == "once" then
+			next_item.killed = true
+			next_item.fn()
+		else
+			next_item.next_due = next_item.next_due + next_item.interval
+			next_item.fn()
+		end
+	end
+	now = target
+end
+
+local function nagare_events()
+	local out = {}
+	for _, c in ipairs(commands) do
+		if c[1] == "script-message" and c[2] == "nagare-event" then
+			local ev = {}
+			for i = 3, #c do
+				ev[#ev + 1] = c[i]
+			end
+			out[#out + 1] = ev
+		end
+	end
+	return out
+end
+
+local function clear_commands()
+	commands = {}
+end
+
+local function assert_eq(got, want, msg)
+	if got ~= want then
+		error(string.format("%s: got %s, want %s", msg, tostring(got), tostring(want)), 2)
+	end
+end
+
+local function assert_contains(haystack, needle, msg)
+	if not haystack:find(needle, 1, true) then
+		error(string.format("%s: expected overlay to contain %q", msg, needle), 2)
+	end
+end
+
+local function assert_not_contains(haystack, needle, msg)
+	if haystack:find(needle, 1, true) then
+		error(string.format("%s: expected overlay NOT to contain %q", msg, needle), 2)
+	end
+end
+
+dofile(script_dir .. "/main.lua")
+local core = require("core")
+local danmaku = require("danmaku")
+local menu = require("menu")
+local seekbar = require("seekbar")
+local S = core.S
+
+local mouse_down = key_bindings["nagare-mouse"]["mbtn_left"].down
+local mouse_up = key_bindings["nagare-mouse"]["mbtn_left"].up
+
+local function click_at(x, y)
+	emit_prop("mouse-pos", { x = x, y = y, hover = true })
+	advance(0.04)
+	mouse_down()
+	mouse_up()
+	advance(0.04)
+end
+
+local function click_elem(id)
+	local e = core.find_element(id)
+	if not e then
+		error("element not found: " .. tostring(id), 2)
+	end
+	click_at((e.x1 + e.x2) / 2, (e.y1 + e.y2) / 2)
+end
+
+-- 初始化窗口、时长、弹幕轨
+emit_prop("osd-dimensions", { w = 1280, h = 720 })
+emit_prop("duration", 1440)
+emit_prop("time-pos", 720)
+emit_prop("pause", true)
+emit_prop("track-list", {
+	{ id = 1, type = "sub", lang = "chs", title = "简日双语", external = false },
+	{ id = 2, type = "sub", title = "nagare-danmaku", external = true },
+})
+emit_prop("sid", 1)
+emit_prop("secondary-sid", 2)
+emit_prop("secondary-sub-visibility", true)
+advance(0.05)
+
+-- 1. 推送 state.danmaku：渲染分段胶囊 [弹 | 微调] 和磨砂白热力图（已播 0.30 = B3，未播 0.15 = D9）
+local base_episodes = {
+	{ id = 1007, num = "07", title = "如童话一般" },
+	{ id = 1008, num = "08", title = "葬送的芙莉莲" },
+	{ id = 1009, num = "09", title = "断头台阿乌拉" },
+	{ id = 1010, num = "10", title = "强大的魔法使" },
+	{ id = 1011, num = "11", title = "北方诸国的冬天" },
+	{ id = 1012, num = "12", title = "真正的勇者" },
+	{ id = 1013, num = "13", title = "同族厌恶" },
+}
+local base_state = {
+	title = "葬送的芙莉莲",
+	info = "第 12 集 · 本地媒体库",
+	danmaku = {
+		hasTrack = true,
+		loading = false,
+		epLabel = "第 12 集",
+		count = 1834,
+		animeTitle = "葬送的芙莉莲",
+		episodeId = 1012,
+		opacity = 75,
+		area = 0.75,
+		fontSize = 48,
+		scrollDur = 11,
+		heatmap = { 0.1, 0.4, 0.8, 1.0, 0.5, 0.2 },
+		episodes = base_episodes,
+		allLoaded = false,
+		loadingAll = false,
+		searching = false,
+		searchQuery = "",
+		searchResults = {},
+		searchError = "",
+		nativePrompt = true,
+	},
+}
+push_state("s1", base_state)
+advance(0.05)
+
+assert_eq(S.danmaku.epLabel, "第 12 集", "S.danmaku populated")
+assert(core.find_element("danmaku") ~= nil, "left danmaku toggle pill rendered")
+assert(core.find_element("danmaku_panel") ~= nil, "right sliders trigger button rendered")
+local played_wave_tag = "\\1c&HFFFFFF&\\1a&HB3&\\p1}m "
+local unplayed_wave_tag = "\\1c&HFFFFFF&\\1a&HD9&\\p1}m "
+assert_contains(last_overlay_data, played_wave_tag, "heatmap played side renders at 0.30 opacity")
+assert_contains(last_overlay_data, unplayed_wave_tag, "heatmap unplayed side renders at 0.15 opacity")
+
+-- 悬停进度条时，有热力图时间徽标上移到 cy - 42（无热力图是 cy - 32）
+local sx1, sx2, scy = seekbar.geometry()
+emit_prop("mouse-pos", { x = (sx1 + sx2) / 2, y = scy, hover = true })
+advance(0.05)
+assert_contains(last_overlay_data, string.format("\\pos(%.1f,%.1f)", (sx1 + sx2) / 2, scy - 42), "hover badge shifts up when heatmap shown")
+
+-- 切换关闭弹幕：热力图隐藏，悬停时间徽标回到 cy - 32
+clear_commands()
+click_elem("danmaku")
+local evs = nagare_events()
+assert_eq(#evs, 1, "clicking danmaku toggle emits one event")
+assert_eq(evs[1][1], "danmaku", "event name is danmaku")
+assert_eq(evs[1][2], "hidden", "danmaku hidden")
+assert_not_contains(last_overlay_data, played_wave_tag, "heatmap hides when danmaku hidden")
+assert_not_contains(last_overlay_data, unplayed_wave_tag, "unplayed heatmap hides when danmaku hidden")
+
+emit_prop("mouse-pos", { x = (sx1 + sx2) / 2, y = scy, hover = true })
+advance(0.05)
+assert_contains(last_overlay_data, string.format("\\pos(%.1f,%.1f)", (sx1 + sx2) / 2, scy - 32), "hover badge returns when heatmap hidden")
+
+-- 重新开启弹幕
+click_elem("danmaku")
+assert_contains(last_overlay_data, played_wave_tag, "heatmap reappears when danmaku shown")
+
+-- 2. 打开浮层：展示「第 12 集」「1,834 条」与 4 个滑块
+clear_commands()
+click_elem("danmaku_panel")
+assert_eq(danmaku.is_open(), true, "popover opens")
+assert_eq(danmaku.view(), "tune", "default view is tune")
+assert_eq(enabled_sections["nagare-danmaku-keys"], true, "danmaku keys enabled")
+assert_contains(last_overlay_data, "第 12 集", "tune header shows epLabel")
+assert_contains(last_overlay_data, "1,834 条", "tune header shows formatted count")
+assert_contains(last_overlay_data, "不透明度", "shows opacity slider")
+assert_contains(last_overlay_data, "显示区域", "shows area slider")
+assert_contains(last_overlay_data, "弹幕字号", "shows fontSize slider")
+assert_contains(last_overlay_data, "滚动速度", "shows scrollDur slider")
+assert_eq(#nagare_events(), 0, "opening tune view emits zero events")
+
+-- 拖动不透明度滑块：0.15s 防抖，松手立即发最终值
+local op_el = core.find_element("dm_slider_opacity")
+assert(op_el ~= nil, "opacity slider element exists")
+local op_y = (op_el.y1 + op_el.y2) / 2
+emit_prop("mouse-pos", { x = op_el.x1 + (op_el.x2 - op_el.x1) * 0.5, y = op_y, hover = true })
+advance(0.04)
+clear_commands()
+mouse_down()
+assert_eq(#nagare_events(), 0, "dragging opacity does not immediately spam style before debounce")
+
+advance(0.08)
+emit_prop("mouse-pos", { x = op_el.x1 + (op_el.x2 - op_el.x1) * 0.2, y = op_y, hover = true })
+advance(0.08) -- 距上次变化不足 0.15s，仍未发
+assert_eq(#nagare_events(), 0, "debounce resets during drag")
+
+advance(0.10) -- 超过 0.15s，发出一次防抖值
+evs = nagare_events()
+assert_eq(#evs, 1, "debounced danmaku-style emitted after 0.15s")
+assert_eq(evs[1][1], "danmaku-style", "event name is danmaku-style")
+assert_eq(evs[1][2], "28", "debounced opacity is 28")
+assert_eq(evs[1][3], "0.75", "area preserved")
+assert_eq(evs[1][4], "48", "fontSize preserved")
+assert_eq(evs[1][5], "11.0", "scrollDur preserved")
+
+-- 继续拖到最右并松手：立即发送最终值
+emit_prop("mouse-pos", { x = op_el.x2, y = op_y, hover = true })
+mouse_up()
+evs = nagare_events()
+assert_eq(#evs, 2, "mouseup emits final danmaku-style immediately")
+assert_eq(evs[2][2], "100", "final opacity is 100")
+
+-- 拖动显示区域滑块：拖动时绘制参考线，松手消失并发送
+local area_el = core.find_element("dm_slider_area")
+assert(area_el ~= nil, "area slider element exists")
+local area_y = (area_el.y1 + area_el.y2) / 2
+clear_commands()
+emit_prop("mouse-pos", { x = area_el.x1, y = area_y, hover = true })
+advance(0.04)
+mouse_down()
+advance(0.04)
+assert_contains(last_overlay_data, "弹幕区域", "dragging area shows viewport guide line")
+mouse_up()
+advance(0.04)
+assert_not_contains(last_overlay_data, "弹幕区域", "guide line disappears on mouseup")
+evs = nagare_events()
+assert_eq(#evs, 1, "area release emits danmaku-style")
+assert_eq(evs[1][3], "0.25", "area updated to 0.25")
+
+-- 点击「恢复默认」：发 danmaku-reset 并重置显示
+clear_commands()
+click_elem("dm_reset")
+evs = nagare_events()
+assert_eq(#evs, 1, "reset emits one event")
+assert_eq(evs[1][1], "danmaku-reset", "event name is danmaku-reset")
+assert_contains(last_overlay_data, "75%", "opacity reset to 75%")
+assert_contains(last_overlay_data, "3/4屏", "area reset to 3/4屏")
+
+-- 3. 点击「更换」切到缓存剧集视图（0 网络请求）
+clear_commands()
+click_elem("dm_switch_source")
+assert_eq(danmaku.view(), "source", "switched to source view")
+assert_eq(#nagare_events(), 0, "switching to cached episodes emits ZERO events")
+assert_contains(last_overlay_data, "断头台阿乌拉", "cached episode shown")
+assert_not_contains(last_overlay_data, "同族厌恶", "7th episode clipped before scroll")
+assert_contains(last_overlay_data, "载入全部剧集", "load-all link shown when allLoaded=false")
+
+-- 滚轮向下滚一行后看到第 7 集
+key_bindings["nagare-danmaku-keys"]["wheel_down"].up()
+advance(0.04)
+assert_contains(last_overlay_data, "同族厌恶", "7th episode visible after wheel_down")
+
+-- 点击「载入全部剧集」发 danmaku-load-all
+clear_commands()
+click_elem("dm_load_all")
+evs = nagare_events()
+assert_eq(#evs, 1, "load-all emits one event")
+assert_eq(evs[1][1], "danmaku-load-all", "event name is danmaku-load-all")
+
+-- 点击某一集发 danmaku-source <id>
+clear_commands()
+click_elem("dm_ep_3")
+evs = nagare_events()
+assert_eq(#evs, 1, "selecting episode emits one event")
+assert_eq(evs[1][1], "danmaku-source", "event name is danmaku-source")
+assert_eq(evs[1][2], "1009", "episodeId is 1009")
+assert_eq(danmaku.view(), "tune", "returns to tune view after picking episode")
+
+-- 4. 切回选集并点击「搜其他番」：nativePrompt=true 时发 danmaku-search-prompt
+click_elem("dm_switch_source")
+clear_commands()
+click_elem("dm_open_search")
+assert_eq(danmaku.view(), "search", "switched to search view")
+evs = nagare_events()
+assert_eq(#evs, 1, "clicking search with nativePrompt=true emits prompt event")
+assert_eq(evs[1][1], "danmaku-search-prompt", "event name is danmaku-search-prompt")
+
+-- 无 nativePrompt 时激活内联键捕获：逐字输入不发事件，仅 Enter 发 danmaku-search
+base_state.danmaku.nativePrompt = false
+push_state("s2", base_state)
+advance(0.04)
+clear_commands()
+click_elem("dm_search_box")
+assert_eq(danmaku.is_text_input_active(), true, "inline text input activated when nativePrompt=false")
+assert_eq(enabled_sections["nagare-danmaku-input"], true, "danmaku input bindings enabled")
+
+key_bindings["nagare-danmaku-input"]["f"].up()
+key_bindings["nagare-danmaku-input"]["r"].up()
+key_bindings["nagare-danmaku-input"]["i"].up()
+advance(0.04)
+assert_eq(#nagare_events(), 0, "typing must NEVER send per-keystroke search")
+key_bindings["nagare-danmaku-input"]["enter"].up()
+advance(0.04)
+evs = nagare_events()
+assert_eq(#evs, 1, "Enter submits search once")
+assert_eq(evs[1][1], "danmaku-search", "event name is danmaku-search")
+assert_eq(evs[1][2], "fri", "search keyword matches typed text")
+
+-- 推送搜索结果并点击结果：发 danmaku-pick-anime
+base_state.danmaku.searchResults = {
+	{ source = "dandanplay", title = "葬送的芙莉莲", dandanAnimeId = 18824, bgmId = 400602, episodes = 28 },
+}
+push_state("s3", base_state)
+advance(0.04)
+assert_contains(last_overlay_data, "28 集", "search result episode count shown")
+clear_commands()
+click_elem("dm_res_1")
+evs = nagare_events()
+assert_eq(#evs, 1, "picking anime emits one event")
+assert_eq(evs[1][1], "danmaku-pick-anime", "event name is danmaku-pick-anime")
+assert_eq(evs[1][2], "18824", "dandanAnimeId")
+assert_eq(evs[1][3], "400602", "bgmId")
+assert_eq(evs[1][4], "葬送的芙莉莲", "title")
+
+-- 5. 菜单与弹幕浮层互斥 + Esc 关闭 + start-file 重置
+assert_eq(danmaku.is_open(), true, "popover still open before opening subtitles")
+click_elem("subtitles")
+assert_eq(menu.is_open(), true, "subtitles menu opens")
+assert_eq(danmaku.is_open(), false, "opening subtitles closes danmaku popover")
+
+-- 通过 danmaku-view 打开弹幕浮层会关闭字幕菜单
+script_messages["danmaku-view"]("search")
+advance(0.04)
+assert_eq(danmaku.is_open(), true, "danmaku-view opens popover")
+assert_eq(danmaku.view(), "search", "danmaku-view sets target view")
+assert_eq(menu.is_open(), false, "opening danmaku popover closes menu")
+
+-- Esc 关闭弹幕浮层
+key_bindings["nagare-danmaku-keys"]["esc"].up()
+advance(0.04)
+assert_eq(danmaku.is_open(), false, "Esc closes danmaku popover")
+
+-- 点外部空白区域关闭弹幕浮层
+click_elem("danmaku_panel")
+assert_eq(danmaku.is_open(), true, "popover reopened")
+click_at(100, 100)
+assert_eq(danmaku.is_open(), false, "clicking outside closes popover")
+
+-- start-file 切集关闭弹幕浮层
+click_elem("danmaku_panel")
+assert_eq(danmaku.is_open(), true, "popover open before start-file")
+emit_event("start-file")
+advance(0.04)
+assert_eq(danmaku.is_open(), false, "start-file closes popover")
+`
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harness), 0o600))
+
+	cmd := exec.Command(luajit, harnessPath, scriptDir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "nagare Lua danmaku test failed:\n%s", string(out))
+}
