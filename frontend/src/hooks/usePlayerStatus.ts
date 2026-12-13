@@ -72,7 +72,18 @@ export function usePlayerStatus(options: UsePlayerStatusOptions = {}): UsePlayer
     const timer = setInterval(() => {
       void refresh()
     }, intervalMs)
-    return () => clearInterval(timer)
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void refresh()
+      }
+    }
+    window.addEventListener('focus', onWake)
+    document.addEventListener('visibilitychange', onWake)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('focus', onWake)
+      document.removeEventListener('visibilitychange', onWake)
+    }
   }, [isPlaying, intervalMs, refresh])
 
   const apply = useCallback((next: PlayerStatus) => {
