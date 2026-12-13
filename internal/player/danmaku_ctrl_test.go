@@ -993,3 +993,23 @@ func TestDanmakuSpotlightCrossAnimeClearsStaleAnimeID(t *testing.T) {
 	assert.Equal(t, 154587, bAfter.AnilistID, "不得破坏原作品 AnilistID")
 	assert.Equal(t, bBefore.Episode, bAfter.Episode, "不得破坏原剧集号 Episode")
 }
+
+func TestEpisodesFromDandanListPrefersRawCode(t *testing.T) {
+	n1, n2, n12 := 1, 2, 12
+	got := episodesFromDandanList([]animego.DandanEpisode{
+		{DandanEpisodeID: 163000001, Title: "第1话 我想说话", RawEpisodeNumber: "1", Number: &n1},
+		{DandanEpisodeID: 163000012, Title: "第12话 文化节", RawEpisodeNumber: "12", Number: &n12},
+		{DandanEpisodeID: 163009101, Title: "C1 Opening", RawEpisodeNumber: "C1", Number: nil},
+		// 上游会把 "C2 Ending 1" / "C3 Ending 2" 里的数字误解析进 number=1/2，必须优先保留 rawEpisodeNumber。
+		{DandanEpisodeID: 163009102, Title: "C2 Ending 1", RawEpisodeNumber: "C2", Number: &n1},
+		{DandanEpisodeID: 163009103, Title: "C3 Ending 2", RawEpisodeNumber: "C3", Number: &n2},
+		{DandanEpisodeID: 163000005, Title: "第5话", RawEpisodeNumber: "", Number: &n2},
+	})
+	require.Len(t, got, 6)
+	assert.Equal(t, "01", got[0].Num)
+	assert.Equal(t, "12", got[1].Num)
+	assert.Equal(t, "C1", got[2].Num)
+	assert.Equal(t, "C2", got[3].Num)
+	assert.Equal(t, "C3", got[4].Num)
+	assert.Equal(t, "02", got[5].Num)
+}

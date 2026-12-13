@@ -330,14 +330,14 @@ func episodesFromDandanList(list []animego.DandanEpisode) []uiDanmakuEpisode {
 			continue
 		}
 		num := ""
-		if ep.Number != nil && *ep.Number > 0 {
-			num = fmt.Sprintf("%02d", *ep.Number)
-		} else if raw := strings.TrimSpace(ep.RawEpisodeNumber); raw != "" {
+		if raw := strings.TrimSpace(ep.RawEpisodeNumber); raw != "" {
 			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 				num = fmt.Sprintf("%02d", n)
 			} else {
 				num = raw
 			}
+		} else if ep.Number != nil && *ep.Number > 0 {
+			num = fmt.Sprintf("%02d", *ep.Number)
 		}
 		out = append(out, uiDanmakuEpisode{
 			ID:    ep.DandanEpisodeID,

@@ -19,13 +19,12 @@ static const CGFloat kCardTopRatio = 0.18;
 static const CGFloat kCardMinTop = 56.0;
 static const CGFloat kCardCornerRadius = 18.0;
 static const CGFloat kInputRowHeight = 54.0;
-static const CGFloat kBodyMaxHeight = 300.0;
+static const CGFloat kBodyMaxHeight = 360.0;
 static const CGFloat kBodyPadding = 8.0;
 static const CGFloat kAnimeRowHeight = 44.0;
 static const CGFloat kEpHeaderHeight = 34.0;
-static const CGFloat kChipHeight = 34.0;
-static const CGFloat kChipGap = 6.0;
-static const NSInteger kChipColumns = 6;
+static const CGFloat kEpRowHeight = 40.0;
+static const CGFloat kEpRowGap = 2.0;
 
 static NSColor *colorRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
   return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
@@ -85,6 +84,58 @@ static NSTextField *makeLabel(NSString *text, NSFont *font, NSColor *color) {
   lb.lineBreakMode = NSLineBreakByTruncatingTail;
   lb.usesSingleLineMode = YES;
   return lb;
+}
+
+static BOOL isAllDigits(NSString *s) {
+  if (s.length == 0) return NO;
+  NSCharacterSet *nonDigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+  return [s rangeOfCharacterFromSet:nonDigits].location == NSNotFound;
+}
+
+// 展示用集名：去掉与左侧集号重复的前导前缀（如「第1话 」「C1 」），避免左右重复；去完为空时保留原标题。
+static NSString *displayEpisodeTitle(NSString *num, NSString *rawTitle) {
+  NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+  NSString *trimmedNum = [num stringByTrimmingCharactersInSet:ws] ?: @"";
+  NSString *trimmedTitle = [rawTitle stringByTrimmingCharactersInSet:ws] ?: @"";
+  BOOL numeric = isAllDigits(trimmedNum) && trimmedNum.integerValue > 0;
+
+  if (trimmedTitle.length == 0) {
+    if (numeric) {
+      return [NSString stringWithFormat:@"第 %ld 集", (long)trimmedNum.integerValue];
+    }
+    return trimmedNum;
+  }
+
+  NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+  if (numeric) {
+    NSInteger n = trimmedNum.integerValue;
+    NSString *plain = [NSString stringWithFormat:@"%ld", (long)n];
+    NSString *padded = [NSString stringWithFormat:@"%02ld", (long)n];
+    NSArray<NSString *> *nums = [plain isEqualToString:padded] ? @[ plain ] : @[ padded, plain ];
+    for (NSString *ns in nums) {
+      [prefixes addObject:[NSString stringWithFormat:@"第%@话", ns]];
+      [prefixes addObject:[NSString stringWithFormat:@"第%@話", ns]];
+      [prefixes addObject:[NSString stringWithFormat:@"第%@集", ns]];
+      [prefixes addObject:[NSString stringWithFormat:@"EP%@", ns]];
+    }
+  } else if (trimmedNum.length > 0) {
+    [prefixes addObject:trimmedNum];
+  }
+
+  NSCharacterSet *sepSet = [NSCharacterSet characterSetWithCharactersInString:@" \t:：·-–—"];
+  for (NSString *p in prefixes) {
+    if (trimmedTitle.length <= p.length) continue;
+    NSRange r = [trimmedTitle rangeOfString:p options:NSCaseInsensitiveSearch | NSAnchoredSearch];
+    if (r.location == 0 && r.length == p.length) {
+      unichar next = [trimmedTitle characterAtIndex:p.length];
+      if (![sepSet characterIsMember:next]) continue;
+      NSString *rest = [[trimmedTitle substringFromIndex:p.length] stringByTrimmingCharactersInSet:sepSet];
+      if (rest.length > 0) {
+        return rest;
+      }
+    }
+  }
+  return trimmedTitle;
 }
 
 // ───────────────────────── 基础交互视图 ─────────────────────────
@@ -252,6 +303,7 @@ typedef NS_ENUM(NSInteger, NagareSpotlightMode) {
 @property(nonatomic, assign) NSInteger selectedIndex;
 @property(nonatomic, strong) NSDictionary *pickedAnime;
 @property(nonatomic, strong) NSArray<NSDictionary *> *episodes;
+@property(nonatomic, assign) NSInteger episodeSelectedIndex;
 @property(nonatomic, copy) NSString *errorMessage;
 @property(nonatomic, assign) BOOL errorInEpisodes;
 
@@ -266,6 +318,7 @@ typedef NS_ENUM(NSInteger, NagareSpotlightMode) {
 @property(nonatomic, strong) NSScrollView *scrollView;
 @property(nonatomic, strong) NagareFlippedView *docView;
 @property(nonatomic, strong) NSMutableArray<NagareSpotlightHoverView *> *animeRowViews;
+@property(nonatomic, strong) NSMutableArray<NagareSpotlightHoverView *> *episodeRowViews;
 @property(nonatomic, assign) CGFloat currentBodyHeight;
 
 - (instancetype)initWithToken:(uint64_t)token initialJSON:(NSString *)json;
@@ -295,9 +348,11 @@ static BOOL isTokenCancelled(uint64_t token) {
     _token = token;
     _mode = NagareSpotlightModeIdle;
     _selectedIndex = -1;
+    _episodeSelectedIndex = -1;
     _animeResults = @[];
     _episodes = @[];
     _animeRowViews = [NSMutableArray array];
+    _episodeRowViews = [NSMutableArray array];
 
     NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
     if (data.length > 0) {
@@ -508,6 +563,7 @@ static BOOL isTokenCancelled(uint64_t token) {
     [sub removeFromSuperview];
   }
   [self.animeRowViews removeAllObjects];
+  [self.episodeRowViews removeAllObjects];
 
   if (self.mode == NagareSpotlightModeIdle) {
     self.currentBodyHeight = 0;
@@ -609,47 +665,64 @@ static BOOL isTokenCancelled(uint64_t token) {
       [self.docView addSubview:lb];
       y += 40.0 + kBodyPadding;
     } else {
-      CGFloat gridPad = kBodyPadding + 4.0;
-      CGFloat gridW = cardW - gridPad * 2.0;
-      CGFloat chipW = floor((gridW - kChipGap * (kChipColumns - 1)) / kChipColumns);
       NSUInteger count = self.episodes.count;
+      NSColor *accentLight = colorRGBA(64.0 / 255.0, 156.0 / 255.0, 1.0, 1.0);
+      NSColor *secText = colorRGBA(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.62);
       for (NSUInteger i = 0; i < count; i++) {
         NSDictionary *ep = self.episodes[i];
         int64_t epID = [ep[@"id"] isKindOfClass:[NSNumber class]] ? [ep[@"id"] longLongValue] : 0;
         NSString *num = [ep[@"num"] isKindOfClass:[NSString class]] ? ep[@"num"] : @"";
-        NSString *epTitle = [ep[@"title"] isKindOfClass:[NSString class]] ? ep[@"title"] : @"";
-        NSString *chipText = num.length > 0 ? num : [NSString stringWithFormat:@"%lu", (unsigned long)(i + 1)];
-
-        NSInteger col = (NSInteger)(i % kChipColumns);
-        NSInteger r = (NSInteger)(i / kChipColumns);
-        CGFloat cx = gridPad + col * (chipW + kChipGap);
-        CGFloat cy = y + r * (kChipHeight + kChipGap);
+        NSString *rawTitle = [ep[@"title"] isKindOfClass:[NSString class]] ? ep[@"title"] : @"";
+        NSString *numText = num.length > 0 ? num : [NSString stringWithFormat:@"%02lu", (unsigned long)(i + 1)];
+        NSString *shownTitle = displayEpisodeTitle(numText, rawTitle);
 
         BOOL isCurrent = (self.currentEpisodeID > 0 && epID == self.currentEpisodeID);
-        NagareSpotlightHoverView *chip = [[NagareSpotlightHoverView alloc] initWithFrame:NSMakeRect(cx, cy, chipW, kChipHeight)];
-        chip.layer.cornerRadius = 8.0;
-        chip.normalBg = colorRGBA(1, 1, 1, 0.07);
-        chip.hoverBg = colorRGBA(1, 1, 1, 0.16);
-        chip.highlightBg = colorRGBA(0.0, 112.0 / 255.0, 214.0 / 255.0, 1.0);
-        chip.highlighted = isCurrent;
-        [chip refreshAppearance];
-        if (epTitle.length > 0) {
-          chip.toolTip = epTitle;
+        NagareSpotlightHoverView *row =
+            [[NagareSpotlightHoverView alloc] initWithFrame:NSMakeRect(kBodyPadding, y, innerW, kEpRowHeight)];
+        row.layer.cornerRadius = 9.0;
+        row.normalBg = isCurrent ? colorRGBA(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.18) : NSColor.clearColor;
+        row.hoverBg = isCurrent ? colorRGBA(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.26) : colorRGBA(1, 1, 1, 0.09);
+        row.highlightBg = row.hoverBg;
+        row.highlighted = ((NSInteger)i == self.episodeSelectedIndex);
+        [row refreshAppearance];
+        if (rawTitle.length > 0) {
+          row.toolTip = rawTitle;
         }
 
-        NSTextField *lb = makeLabel(chipText, [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightMedium], NSColor.whiteColor);
-        lb.alignment = NSTextAlignmentCenter;
-        lb.frame = NSMakeRect(4, 9, chipW - 8, 16);
-        [chip addSubview:lb];
+        NSTextField *numLb = makeLabel(numText, [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightSemibold],
+                                       isCurrent ? accentLight : secText);
+        numLb.frame = NSMakeRect(12, 12, 34, 16);
+        [row addSubview:numLb];
 
+        CGFloat rightPad = isCurrent ? 34.0 : 12.0;
+        NSTextField *titleLb =
+            makeLabel(shownTitle, [NSFont systemFontOfSize:14 weight:NSFontWeightMedium], NSColor.whiteColor);
+        titleLb.frame = NSMakeRect(52, 11, MAX(80.0, innerW - 52 - rightPad), 18);
+        [row addSubview:titleLb];
+
+        if (isCurrent) {
+          NSTextField *checkLb = makeLabel(@"✓", [NSFont systemFontOfSize:14 weight:NSFontWeightBold], accentLight);
+          checkLb.alignment = NSTextAlignmentRight;
+          checkLb.frame = NSMakeRect(innerW - 28, 11, 16, 18);
+          [row addSubview:checkLb];
+        }
+
+        NSInteger rowIdx = (NSInteger)i;
         NSDictionary *animeSnapshot = self.pickedAnime;
-        chip.onClick = ^{
+        row.onHoverChange = ^(BOOL hovered) {
+          if (hovered) {
+            [weakSelf selectEpisodeRow:rowIdx scrollIntoView:NO];
+          }
+        };
+        row.onClick = ^{
           [weakSelf dismissWithOK:YES anime:animeSnapshot episodeID:epID notifyGo:YES];
         };
-        [self.docView addSubview:chip];
+
+        [self.docView addSubview:row];
+        [self.episodeRowViews addObject:row];
+        y += kEpRowHeight + kEpRowGap;
       }
-      NSInteger rows = (NSInteger)((count + kChipColumns - 1) / kChipColumns);
-      y += rows * kChipHeight + MAX(0, rows - 1) * kChipGap + kBodyPadding + 4.0;
+      y += kBodyPadding - kEpRowGap;
     }
   }
 
@@ -698,9 +771,31 @@ static BOOL isTokenCancelled(uint64_t token) {
   }
 }
 
+- (void)selectEpisodeRow:(NSInteger)index scrollIntoView:(BOOL)scroll {
+  if (self.episodeRowViews.count == 0) return;
+  if (index < 0) index = 0;
+  if (index >= (NSInteger)self.episodeRowViews.count) index = (NSInteger)self.episodeRowViews.count - 1;
+  self.episodeSelectedIndex = index;
+  for (NSUInteger i = 0; i < self.episodeRowViews.count; i++) {
+    self.episodeRowViews[i].highlighted = ((NSInteger)i == index);
+  }
+  if (scroll) {
+    [self.docView scrollRectToVisible:self.episodeRowViews[index].frame];
+  }
+}
+
+- (void)pickEpisodeAtIndex:(NSInteger)index {
+  if (index < 0 || index >= (NSInteger)self.episodes.count) return;
+  NSDictionary *ep = self.episodes[index];
+  int64_t epID = [ep[@"id"] isKindOfClass:[NSNumber class]] ? [ep[@"id"] longLongValue] : 0;
+  if (epID <= 0) return;
+  [self dismissWithOK:YES anime:self.pickedAnime episodeID:epID notifyGo:YES];
+}
+
 - (void)returnToResults {
   self.pickedAnime = nil;
   self.episodes = @[];
+  self.episodeSelectedIndex = -1;
   self.errorInEpisodes = NO;
   self.episodesReqSeq++;  // 作废在途剧集请求
   if (self.animeResults.count > 0) {
@@ -800,8 +895,23 @@ static BOOL isTokenCancelled(uint64_t token) {
     }
   }
   self.episodes = arr;
+  NSInteger initSel = arr.count > 0 ? 0 : -1;
+  if (self.currentEpisodeID > 0) {
+    for (NSUInteger i = 0; i < arr.count; i++) {
+      NSDictionary *ep = arr[i];
+      int64_t epID = [ep[@"id"] isKindOfClass:[NSNumber class]] ? [ep[@"id"] longLongValue] : 0;
+      if (epID == self.currentEpisodeID) {
+        initSel = (NSInteger)i;
+        break;
+      }
+    }
+  }
+  self.episodeSelectedIndex = initSel;
   self.mode = NagareSpotlightModeEpisodes;
   [self rebuildBody];
+  if (initSel > 0 && initSel < (NSInteger)self.episodeRowViews.count) {
+    [self.docView scrollRectToVisible:self.episodeRowViews[initSel].frame];
+  }
 }
 
 // 拦截输入框命令键（回车、ESC、上下箭头），绝不干扰中文拼音 IME 选词组合态。
@@ -821,6 +931,9 @@ static BOOL isTokenCancelled(uint64_t token) {
     if (self.mode == NagareSpotlightModeResults && self.selectedIndex >= 0 && cur.length > 0 &&
         [cur isEqualToString:self.lastSearchedQuery]) {
       [self openAnimeAtIndex:self.selectedIndex];
+    } else if (self.mode == NagareSpotlightModeEpisodes && self.episodeSelectedIndex >= 0 && cur.length > 0 &&
+               [cur isEqualToString:self.lastSearchedQuery]) {
+      [self pickEpisodeAtIndex:self.episodeSelectedIndex];
     } else {
       [self triggerSearch];
     }
@@ -831,10 +944,18 @@ static BOOL isTokenCancelled(uint64_t token) {
       [self selectAnimeRow:self.selectedIndex + 1 scrollIntoView:YES];
       return YES;
     }
+    if (self.mode == NagareSpotlightModeEpisodes && self.episodes.count > 0) {
+      [self selectEpisodeRow:self.episodeSelectedIndex + 1 scrollIntoView:YES];
+      return YES;
+    }
   }
   if (sel == @selector(moveUp:)) {
     if (self.mode == NagareSpotlightModeResults && self.animeResults.count > 0) {
       [self selectAnimeRow:self.selectedIndex - 1 scrollIntoView:YES];
+      return YES;
+    }
+    if (self.mode == NagareSpotlightModeEpisodes && self.episodes.count > 0) {
+      [self selectEpisodeRow:self.episodeSelectedIndex - 1 scrollIntoView:YES];
       return YES;
     }
   }
