@@ -238,8 +238,8 @@ local function trigger_search_input()
 	local dm = dm_state()
 	if dm.nativePrompt then
 		text_input_active = false
+		M.close()
 		core.send("danmaku-search-prompt")
-		core.request_render()
 		return
 	end
 	local ok, mp_input = pcall(require, 'mp.input')
@@ -259,6 +259,13 @@ local function trigger_search_input()
 end
 
 local function enter_search()
+	local dm = dm_state()
+	if dm.nativePrompt then
+		text_input_active = false
+		M.close()
+		core.send("danmaku-search-prompt")
+		return
+	end
 	view = "search"
 	scroll_search = 0
 	trigger_search_input()

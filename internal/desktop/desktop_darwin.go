@@ -12,86 +12,359 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/nagare-project/nagare/internal/mpv"
 )
 
-var (
-	promptBusy atomic.Bool
-	promptSeq  atomic.Uint64
+type spotlightInitialPayload struct {
+	InitialQuery     string                  `json:"initialQuery"`
+	InitialResults   []DanmakuSpotlightAnime `json:"initialResults"`
+	CurrentEpisodeID int64                   `json:"currentEpisodeId"`
+}
 
-	// 测试钩子：默认指向真实 cgo 调用，单测可替换以验证并发守卫、裁剪与取消路径。
-	promptRunFn    = cPromptRun
-	promptCancelFn = cPromptCancel
-	promptFocusFn  = cPromptFocus
+type spotlightResult struct {
+	pick DanmakuSpotlightPick
+	ok   bool
+}
+
+type spotlightSession struct {
+	token  uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+	req    DanmakuSpotlightRequest
+	done   chan spotlightResult
+	closed atomic.Bool
+
+	mu           sync.Mutex
+	searchCancel context.CancelFunc
+	epCancel     context.CancelFunc
+	epReqID      uint64
+	lastAnimeKey string
+	lastEpisodes []DanmakuSpotlightEpisode
+}
+
+var (
+	spotlightMu     sync.Mutex
+	activeSpotlight *spotlightSession
+	spotlightSeq    atomic.Uint64
+
+	// 测试钩子：默认指向真实 cgo 调用，单测可替换以验证并发守卫、异步回填与取消路径。
+	spotlightOpenFn           = cSpotlightOpen
+	spotlightSearchResultFn   = cSpotlightSearchResult
+	spotlightEpisodesResultFn = cSpotlightEpisodesResult
+	spotlightCancelFn         = cSpotlightCancel
+	spotlightFocusFn          = cSpotlightFocus
 )
 
 // Available 报告这个构建里有没有桌面窗口：带 libmpv 标签的 macOS cgo 构建恒为真。
 // 能不能用还要看有没有 Cocoa 事件循环（托盘），由调用方判断。
 func Available() bool { return true }
 
-// SupportsPrompt 报告当前构建是否支持原生文本输入弹窗（完整支持 macOS 原生中文输入法）。
-func SupportsPrompt() bool { return true }
+// SupportsDanmakuSpotlight 报告当前构建是否支持原生毛玻璃弹幕选番卡片（完整支持 macOS 原生中文输入法）。
+func SupportsDanmakuSpotlight() bool { return true }
 
-// PromptText 在桌面窗口上弹出原生文本输入框，阻塞直到用户确认、取消或 ctx 结束。
-// 返回去除首尾空白后的输入文本；用户取消、并发重入或 ctx 取消时返回 "", false。
-func PromptText(ctx context.Context, title, placeholder, initial string) (string, bool) {
+// PickDanmakuSource 在桌面窗口画面层上打开 Spotlight 风格毛玻璃弹幕选番卡片，
+// 阻塞直到用户选中剧集、按 ESC/点遮罩取消、并发重入或 ctx 结束。
+func PickDanmakuSource(ctx context.Context, req DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return "", false
+		return DanmakuSpotlightPick{}, false
 	}
-	if !promptBusy.CompareAndSwap(false, true) {
-		promptFocusFn()
-		return "", false
-	}
-	defer promptBusy.Store(false)
 
-	token := promptSeq.Add(1)
-	stopCancel := context.AfterFunc(ctx, func() {
-		promptCancelFn(token)
+	spotlightMu.Lock()
+	if activeSpotlight != nil {
+		spotlightMu.Unlock()
+		spotlightFocusFn()
+		return DanmakuSpotlightPick{}, false
+	}
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	token := spotlightSeq.Add(1)
+	sess := &spotlightSession{
+		token:  token,
+		ctx:    sessCtx,
+		cancel: sessCancel,
+		req:    req,
+		done:   make(chan spotlightResult, 1),
+	}
+	activeSpotlight = sess
+	spotlightMu.Unlock()
+
+	defer func() {
+		sess.closed.Store(true)
+		sessCancel()
+		sess.mu.Lock()
+		if sess.searchCancel != nil {
+			sess.searchCancel()
+			sess.searchCancel = nil
+		}
+		if sess.epCancel != nil {
+			sess.epCancel()
+			sess.epCancel = nil
+		}
+		sess.mu.Unlock()
+
+		spotlightMu.Lock()
+		if activeSpotlight == sess {
+			activeSpotlight = nil
+		}
+		spotlightMu.Unlock()
+	}()
+
+	initialResults := req.InitialResults
+	if initialResults == nil {
+		initialResults = []DanmakuSpotlightAnime{}
+	}
+	payload, err := json.Marshal(spotlightInitialPayload{
+		InitialQuery:     strings.TrimSpace(req.InitialQuery),
+		InitialResults:   initialResults,
+		CurrentEpisodeID: req.CurrentEpisodeID,
 	})
-	defer stopCancel()
-
-	text, ok := promptRunFn(token, title, placeholder, initial)
-	if !ok || ctx.Err() != nil {
-		return "", false
+	if err != nil {
+		log.Printf("desktop: 序列化 Spotlight 初始数据失败：%v", err)
+		return DanmakuSpotlightPick{}, false
 	}
-	return strings.TrimSpace(text), true
+
+	spotlightOpenFn(token, string(payload))
+
+	select {
+	case res := <-sess.done:
+		if !res.ok || ctx.Err() != nil {
+			spotlightCancelFn(token)
+			return DanmakuSpotlightPick{}, false
+		}
+		return res.pick, true
+	case <-ctx.Done():
+		spotlightCancelFn(token)
+		return DanmakuSpotlightPick{}, false
+	}
 }
 
-func cPromptRun(token uint64, title, placeholder, initial string) (string, bool) {
-	ct := C.CString(title)
-	cp := C.CString(placeholder)
-	ci := C.CString(initial)
-	defer C.free(unsafe.Pointer(ct))
-	defer C.free(unsafe.Pointer(cp))
-	defer C.free(unsafe.Pointer(ci))
-
-	var out *C.char
-	ok := C.nagare_desktop_prompt_text(C.uint64_t(token), ct, cp, ci, &out)
-	if out != nil {
-		defer C.free(unsafe.Pointer(out))
-	}
-	if ok == 0 {
-		return "", false
-	}
-	return C.GoString(out), true
+func spotlightAnimeKey(dandanAnimeID int64, bgmID int) string {
+	return fmt.Sprintf("%d:%d", dandanAnimeID, bgmID)
 }
 
-func cPromptCancel(token uint64) {
-	C.nagare_desktop_prompt_cancel(C.uint64_t(token))
+func getActiveSpotlight(token uint64) *spotlightSession {
+	spotlightMu.Lock()
+	defer spotlightMu.Unlock()
+	if activeSpotlight == nil || activeSpotlight.token != token || activeSpotlight.closed.Load() {
+		return nil
+	}
+	return activeSpotlight
 }
 
-func cPromptFocus() {
-	C.nagare_desktop_prompt_focus()
+func handleSpotlightSearch(token, reqID uint64, query string) {
+	sess := getActiveSpotlight(token)
+	if sess == nil {
+		return
+	}
+	kw := strings.TrimSpace(query)
+	if kw == "" {
+		spotlightSearchResultFn(token, reqID, "[]", "")
+		return
+	}
+	if sess.req.Search == nil {
+		spotlightSearchResultFn(token, reqID, "", "未配置弹幕搜索服务")
+		return
+	}
+
+	sess.mu.Lock()
+	if sess.searchCancel != nil {
+		sess.searchCancel()
+	}
+	sCtx, sCancel := context.WithCancel(sess.ctx)
+	sess.searchCancel = sCancel
+	sess.mu.Unlock()
+
+	go func() {
+		defer sCancel()
+		items, err := sess.req.Search(sCtx, kw)
+		if sCtx.Err() != nil || sess.closed.Load() {
+			return
+		}
+		if err != nil {
+			spotlightSearchResultFn(token, reqID, "", err.Error())
+			return
+		}
+		if items == nil {
+			items = []DanmakuSpotlightAnime{}
+		}
+		raw, merr := json.Marshal(items)
+		if merr != nil {
+			spotlightSearchResultFn(token, reqID, "", "解析搜索结果失败")
+			return
+		}
+		if sCtx.Err() != nil || sess.closed.Load() {
+			return
+		}
+		spotlightSearchResultFn(token, reqID, string(raw), "")
+	}()
+}
+
+func handleSpotlightEpisodes(token, reqID uint64, anime DanmakuSpotlightAnime) {
+	sess := getActiveSpotlight(token)
+	if sess == nil {
+		return
+	}
+	if sess.req.Episodes == nil {
+		spotlightEpisodesResultFn(token, reqID, "", "未配置剧集查询服务")
+		return
+	}
+
+	sess.mu.Lock()
+	if sess.epCancel != nil {
+		sess.epCancel()
+	}
+	eCtx, eCancel := context.WithCancel(sess.ctx)
+	sess.epCancel = eCancel
+	sess.epReqID = reqID
+	sess.mu.Unlock()
+
+	go func() {
+		defer eCancel()
+		eps, err := sess.req.Episodes(eCtx, anime)
+		if eCtx.Err() != nil || sess.closed.Load() {
+			return
+		}
+		if err != nil {
+			spotlightEpisodesResultFn(token, reqID, "", err.Error())
+			return
+		}
+		if eps == nil {
+			eps = []DanmakuSpotlightEpisode{}
+		}
+		copied := make([]DanmakuSpotlightEpisode, len(eps))
+		copy(copied, eps)
+		sess.mu.Lock()
+		if eCtx.Err() != nil || sess.closed.Load() || sess.epReqID != reqID {
+			sess.mu.Unlock()
+			return
+		}
+		sess.lastAnimeKey = spotlightAnimeKey(anime.DandanAnimeID, anime.BgmID)
+		sess.lastEpisodes = copied
+		sess.mu.Unlock()
+
+		raw, merr := json.Marshal(copied)
+		if merr != nil {
+			spotlightEpisodesResultFn(token, reqID, "", "解析剧集列表失败")
+			return
+		}
+		if eCtx.Err() != nil || sess.closed.Load() {
+			return
+		}
+		spotlightEpisodesResultFn(token, reqID, string(raw), "")
+	}()
+}
+
+func handleSpotlightFinish(token uint64, ok bool, anime DanmakuSpotlightAnime, episodeID int64) {
+	spotlightMu.Lock()
+	sess := activeSpotlight
+	if sess == nil || sess.token != token {
+		spotlightMu.Unlock()
+		return
+	}
+	spotlightMu.Unlock()
+
+	if !sess.closed.CompareAndSwap(false, true) {
+		return
+	}
+
+	var res spotlightResult
+	if ok && episodeID > 0 {
+		var eps []DanmakuSpotlightEpisode
+		sess.mu.Lock()
+		if sess.lastAnimeKey == spotlightAnimeKey(anime.DandanAnimeID, anime.BgmID) && len(sess.lastEpisodes) > 0 {
+			eps = make([]DanmakuSpotlightEpisode, len(sess.lastEpisodes))
+			copy(eps, sess.lastEpisodes)
+		}
+		sess.mu.Unlock()
+		res = spotlightResult{
+			ok: true,
+			pick: DanmakuSpotlightPick{
+				Anime:     anime,
+				Episodes:  eps,
+				EpisodeID: episodeID,
+			},
+		}
+	}
+	select {
+	case sess.done <- res:
+	default:
+	}
+}
+
+func cSpotlightOpen(token uint64, initialJSON string) {
+	cj := C.CString(initialJSON)
+	defer C.free(unsafe.Pointer(cj))
+	C.nagare_desktop_spotlight_open(C.uint64_t(token), cj)
+}
+
+func cSpotlightSearchResult(token, reqID uint64, resultsJSON, errMsg string) {
+	cr := C.CString(resultsJSON)
+	ce := C.CString(errMsg)
+	defer C.free(unsafe.Pointer(cr))
+	defer C.free(unsafe.Pointer(ce))
+	C.nagare_desktop_spotlight_search_result(C.uint64_t(token), C.uint64_t(reqID), cr, ce)
+}
+
+func cSpotlightEpisodesResult(token, reqID uint64, episodesJSON, errMsg string) {
+	cr := C.CString(episodesJSON)
+	ce := C.CString(errMsg)
+	defer C.free(unsafe.Pointer(cr))
+	defer C.free(unsafe.Pointer(ce))
+	C.nagare_desktop_spotlight_episodes_result(C.uint64_t(token), C.uint64_t(reqID), cr, ce)
+}
+
+func cSpotlightCancel(token uint64) {
+	C.nagare_desktop_spotlight_cancel(C.uint64_t(token))
+}
+
+func cSpotlightFocus() {
+	C.nagare_desktop_spotlight_focus()
+}
+
+//export nagareSpotlightSearch
+func nagareSpotlightSearch(token C.uint64_t, reqID C.uint64_t, query *C.char) {
+	var q string
+	if query != nil {
+		q = C.GoString(query)
+	}
+	handleSpotlightSearch(uint64(token), uint64(reqID), q)
+}
+
+//export nagareSpotlightEpisodes
+func nagareSpotlightEpisodes(token C.uint64_t, reqID C.uint64_t, dandanAnimeID C.int64_t, bgmID C.int, title *C.char) {
+	var t string
+	if title != nil {
+		t = C.GoString(title)
+	}
+	handleSpotlightEpisodes(uint64(token), uint64(reqID), DanmakuSpotlightAnime{
+		Title:         t,
+		DandanAnimeID: int64(dandanAnimeID),
+		BgmID:         int(bgmID),
+	})
+}
+
+//export nagareSpotlightFinish
+func nagareSpotlightFinish(token C.uint64_t, ok C.int, dandanAnimeID C.int64_t, bgmID C.int, title *C.char, episodeID C.int64_t) {
+	var t string
+	if title != nil {
+		t = C.GoString(title)
+	}
+	handleSpotlightFinish(uint64(token), ok != 0, DanmakuSpotlightAnime{
+		Title:         t,
+		DandanAnimeID: int64(dandanAnimeID),
+		BgmID:         int(bgmID),
+	}, int64(episodeID))
 }
 
 // Init 记下界面地址与允许的源，不建窗口（NSApp 那时可能还没跑起来）。

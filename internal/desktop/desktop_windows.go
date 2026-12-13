@@ -62,11 +62,13 @@ func Available() bool { return true }
 // InProcess 报告 mpv 是不是跑在 nagare 进程里：Windows 用的是外部 mpv.exe（要可执行文件，thumbfast 照常）。
 func InProcess() bool { return false }
 
-// SupportsPrompt 报告当前构建是否支持原生文本输入弹窗：Windows 由播放器内的 mp.input / Lua 兜底。
-func SupportsPrompt() bool { return false }
+// SupportsDanmakuSpotlight 报告当前构建是否支持原生毛玻璃弹幕选番卡片：Windows 由播放器内的 mp.input / Lua 兜底。
+func SupportsDanmakuSpotlight() bool { return false }
 
-// PromptText 在 Windows 上不弹出原生模态框，由调用方回退到播放器的文本输入。
-func PromptText(context.Context, string, string, string) (string, bool) { return "", false }
+// PickDanmakuSource 在 Windows 上不弹出原生卡片，由调用方回退到播放器的选番视图。
+func PickDanmakuSource(context.Context, DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
+	return DanmakuSpotlightPick{}, false
+}
 
 // Init 记下界面地址与选项，不建窗口（窗口在消息循环起来后、第一次显示时才建）。
 func Init(o Options) {

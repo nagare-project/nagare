@@ -503,14 +503,41 @@ func TestDanmakuSearchPromptAndPickAnimeEndToEnd(t *testing.T) {
 	}
 
 	h := newWindowHarness(t, client)
-	// 未匹配成功时起初没有弹幕轨，之后由 danmaku-source 挂载上去。
+	// 未匹配成功时起初没有弹幕轨，之后由 Spotlight 选集挂载上去。
 	h.fake.SetProp("track-list", []map[string]any{})
-	var promptCalled atomic.Int32
-	h.m.opts.PromptText = func(_ context.Context, title, placeholder, _ string) (string, bool) {
-		promptCalled.Add(1)
-		assert.Equal(t, "搜索弹幕番剧", title)
-		assert.Equal(t, "输入番剧名，按回车搜索", placeholder)
-		return "  芙莉莲  ", true
+	h.fake.OnCommand("sub-add", func(_ []any) *mpvtest.Reply {
+		h.fake.SetProp("track-list", []map[string]any{
+			{"id": 1, "type": "sub", "title": danmakuTrackTitle, "external": true},
+		})
+		return nil
+	})
+	var spotlightCalled atomic.Int32
+	h.m.opts.DanmakuSpotlight = func(ctx context.Context, req DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
+		spotlightCalled.Add(1)
+		// 1. 卡片内搜番：过滤无效条目并优先使用中文名
+		animes, err := req.Search(ctx, "  芙莉莲  ")
+		if err != nil || len(animes) != 2 {
+			t.Errorf("Spotlight Search 预期 2 条有效结果，实际 err=%v len=%d", err, len(animes))
+			return DanmakuSpotlightPick{}, false
+		}
+		assert.Equal(t, "葬送的芙莉莲", animes[0].Title, "应优先使用中文名 TitleChinese")
+		assert.Equal(t, "葬送的芙莉莲 小剧场", animes[1].Title)
+
+		// 2. 卡片内点选番剧加载剧集（第二次同番剧应命中内存全集缓存、零网络）
+		eps, err := req.Episodes(ctx, animes[0])
+		if err != nil || len(eps) != 1 {
+			t.Errorf("Spotlight Episodes 预期 1 集，实际 err=%v len=%d", err, len(eps))
+			return DanmakuSpotlightPick{}, false
+		}
+		epsCached, err := req.Episodes(ctx, animes[0])
+		assert.NoError(t, err)
+		assert.Equal(t, eps, epsCached)
+
+		return DanmakuSpotlightPick{
+			Anime:     animes[0],
+			Episodes:  eps,
+			EpisodeID: eps[0].ID,
+		}, true
 	}
 
 	_, pb := h.play(t)
@@ -521,44 +548,21 @@ func TestDanmakuSearchPromptAndPickAnimeEndToEnd(t *testing.T) {
 		return ok && st.Danmaku != nil && st.Danmaku.NativePrompt && !st.Danmaku.HasTrack
 	}, 3*time.Second, 10*time.Millisecond)
 
-	// 1. 触发原生搜索弹窗：自动搜番并切到 search 视图。
+	// 触发原生 Spotlight 选番：一次交互内完成搜番 → 选番 → 选集 → 挂载弹幕轨。
 	pushUIEvent(t, h.fake, "danmaku-search-prompt")
-
-	require.Eventually(t, func() bool {
-		st, ok := latestUIState(t, h.fake)
-		return ok && st.Danmaku != nil && !st.Danmaku.Searching && len(st.Danmaku.SearchResults) == 2
-	}, 3*time.Second, 10*time.Millisecond)
-	assert.Equal(t, int32(1), promptCalled.Load())
-	assert.NotEmpty(t, h.fake.CommandsWith("script-message-to", "nagare", "danmaku-view", "search"))
-
-	st, _ := latestUIState(t, h.fake)
-	assert.Equal(t, "芙莉莲", st.Danmaku.SearchQuery)
-	assert.Equal(t, "葬送的芙莉莲", st.Danmaku.SearchResults[0].Title, "应优先使用中文名 TitleChinese")
-	assert.Equal(t, "葬送的芙莉莲 小剧场", st.Danmaku.SearchResults[1].Title)
-
-	// 2. 选中作品：拉取全集、切到 source 视图并提示。
-	pushUIEvent(t, h.fake, "danmaku-pick-anime", "18430", "400602", "葬送的芙莉莲")
-
-	require.Eventually(t, func() bool {
-		st, ok := latestUIState(t, h.fake)
-		return ok && st.Danmaku != nil && st.Danmaku.AllLoaded && len(st.Danmaku.Episodes) == 1
-	}, 3*time.Second, 10*time.Millisecond)
-	assert.NotEmpty(t, h.fake.CommandsWith("script-message-to", "nagare", "danmaku-view", "source"))
-	assert.NotEmpty(t, h.fake.CommandsWith("script-message-to", "nagare", "toast", "已切换作品：葬送的芙莉莲"))
-
-	// 3. 在未曾挂过弹幕轨的会话里选中一集：应走 sub-add 挂载并选中（模拟真 mpv 在 sub-add 后把轨放进 track-list）。
-	h.fake.OnCommand("sub-add", func(_ []any) *mpvtest.Reply {
-		h.fake.SetProp("track-list", []map[string]any{
-			{"id": 1, "type": "sub", "title": danmakuTrackTitle, "external": true},
-		})
-		return nil
-	})
-	pushUIEvent(t, h.fake, "danmaku-source", "184300001")
 
 	require.Eventually(t, func() bool {
 		st, ok := latestUIState(t, h.fake)
 		return ok && st.Danmaku != nil && st.Danmaku.HasTrack && st.Danmaku.EpisodeID == 184300001
 	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), spotlightCalled.Load())
+	assert.Equal(t, int32(1), client.episodesCalls.Load(), "第二次查询同番剧应命中内存全集缓存")
+
+	st, _ := latestUIState(t, h.fake)
+	assert.Equal(t, "芙莉莲", st.Danmaku.SearchQuery)
+	assert.Equal(t, "葬送的芙莉莲", st.Danmaku.AnimeTitle)
+	assert.True(t, st.Danmaku.AllLoaded)
+	assert.Len(t, st.Danmaku.Episodes, 1)
 	assert.NotEmpty(t, h.fake.CommandsWith("sub-add", pb.episode().assTarget, "auto", danmakuTrackTitle))
 	assert.NotEmpty(t, h.fake.CommandsWith("set_property", "sid", 1))
 }
@@ -918,4 +922,74 @@ func TestDefaultDanmakuFontAndOptions(t *testing.T) {
 	assert.Contains(t, assOut, "YCbCr Matrix: None")
 	assert.Contains(t, assOut, "Style: Danmaku,"+wantFont+",")
 	assert.Contains(t, assOut, ",-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1")
+}
+
+func TestDanmakuSpotlightCrossAnimeClearsStaleAnimeID(t *testing.T) {
+	ep1 := 1
+	client := &dandanFakeClient{
+		matchRes: animego.MatchResult{
+			Matched:       true,
+			AnilistID:     154587,
+			DandanAnimeID: 18430,
+			BgmID:         400602,
+			TitleChinese:  "葬送的芙莉莲",
+			EpisodeMap: map[int]animego.EpisodeRef{
+				3: {DandanEpisodeID: 184300003, Title: "旧番第3集"},
+			},
+		},
+		episodesFn: func(_ context.Context, danID int64, bgmID int) (animego.DandanEpisodeList, error) {
+			assert.Zero(t, danID)
+			assert.Equal(t, 555, bgmID)
+			return animego.DandanEpisodeList{
+				BgmID: 555,
+				Title: "仅 BgmID 番剧",
+				Episodes: []animego.DandanEpisode{
+					{DandanEpisodeID: 9990001, Number: &ep1, Title: "新番第1集"},
+				},
+			}, nil
+		},
+		commentsFn: func(_ context.Context, _ int64) ([]danmaku.Comment, error) {
+			return sampleComments("ep-switched"), nil
+		},
+	}
+
+	h := newWindowHarness(t, client)
+	h.m.opts.DanmakuSpotlight = func(ctx context.Context, req DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
+		anime := DanmakuSpotlightAnime{Title: "仅 BgmID 番剧", DandanAnimeID: 0, BgmID: 555}
+		eps, err := req.Episodes(ctx, anime)
+		if err != nil || len(eps) == 0 {
+			return DanmakuSpotlightPick{}, false
+		}
+		return DanmakuSpotlightPick{Anime: anime, Episodes: eps, EpisodeID: eps[0].ID}, true
+	}
+
+	_, pb := h.play(t)
+	sess := pb.episode()
+	select {
+	case <-sess.danmakuReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("danmakuReady 未就绪")
+	}
+
+	// 初始落盘确认有旧番双侧 ID 和作品身份。
+	bBefore, ok := h.st.Binding(sess.item.FileID)
+	require.True(t, ok)
+	assert.Equal(t, int64(18430), bBefore.DandanAnimeID)
+	assert.Equal(t, 400602, bBefore.BgmID)
+	assert.Equal(t, 154587, bBefore.AnilistID)
+
+	// 通过 Spotlight 切换到只有 BgmID=555（DandanAnimeID=0）的新番：必须清掉旧 DandanAnimeID，且保住 AnilistID/Episode。
+	pushUIEvent(t, h.fake, "danmaku-search-prompt")
+
+	require.Eventually(t, func() bool {
+		b, ok := h.st.Binding(sess.item.FileID)
+		return ok && b.DandanEpisodeID == 9990001
+	}, 3*time.Second, 10*time.Millisecond)
+
+	bAfter, ok := h.st.Binding(sess.item.FileID)
+	require.True(t, ok)
+	assert.Zero(t, bAfter.DandanAnimeID, "跨番切换后不得残留旧番剧的 DandanAnimeID")
+	assert.Equal(t, 555, bAfter.BgmID)
+	assert.Equal(t, 154587, bAfter.AnilistID, "不得破坏原作品 AnilistID")
+	assert.Equal(t, bBefore.Episode, bAfter.Episode, "不得破坏原剧集号 Episode")
 }

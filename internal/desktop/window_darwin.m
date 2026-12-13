@@ -25,6 +25,7 @@ NSWindow *gWin;
 NSView *gVideo;
 BOOL gPlaying;
 BOOL gCapture;
+BOOL gSpotlightActive;
 
 static WKWebView *gWeb;
 static NSString *gURL, *gOrigin;
@@ -152,6 +153,7 @@ static void setMpvFlag(const char *name, BOOL value) {
 // ───────────────────────── 两层切换 ─────────────────────────
 
 static void showVideo(void) {
+  nagareSpotlightDismissActive();
   gPlaying = YES;
   gWin.titlebarAppearsTransparent = YES;
   gWin.titleVisibility = NSWindowTitleHidden;
@@ -163,6 +165,7 @@ static void showVideo(void) {
 }
 
 static void showWeb(void) {
+  nagareSpotlightDismissActive();
   gPlaying = NO;
   gCapture = NO;
   gVideo.hidden = YES;
@@ -185,6 +188,7 @@ static void showWeb(void) {
 // 窗口冻住。全局量先清空，之后迟到的唤醒对不上 gMpv == h，直接忽略。⌘Q 时进程在系统答复之后就退了，
 // 后台这一步做没做完都无所谓（核心的收尾不碰我们的状态）。
 static void teardownMpv(BOOL toWeb) {
+  nagareSpotlightDismissActive();
   mpv_handle *h = gMpv;
   gMpv = NULL;
   [gPendingReplies removeAllObjects];
@@ -404,6 +408,7 @@ static WKNavigationActionPolicy applyNav(NSURLRequest *req, BOOL newWindow, BOOL
 // 关窗口（红钮 / ⌘W）：播放中就停播（与命令行下关掉 mpv 窗口一样发 quit：进度落盘、OnSessionEnd
 // 跟着 IPC 走），然后藏起窗口 —— nagare 照旧在后台，点 Dock 或托盘再打开。
 - (BOOL)windowShouldClose:(NSWindow *)w {
+  nagareSpotlightDismissActive();
   if (gMpv) {
     nagareLog(@"关窗口：停止播放");
     nagareCommand(@[ @"quit" ]);

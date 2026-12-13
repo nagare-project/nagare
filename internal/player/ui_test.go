@@ -184,7 +184,9 @@ func TestDanmakuOptionsDefaultsAndClamping(t *testing.T) {
 
 func TestUIStateForCarriesDanmakuContract(t *testing.T) {
 	m, st, _ := newTestManager(t, nil)
-	m.opts.PromptText = func(context.Context, string, string, string) (string, bool) { return "", false }
+	m.opts.DanmakuSpotlight = func(context.Context, DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
+		return DanmakuSpotlightPick{}, false
+	}
 	op := 60
 	_, err := st.UpdatePlayerConfig(func(c *store.PlayerConfig) {
 		c.Danmaku = &store.DanmakuConfig{Opacity: &op}

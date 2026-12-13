@@ -1079,21 +1079,25 @@ assert_eq(evs[1][1], "danmaku-source", "event name is danmaku-source")
 assert_eq(evs[1][2], "1009", "episodeId is 1009")
 assert_eq(danmaku.view(), "tune", "returns to tune view after picking episode")
 
--- 4. 切回选集并点击「搜其他番」：nativePrompt=true 时发 danmaku-search-prompt
+-- 4. 切回选集并点击「搜其他番」：nativePrompt=true 时先关闭右下角浮层再发 danmaku-search-prompt
 click_elem("dm_switch_source")
 clear_commands()
 click_elem("dm_open_search")
-assert_eq(danmaku.view(), "search", "switched to search view")
+assert_eq(danmaku.is_open(), false, "popover closes when native Spotlight opens")
 evs = nagare_events()
 assert_eq(#evs, 1, "clicking search with nativePrompt=true emits prompt event")
 assert_eq(evs[1][1], "danmaku-search-prompt", "event name is danmaku-search-prompt")
 
--- 无 nativePrompt 时激活内联键捕获：逐字输入不发事件，仅 Enter 发 danmaku-search
+-- 无 nativePrompt 时重新打开选集并点「搜其他番」，进入内置 search 视图并激活内联键捕获
 base_state.danmaku.nativePrompt = false
 push_state("s2", base_state)
 advance(0.04)
+danmaku.open("source")
+advance(0.04)
 clear_commands()
-click_elem("dm_search_box")
+click_elem("dm_open_search")
+assert_eq(danmaku.is_open(), true, "popover stays open when nativePrompt=false")
+assert_eq(danmaku.view(), "search", "switched to inline search view")
 assert_eq(danmaku.is_text_input_active(), true, "inline text input activated when nativePrompt=false")
 assert_eq(enabled_sections["nagare-danmaku-input"], true, "danmaku input bindings enabled")
 

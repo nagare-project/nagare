@@ -99,9 +99,40 @@ type Options struct {
 	// 可为 nil：窗口里不切集，播完即关窗，与没有这个功能时完全一样（不设 keep-open，
 	// 界面状态里的 nav 恒为两个 false）。
 	Navigator Navigator
-	// PromptText 在支持原生输入弹窗的桌面窗口里拉起系统文本框（如 macOS 搜索弹幕番剧，完整支持中文 IME）。
-	// 为 nil 时界面回落到播放器内置输入。
-	PromptText func(ctx context.Context, title, placeholder, initial string) (string, bool)
+	// DanmakuSpotlight 在支持原生浮层的桌面窗口里打开 Spotlight 风格毛玻璃弹幕选番卡片
+	// （如 macOS，完整支持中文 IME 与内联选集网格）。为 nil 时界面回落到播放器内置搜索视图。
+	DanmakuSpotlight func(ctx context.Context, req DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool)
+}
+
+// DanmakuSpotlightAnime 是原生 Spotlight 选番浮层展示的候选番剧。
+type DanmakuSpotlightAnime struct {
+	Title         string
+	DandanAnimeID int64
+	BgmID         int
+	Episodes      int
+}
+
+// DanmakuSpotlightEpisode 是原生 Spotlight 选集网格的单集项。
+type DanmakuSpotlightEpisode struct {
+	ID    int64
+	Num   string
+	Title string
+}
+
+// DanmakuSpotlightRequest 描述一次原生 Spotlight 弹幕选番会话的初值与异步回调。
+type DanmakuSpotlightRequest struct {
+	InitialQuery     string
+	InitialResults   []DanmakuSpotlightAnime
+	CurrentEpisodeID int64
+	Search           func(ctx context.Context, keyword string) ([]DanmakuSpotlightAnime, error)
+	Episodes         func(ctx context.Context, anime DanmakuSpotlightAnime) ([]DanmakuSpotlightEpisode, error)
+}
+
+// DanmakuSpotlightPick 是用户在原生 Spotlight 中最终选定的番剧与单集。
+type DanmakuSpotlightPick struct {
+	Anime     DanmakuSpotlightAnime
+	Episodes  []DanmakuSpotlightEpisode
+	EpisodeID int64
 }
 
 // DanmakuInfo 是弹幕链路的结果状态 —— 失败必须可见（CQ3：不静默）。

@@ -441,7 +441,7 @@ func (m *Manager) buildUIDanmaku(sess *session, cfg store.PlayerConfig) *uiDanma
 		SearchQuery:   searchQuery,
 		SearchResults: searchResults,
 		SearchError:   searchError,
-		NativePrompt:  m.opts.PromptText != nil,
+		NativePrompt:  m.opts.DanmakuSpotlight != nil,
 	}
 }
 
@@ -643,6 +643,13 @@ func (m *Manager) handleDanmakuSource(sess *session, args []string) {
 	if err != nil || episodeID <= 0 {
 		return
 	}
+	m.switchDanmakuEpisode(sess, episodeID)
+}
+
+func (m *Manager) switchDanmakuEpisode(sess *session, episodeID int64) {
+	if sess == nil || episodeID <= 0 {
+		return
+	}
 	if m.opts.Client == nil {
 		m.uiToast(sess, "切换弹幕失败", "未配置弹幕服务")
 		m.pushUIState(sess)
@@ -769,15 +776,13 @@ func (m *Manager) handleDanmakuSource(sess *session, args []string) {
 			}
 		}
 		sess.dmEpisodeLabel = epLabel
-		// 只更新弹幕剧集绑定，绝不改 AnilistID / Episode，避免污染「看完」回写。
+		// 只更新弹幕作品与剧集绑定，绝不改 AnilistID / Episode，避免污染「看完」回写。
 		sess.binding.DandanEpisodeID = episodeID
 		if epTitle != "" {
 			sess.binding.EpisodeTitle = epTitle
 		}
-		if animeID > 0 {
+		if animeID > 0 || bgmID > 0 {
 			sess.binding.DandanAnimeID = animeID
-		}
-		if bgmID > 0 {
 			sess.binding.BgmID = bgmID
 		}
 		if sess.binding.Title == "" && animeTitle != "" {
@@ -1040,34 +1045,160 @@ func (m *Manager) startDanmakuSearch(sess *session, kw string) {
 	}()
 }
 
-// handleDanmakuSearchPrompt 处理 danmaku-search-prompt：弹出桌面原生输入框，确认后直接触发搜番并切到搜索视图。
+// handleDanmakuSearchPrompt 处理 danmaku-search-prompt：打开桌面原生 Spotlight 毛玻璃选番卡片，
+// 在卡片内完成搜番与选集，选中后复用切集链路拉取弹幕并热重载。
 func (m *Manager) handleDanmakuSearchPrompt(sess *session) {
-	if sess == nil || m.opts.PromptText == nil {
+	if sess == nil || m.opts.DanmakuSpotlight == nil {
 		return
 	}
 	sess.mu.Lock()
-	initial := sess.dmSearchQuery
+	initialQuery := sess.dmSearchQuery
+	initialItems := cloneSearchItems(sess.dmSearchResults)
+	currentEpisodeID := sess.binding.DandanEpisodeID
 	sess.mu.Unlock()
+
+	initialResults := make([]DanmakuSpotlightAnime, 0, len(initialItems))
+	for _, it := range initialItems {
+		initialResults = append(initialResults, DanmakuSpotlightAnime{
+			Title:         it.Title,
+			DandanAnimeID: it.DandanAnimeID,
+			BgmID:         it.BgmID,
+			Episodes:      it.Episodes,
+		})
+	}
+
+	req := DanmakuSpotlightRequest{
+		InitialQuery:     initialQuery,
+		InitialResults:   initialResults,
+		CurrentEpisodeID: currentEpisodeID,
+		Search: func(ctx context.Context, keyword string) ([]DanmakuSpotlightAnime, error) {
+			kw := strings.TrimSpace(keyword)
+			if kw == "" {
+				return nil, nil
+			}
+			dc, ok := m.dandanClient()
+			if !ok {
+				return nil, fmt.Errorf("未配置弹幕搜索服务")
+			}
+			callCtx, cancel := context.WithTimeout(ctx, danmakuActionTimeout)
+			defer cancel()
+			res, err := dc.DandanSearch(callCtx, kw)
+			if err != nil {
+				return nil, fmt.Errorf("%s", classifyAnimegoErr(err))
+			}
+			out := make([]DanmakuSpotlightAnime, 0, len(res))
+			uiItems := make([]uiDanmakuSearchItem, 0, len(res))
+			for _, r := range res {
+				if r.DandanAnimeID <= 0 && r.BgmID <= 0 {
+					continue
+				}
+				title := firstNonEmpty(r.TitleChinese, r.Title)
+				out = append(out, DanmakuSpotlightAnime{
+					Title:         title,
+					DandanAnimeID: r.DandanAnimeID,
+					BgmID:         r.BgmID,
+					Episodes:      r.Episodes,
+				})
+				uiItems = append(uiItems, uiDanmakuSearchItem{
+					Source:        r.Source,
+					Title:         title,
+					DandanAnimeID: r.DandanAnimeID,
+					BgmID:         r.BgmID,
+					Episodes:      r.Episodes,
+				})
+			}
+			sess.mu.Lock()
+			if ctx.Err() == nil {
+				sess.dmSearchSeq++
+				sess.dmSearching = false
+				sess.dmSearchQuery = kw
+				sess.dmSearchResults = uiItems
+				sess.dmSearchError = ""
+			}
+			sess.mu.Unlock()
+			return out, nil
+		},
+		Episodes: func(ctx context.Context, anime DanmakuSpotlightAnime) ([]DanmakuSpotlightEpisode, error) {
+			if cached, ok := m.getFullEpisodes(anime.DandanAnimeID, anime.BgmID); ok {
+				return spotlightEpisodesFromUI(cached), nil
+			}
+			dc, ok := m.dandanClient()
+			if !ok {
+				return nil, fmt.Errorf("未配置弹幕服务")
+			}
+			callCtx, cancel := context.WithTimeout(ctx, danmakuActionTimeout)
+			defer cancel()
+			list, err := dc.DandanEpisodes(callCtx, anime.DandanAnimeID, anime.BgmID)
+			if err != nil {
+				return nil, fmt.Errorf("%s", classifyAnimegoErr(err))
+			}
+			eps := episodesFromDandanList(list.Episodes)
+			finalDanID := firstPositive64(list.DandanAnimeID, anime.DandanAnimeID)
+			finalBgmID := firstPositive(list.BgmID, anime.BgmID)
+			m.putFullEpisodes(finalDanID, finalBgmID, eps)
+			return spotlightEpisodesFromUI(eps), nil
+		},
+	}
 
 	m.resolving.Add(1)
 	go func() {
 		defer m.resolving.Done()
 		baseCtx := sess.uiContext()
-		text, ok := m.opts.PromptText(baseCtx, "搜索弹幕番剧", "输入番剧名，按回车搜索", initial)
-		if !ok || baseCtx.Err() != nil {
+		pick, ok := m.opts.DanmakuSpotlight(baseCtx, req)
+		if !ok || pick.EpisodeID <= 0 || baseCtx.Err() != nil {
 			return
 		}
-		kw := strings.TrimSpace(text)
-		if kw == "" {
-			return
+		uiEps := make([]uiDanmakuEpisode, 0, len(pick.Episodes))
+		for _, ep := range pick.Episodes {
+			if ep.ID <= 0 {
+				continue
+			}
+			uiEps = append(uiEps, uiDanmakuEpisode{
+				ID:    ep.ID,
+				Num:   ep.Num,
+				Title: ep.Title,
+			})
 		}
-		m.startDanmakuSearch(sess, kw)
-		if sess.player != nil {
-			if err := sess.player.SendUIDanmakuView("search"); err != nil {
-				log.Printf("player: 切换弹幕搜索视图失败：%v", err)
+		if len(uiEps) == 0 {
+			if cached, ok := m.getFullEpisodes(pick.Anime.DandanAnimeID, pick.Anime.BgmID); ok {
+				uiEps = cached
 			}
 		}
+
+		sess.mu.Lock()
+		sess.dmEpSeq++
+		if pick.Anime.DandanAnimeID > 0 || pick.Anime.BgmID > 0 {
+			sess.dmAnimeID = pick.Anime.DandanAnimeID
+			sess.dmBgmID = pick.Anime.BgmID
+		}
+		if title := strings.TrimSpace(pick.Anime.Title); title != "" {
+			sess.dmAnimeTitle = title
+		}
+		if len(uiEps) > 0 {
+			sess.dmEpisodes = uiEps
+			sess.dmAllLoaded = true
+			sess.dmLoadingAll = false
+		} else {
+			sess.dmEpisodes = nil
+			sess.dmAllLoaded = false
+			sess.dmLoadingAll = false
+		}
+		sess.mu.Unlock()
+
+		m.switchDanmakuEpisode(sess, pick.EpisodeID)
 	}()
+}
+
+func spotlightEpisodesFromUI(eps []uiDanmakuEpisode) []DanmakuSpotlightEpisode {
+	out := make([]DanmakuSpotlightEpisode, 0, len(eps))
+	for _, ep := range eps {
+		out = append(out, DanmakuSpotlightEpisode{
+			ID:    ep.ID,
+			Num:   ep.Num,
+			Title: ep.Title,
+		})
+	}
+	return out
 }
 
 // handleDanmakuPickAnime 处理 danmaku-pick-anime <dandanAnimeId> <bgmId> <title...>：

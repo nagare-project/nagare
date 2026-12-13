@@ -22,6 +22,11 @@ typedef struct {
 
 // Go 侧回调（desktop_darwin.go 用 //export 提供）：写进 nagare 的日志。不得含 token 与媒体地址。
 extern void nagareDesktopLog(char *msg);
+// Go 侧回调：Spotlight 异步搜番、拉取剧集与结束通知。
+extern void nagareSpotlightSearch(uint64_t token, uint64_t reqID, char *query);
+extern void nagareSpotlightEpisodes(uint64_t token, uint64_t reqID, int64_t dandanAnimeID, int bgmID, char *title);
+extern void nagareSpotlightFinish(uint64_t token, int ok, int64_t dandanAnimeID, int bgmID, char *title,
+                                  int64_t episodeID);
 
 // 记下界面地址与允许的源；不建窗口。
 void nagare_desktop_init(const char *url, const char *origin);
@@ -41,15 +46,19 @@ int nagare_desktop_load(const nagare_mpv_opt *opts, int n, const char *media, ch
 // 起播半路失败：收掉这个会话并换回网页。
 void nagare_desktop_abort(void);
 
-// 弹出原生文本输入框（挂在桌面窗口上的 sheet，没有可见窗口时退到模态框）：阻塞到用户确认、取消或被
-// nagare_desktop_prompt_cancel 打断；主线程事件循环全程不阻塞（画面照常播放、中文输入法正常工作）。
-// 返回 1 表示用户确认且 *outText 是 malloc 出来的 UTF-8 字符串（调用方 free）；返回 0 表示取消或不可用。
-int nagare_desktop_prompt_text(uint64_t token, const char *title, const char *placeholder, const char *initial,
-                               char **outText);
-// 取消正在进行或排队的 token 对应输入框（任意线程可调；已关闭时为空操作）。
-void nagare_desktop_prompt_cancel(uint64_t token);
-// 若已有打开的输入框，把它提到前面并把焦点放回输入栏（任意线程可调）。
-void nagare_desktop_prompt_focus(void);
+// 在桌面窗口的画面层之上展示 Spotlight 风格毛玻璃弹幕选番卡片（异步非阻塞；任意线程可调）。
+// initialJSON 是包含 initialQuery / initialResults / currentEpisodeId 的 UTF-8 JSON 对象。
+void nagare_desktop_spotlight_open(uint64_t token, const char *initialJSON);
+// 回填搜番结果：errMsg 非空表示失败，否则 resultsJSON 为候选番剧 JSON 数组。
+void nagare_desktop_spotlight_search_result(uint64_t token, uint64_t reqID, const char *resultsJSON,
+                                            const char *errMsg);
+// 回填指定番剧的剧集列表：errMsg 非空表示失败，否则 episodesJSON 为剧集 JSON 数组。
+void nagare_desktop_spotlight_episodes_result(uint64_t token, uint64_t reqID, const char *episodesJSON,
+                                              const char *errMsg);
+// 取消并收起指定 token 对应的 Spotlight 卡片（任意线程可调；已关闭时为空操作）。
+void nagare_desktop_spotlight_cancel(uint64_t token);
+// 若已有打开的 Spotlight 卡片，将其所在窗口提到前面并把焦点放回搜索框（任意线程可调）。
+void nagare_desktop_spotlight_focus(void);
 
 // 网页层导航规则（nav_darwin.m）的 C 入口，给测试用：返回 0 放行、1 在窗口里开、2 交给默认浏览器、3 拦下。
 int nagare_nav_decision(const char *url, int newWindow, int subframe, const char *origin);

@@ -14,6 +14,7 @@ extern NSWindow *gWin;
 extern NSView *gVideo;              // 画面层（MPVView）
 extern BOOL gPlaying;               // 窗口正显示画面层
 extern BOOL gCapture;               // Lua 说：光标下是界面上能点的东西，这一下按下归界面
+extern BOOL gSpotlightActive;       // Spotlight 选番浮层正盖在画面上（暂停自动藏光标与底栏鼠标追踪）
 
 // 写进 nagare 的日志（不得含 token 与媒体地址）。
 void nagareLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -56,5 +57,9 @@ void nagarePublishHidpi(void);
 void nagareBringToFront(void);
 // 把焦点放回当前可见层（播放时为画面层，否则为网页层；只在主线程调）。
 void nagareRestoreFocus(void);
+
+// ── spotlight_darwin.m ──
+// 切离播放层或会话结束时强制收起正在显示的 Spotlight 卡片（只在主线程调）。
+void nagareSpotlightDismissActive(void);
 
 #endif
