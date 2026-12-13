@@ -157,13 +157,15 @@ func TestDanmakuStyleLocalHotReloadAndReset(t *testing.T) {
 	assert.Contains(t, string(beforeASS), "orig-a")
 	assert.Equal(t, int32(1), client.commentsCalls.Load())
 
-	// 发送样式微调：持久化、零网络本地重渲染 ASS、仅调用 sub-reload 2。
+	// 发送样式微调：持久化、零网络本地重渲染 ASS、通过 sub-remove 2 + sub-add 替换弹幕轨并重选 secondary-sid。
 	pushUIEvent(t, h.fake, "danmaku-style", "50", "0.5", "64", "8.5")
 
 	require.Eventually(t, func() bool {
-		return len(h.fake.CommandsWith("sub-reload", 2)) == 1
-	}, 3*time.Second, 10*time.Millisecond, "样式微调必须只对弹幕轨 id=2 发 sub-reload")
+		return len(h.fake.CommandsWith("sub-remove", 2)) == 1 &&
+			len(h.fake.CommandsWith("set_property", "secondary-sid", 2)) == 2
+	}, 3*time.Second, 10*time.Millisecond, "样式微调必须通过移除并重挂弹幕轨 id=2 完成热重载")
 
+	assert.Empty(t, h.fake.CommandsWith("sub-remove", 1), "绝不能移除对白字幕轨 id=1")
 	assert.Empty(t, h.fake.CommandsWith("sub-reload", 1), "绝不能重载对白字幕轨 id=1")
 	assert.Equal(t, int32(1), client.commentsCalls.Load(), "样式微调必须零网络请求")
 
@@ -186,7 +188,8 @@ func TestDanmakuStyleLocalHotReloadAndReset(t *testing.T) {
 	pushUIEvent(t, h.fake, "danmaku-reset")
 
 	require.Eventually(t, func() bool {
-		return len(h.fake.CommandsWith("sub-reload", 2)) == 2
+		return len(h.fake.CommandsWith("sub-remove", 2)) == 2 &&
+			len(h.fake.CommandsWith("set_property", "secondary-sid", 2)) == 3
 	}, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, int32(1), client.commentsCalls.Load(), "恢复默认必须零网络请求")
 	assert.Nil(t, h.st.PlayerConfig().Danmaku)
@@ -271,7 +274,8 @@ func TestDanmakuSourceSwitchPreservesProgressBindingAndRestoresVisibility(t *tes
 	assert.Equal(t, int64(184300004), persisted.DandanEpisodeID)
 
 	// 热重载弹幕轨 + 强制打开弹幕可见性。
-	assert.NotEmpty(t, h.fake.CommandsWith("sub-reload", 2))
+	assert.NotEmpty(t, h.fake.CommandsWith("sub-remove", 2))
+	assert.GreaterOrEqual(t, len(h.fake.CommandsWith("set_property", "secondary-sid", 2)), 2)
 	assert.NotEmpty(t, h.fake.CommandsWith("set_property", "secondary-sub-visibility", true))
 	assert.False(t, h.st.PlayerConfig().DanmakuHidden)
 

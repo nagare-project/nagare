@@ -1,4 +1,4 @@
-// 播放器内的弹幕控制：样式热更新（零网络重渲染 + 单轨 sub-reload）、
+// 播放器内的弹幕控制：样式热更新（零网络重渲染 + 单轨替换重载）、
 // 剧集切换与缓存、按需载入全集（含 OVA/SP）、搜番与原生输入弹窗。
 package player
 
@@ -520,27 +520,17 @@ func findDanmakuTrack(pl *mpv.Player) (danmakuID int, dialogueSubs int, err erro
 	return danmakuID, dialogueSubs, nil
 }
 
-// reloadDanmakuTrack 只重载 nagare-danmaku 那一条字幕轨（不动对白字幕轨，不闪屏）。
+// reloadDanmakuTrack 通过移除并重挂 nagare-danmaku 轨道实现热重载（不动对白字幕轨，保住轨道标题）。
 func (m *Manager) reloadDanmakuTrack(sess *session) error {
 	if sess == nil || sess.player == nil {
 		return nil
 	}
 	sess.trackMu.Lock()
 	defer sess.trackMu.Unlock()
-	danmakuID, _, err := findDanmakuTrack(sess.player)
-	if err != nil {
-		return err
-	}
-	if danmakuID == 0 {
-		if sess.assPathSnapshot() != "" {
-			m.arrangeTracksLocked(sess, false)
-		}
-		return nil
-	}
-	return sess.player.ReloadSubID(danmakuID)
+	return m.arrangeTracksLocked(sess, true, false)
 }
 
-// mountOrReloadDanmakuTrack 切换弹幕源后把新 ASS 挂上去或单轨热重载，并确保弹幕可见打开。
+// mountOrReloadDanmakuTrack 切换弹幕源后把新 ASS 挂上去或单轨替换重载，并确保弹幕可见打开。
 func (m *Manager) mountOrReloadDanmakuTrack(sess *session) {
 	if m.opts.Store != nil && m.opts.Store.PlayerConfig().DanmakuHidden {
 		if _, err := m.opts.Store.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = false }); err != nil {
@@ -552,7 +542,9 @@ func (m *Manager) mountOrReloadDanmakuTrack(sess *session) {
 	}
 	sess.trackMu.Lock()
 	defer sess.trackMu.Unlock()
-	m.arrangeTracksLocked(sess, true)
+	if err := m.arrangeTracksLocked(sess, true, true); err != nil {
+		log.Printf("player: 挂载或热重载弹幕轨失败：%v", err)
+	}
 }
 
 func setDanmakuVisibility(pl *mpv.Player, dialogueSubs int, visible bool) {

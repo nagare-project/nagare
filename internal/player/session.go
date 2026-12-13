@@ -4,6 +4,7 @@ package player
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -257,75 +258,86 @@ func (m *Manager) arrangeTracks(sess *session) {
 	}
 	sess.trackMu.Lock()
 	defer sess.trackMu.Unlock()
-	m.arrangeTracksLocked(sess, false)
+	_ = m.arrangeTracksLocked(sess, false, false)
 }
 
-// arrangeTracksLocked 需由调用方持有 sess.trackMu。若本会话已经成功 sub-add 过 nagare-danmaku，
-// 仅按需热重载或恢复可见性，绝不重复 sub-add 同名外挂轨。
-func (m *Manager) arrangeTracksLocked(sess *session, forceVisible bool) {
+// arrangeTracksLocked 需由调用方持有 sess.trackMu。
+//
+// replace=false（初次编排）：若本会话已挂载过 nagare-danmaku，直接返回避免重复 sub-add。
+// replace=true（样式微调 / 换源热重载）：先 sub-remove 旧弹幕轨再 sub-add 并重选轨道；
+// mpv 0.41 的 sub-reload <id> 会把自定义 title 抹成文件名并抢占主轨 sid（取消对白字幕），
+// 用 sub-remove + sub-add 才能在不碰主轨对白字幕的前提下保住 nagare-danmaku 标题并支持连续热重载。
+func (m *Manager) arrangeTracksLocked(sess *session, replace bool, forceVisible bool) error {
 	assPath := sess.assPathSnapshot()
 	if assPath == "" {
-		return
+		return nil
 	}
-	if sess.trackMounted {
-		if forceVisible {
-			if existingID, dialogueSubs, err := findDanmakuTrack(sess.player); err == nil && existingID > 0 {
-				if err := sess.player.ReloadSubID(existingID); err != nil {
-					log.Printf("player: 热重载弹幕轨失败：%v", err)
-				}
-				setDanmakuVisibility(sess.player, dialogueSubs, true)
+	if sess.trackMounted && !replace {
+		return nil
+	}
+	if replace {
+		if existingID, _, err := findDanmakuTrack(sess.player); err == nil && existingID > 0 {
+			if _, err := sess.player.Command("sub-remove", existingID); err != nil {
+				return err
 			}
+			sess.trackMounted = false
 		}
-		return
 	}
 	// 第三参 "auto"：只挂载不选中，选择权留给下面的编排。
 	if _, err := sess.player.Command("sub-add", assPath, "auto", danmakuTrackTitle); err != nil {
-		sess.degradeDanmaku("挂载弹幕轨失败：" + err.Error())
-		return
+		if !replace {
+			sess.degradeDanmaku("挂载弹幕轨失败：" + err.Error())
+		}
+		return err
 	}
 	sess.trackMounted = true
 
 	danmakuID, dialogueSubs, err := findDanmakuTrack(sess.player)
 	if err != nil {
-		sess.degradeDanmaku("读取轨道列表失败：" + err.Error())
-		return
+		if !replace {
+			sess.degradeDanmaku("读取轨道列表失败：" + err.Error())
+		}
+		return err
 	}
 	if danmakuID == 0 {
-		sess.degradeDanmaku("弹幕轨挂载后未在轨道列表中出现")
-		return
+		if !replace {
+			sess.degradeDanmaku("弹幕轨挂载后未在轨道列表中出现")
+		}
+		return fmt.Errorf("弹幕轨挂载后未在轨道列表中出现")
 	}
 
 	if dialogueSubs > 0 {
 		// 先开样式直通再选副轨，避免闪一帧被剥样式的纯文本。
 		if err := sess.player.SetProperty("secondary-sub-ass-override", "no"); err != nil {
 			// 老 mpv 的副轨会剥掉全部 ASS 样式，弹幕会糊成居中纯文本 —— 宁可停用。
-			sess.degradeDanmaku("当前 mpv 不支持带样式的第二字幕轨（需 0.36+，建议升级 mpv），弹幕已停用")
-			return
+			if !replace {
+				sess.degradeDanmaku("当前 mpv 不支持带样式的第二字幕轨（需 0.36+，建议升级 mpv），弹幕已停用")
+			}
+			return err
 		}
 		if err := sess.player.SetProperty("secondary-sid", danmakuID); err != nil {
-			sess.degradeDanmaku("选中弹幕副轨失败：" + err.Error())
-			return
+			if !replace {
+				sess.degradeDanmaku("选中弹幕副轨失败：" + err.Error())
+			}
+			return err
 		}
 	} else {
 		if err := sess.player.SetProperty("sid", danmakuID); err != nil {
-			sess.degradeDanmaku("选中弹幕轨失败：" + err.Error())
-			return
+			if !replace {
+				sess.degradeDanmaku("选中弹幕轨失败：" + err.Error())
+			}
+			return err
 		}
 	}
 	if forceVisible {
 		setDanmakuVisibility(sess.player, dialogueSubs, true)
-		return
+		return nil
 	}
 	// 用户在播放器里关过弹幕：这一集也先关着（界面上的「弹」按钮随时能再打开）
-	if m.opts.Store.PlayerConfig().DanmakuHidden {
-		visibility := "secondary-sub-visibility"
-		if dialogueSubs == 0 {
-			visibility = "sub-visibility"
-		}
-		if err := sess.player.SetProperty(visibility, false); err != nil {
-			log.Printf("player: 按上次的设置关掉弹幕失败：%v", err)
-		}
+	if m.opts.Store != nil && m.opts.Store.PlayerConfig().DanmakuHidden {
+		setDanmakuVisibility(sess.player, dialogueSubs, false)
 	}
+	return nil
 }
 
 // progressUpdate 计算一次进度落盘的内容与是否需要写（纯函数，可直接单测）：
