@@ -33,7 +33,8 @@ func TestConvertEmptyInput(t *testing.T) {
 	assert.Contains(t, out, "PlayResY: 1080")
 	assert.Contains(t, out, "WrapStyle: 2")
 	assert.Contains(t, out, "ScaledBorderAndShadow: yes")
-	assert.Contains(t, out, "Style: Danmaku,PingFang SC,48,")
+	assert.Contains(t, out, "YCbCr Matrix: None")
+	assert.Contains(t, out, "Style: Danmaku,PingFang SC,48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1")
 	assert.Contains(t, out, "[Events]")
 	assert.Empty(t, dialogueLines(t, out))
 }

@@ -16,8 +16,9 @@ const (
 const colorWhite = 0xFFFFFF
 
 // assHeader 是 Script Info、样式段与事件表头。
-// 基础样式 Danmaku：白色主色、黑色 1px 描边（Outline=1）、无阴影（Shadow=0）、
-// 不加粗（Bold=0），Alignment=7（左上锚点）——\move/\pos 坐标即文本框左上角，
+// Script Info 声明 YCbCr Matrix: None 以禁用 VSFilter 色彩空间换算，保证弹幕白字与描边颜色准确。
+// 基础样式 Danmaku：白色主色、黑色 1.8px 描边（Outline=1.8）、无阴影（Shadow=0）、
+// 中等字重加粗（Bold=-1，Medium weight），Alignment=7（左上锚点）——\move/\pos 坐标即文本框左上角，
 // 排轨换算最直接。个别弹幕的颜色/透明度用行内 override 叠加。
 const assHeader = `[Script Info]
 ; 由 nagare 从 dandanplay 弹幕生成，请勿手工编辑
@@ -26,10 +27,11 @@ PlayResX: %d
 PlayResY: %d
 WrapStyle: 2
 ScaledBorderAndShadow: yes
+YCbCr Matrix: None
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Danmaku,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,7,0,0,0,1
+Style: Danmaku,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

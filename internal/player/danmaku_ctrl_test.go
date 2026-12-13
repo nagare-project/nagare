@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -177,7 +178,9 @@ func TestDanmakuStyleLocalHotReloadAndReset(t *testing.T) {
 	styledASS, err := os.ReadFile(sess.assTarget)
 	require.NoError(t, err)
 	assert.NotEqual(t, string(beforeASS), string(styledASS), "ASS 文件应按新样式重新生成")
-	assert.Contains(t, string(styledASS), ",64,")
+	assert.Contains(t, string(styledASS), "YCbCr Matrix: None")
+	assert.Contains(t, string(styledASS), "Style: Danmaku,"+defaultDanmakuFont(runtime.GOOS)+",64,")
+	assert.Contains(t, string(styledASS), ",-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1")
 
 	// 恢复默认：清空 Danmaku 配置、零网络重渲染并推回默认状态 + toast。
 	pushUIEvent(t, h.fake, "danmaku-reset")
@@ -884,4 +887,31 @@ func TestDanmakuSearchFiltersMissingIDsAndPickAnimeInvalidToasts(t *testing.T) {
 		}
 		return false
 	}, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestDefaultDanmakuFontAndOptions(t *testing.T) {
+	cases := []struct {
+		goos string
+		want string
+	}{
+		{goos: "darwin", want: "PingFang SC"},
+		{goos: "windows", want: "Microsoft YaHei UI"},
+		{goos: "linux", want: "Noto Sans CJK SC"},
+		{goos: "freebsd", want: "Noto Sans CJK SC"},
+		{goos: "", want: "Noto Sans CJK SC"},
+	}
+	for _, tc := range cases {
+		t.Run("os="+tc.goos, func(t *testing.T) {
+			assert.Equal(t, tc.want, defaultDanmakuFont(tc.goos))
+		})
+	}
+
+	opts, _ := danmakuOptionsFromConfig(store.PlayerConfig{})
+	wantFont := defaultDanmakuFont(runtime.GOOS)
+	assert.Equal(t, wantFont, opts.FontName)
+
+	assOut, _ := danmaku.Convert(sampleComments("font"), opts)
+	assert.Contains(t, assOut, "YCbCr Matrix: None")
+	assert.Contains(t, assOut, "Style: Danmaku,"+wantFont+",")
+	assert.Contains(t, assOut, ",-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1")
 }

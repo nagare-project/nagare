@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +64,18 @@ func (m *Manager) dandanClient() (dandanClient, bool) {
 	return dc, ok
 }
 
+// defaultDanmakuFont 返回当前系统对应的默认中文字体，与 design/tokens.json 及 tokens.lua 保持一致。
+func defaultDanmakuFont(goos string) string {
+	switch goos {
+	case "darwin":
+		return "PingFang SC"
+	case "windows":
+		return "Microsoft YaHei UI"
+	default:
+		return "Noto Sans CJK SC"
+	}
+}
+
 // danmakuOptionsFromConfig 把持久化的弹幕配置补齐默认值并夹紧，
 // 同时产出给 danmaku.WriteFile 用的 Options 与给界面回显的样式值。
 func danmakuOptionsFromConfig(cfg store.PlayerConfig) (danmaku.Options, uiDanmakuStyle) {
@@ -87,6 +100,7 @@ func danmakuOptionsFromConfig(cfg store.PlayerConfig) (danmaku.Options, uiDanmak
 		}
 	}
 	opts := danmaku.Options{
+		FontName:       defaultDanmakuFont(runtime.GOOS),
 		Opacity:        float64(style.Opacity) / 100.0,
 		DisplayRatio:   style.Area,
 		FontSize:       style.FontSize,
