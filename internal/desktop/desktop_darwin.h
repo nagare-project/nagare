@@ -131,7 +131,7 @@ void nagare_danmaku_prepare_prefix_max_end(const nagare_danmaku_event_meta *even
                                            double *out_prefix_max_end);
 
 // 按 start 升序数组在 O(log N + K) 内检索当前时刻 t 的活跃弹幕下标：
-// 跳过 end <= start 的非法区间；超出 cap（通常 120）时优先保留 overlapped == 0，再按序补足 overlapped == 1。
+// 跳过 end <= start 的非法区间，严格过滤 overlapped != 0 的溢出弹幕，最多返回 cap（通常 120）条。
 size_t nagare_danmaku_select_active(const nagare_danmaku_event_meta *events, const double *prefix_max_end,
                                     size_t count, double t, size_t cap, size_t *out_indices);
 
@@ -175,5 +175,9 @@ int nagare_danmaku_rasterize_for_test(const char *text, const char *font_name, d
                                       double backing_scale, size_t *out_pixel_w, size_t *out_pixel_h);
 // 给单测用：校验 NagareDanmakuView 不会发生双层 geometryFlipped 抵消（轨道 y=0 必须落在视图顶部且文字正向）。
 int nagare_danmaku_view_coords_for_test(int *out_top_origin_ok, int *out_contents_flipped);
+// 给单测用：模拟缩放后挂载高密度满屏弹幕，校验 _animContainer 尺寸同步、全屏轨道覆盖与零重叠挂载。
+int nagare_danmaku_view_full_area_for_test(const char *json, double t, double init_w, double init_h, double resize_w,
+                                           double resize_h, double *out_container_h, int *out_layer_count,
+                                           double *out_max_y, int *out_overlapped_mounted);
 
 #endif

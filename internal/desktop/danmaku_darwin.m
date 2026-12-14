@@ -4,7 +4,7 @@
 //
 // 架构要点：
 //   - 与 docs/player-ui.md「跨平台原生弹幕渲染协议（RenderPayload v1）」逐项对齐；
-//   - 纯 C 算法核心（O(log N + K) 活跃窗口二分检索、120 条上限优先保留非重叠弹幕、
+//   - 纯 C 算法核心（O(log N + K) 活跃窗口二分检索、严格防重叠过滤与 120 条同屏上限、
 //     end <= start 防除零守卫、256 项 O(1) LRU 缓存、单调 uint64_t 代次栅栏、单调 PLL 时钟）同时供生产与单测复用；
 //   - 滚动弹幕挂线性 CABasicAnimation（position.x: viewW -> -pointW）交由 WindowServer 独立实时渲染进程
 //     在 GPU 合成阶段按硬件 60Hz/120Hz 精确插值：即使主线程正在执行 mpv_render_context_render() 也不会掉帧或抖动；
@@ -238,21 +238,10 @@ size_t nagare_danmaku_select_active(const nagare_danmaku_event_meta *events, con
   if (lo >= hi) return 0;
 
   size_t out_count = 0;
-  // 第一趟：优先保留非强制重叠（overlapped == 0）的活跃弹幕。
+  // 严格防重叠：仅保留非溢出（overlapped == 0）的活跃弹幕，不在已有弹幕上强行堆叠。
   for (size_t i = lo; i < hi; i++) {
     const nagare_danmaku_event_meta *ev = &events[i];
     if (ev->overlapped) continue;
-    if (!isfinite(ev->start) || !isfinite(ev->end) || ev->end <= ev->start) continue;
-    if (ev->start <= t && t < ev->end) {
-      out_indices[out_count++] = i;
-      if (out_count >= cap) return out_count;
-    }
-  }
-
-  // 第二趟：仍有余量时，按序补足强制重叠（overlapped != 0）弹幕直至上限。
-  for (size_t i = lo; i < hi; i++) {
-    const nagare_danmaku_event_meta *ev = &events[i];
-    if (!ev->overlapped) continue;
     if (!isfinite(ev->start) || !isfinite(ev->end) || ev->end <= ev->start) continue;
     if (ev->start <= t && t < ev->end) {
       out_indices[out_count++] = i;
@@ -1090,6 +1079,17 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   [self handleBackingPropertiesChange];
 }
 
+- (void)layout {
+  [super layout];
+  NSRect bounds = self.bounds;
+  if (!CGRectEqualToRect(_animContainer.frame, bounds)) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _animContainer.frame = bounds;
+    [CATransaction commit];
+  }
+}
+
 - (void)setFrameSize:(NSSize)newSize {
   [super setFrameSize:newSize];
   [CATransaction begin];
@@ -1225,6 +1225,13 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   NSRect bounds = self.bounds;
   if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
 
+  if (!CGRectEqualToRect(_animContainer.frame, bounds)) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _animContainer.frame = bounds;
+    [CATransaction commit];
+  }
+
   CGFloat backingScale = [self currentBackingScale];
   if (fabs(backingScale - _lastBackingScale) > 0.01) {
     _lastBackingScale = backingScale;
@@ -1268,15 +1275,13 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
         hi = mid;
       }
     }
-    for (int pass = 0; pass < 2 && newCount < NAGARE_DANMAKU_MAX_ACTIVE; pass++) {
-      for (size_t i = lo; i < _payload->count && newCount < NAGARE_DANMAKU_MAX_ACTIVE; i++) {
-        const nagare_danmaku_event_meta *ev = &_payload->metas[i];
-        if (ev->start > lookaheadEnd) break;
-        if (ev->mode != NAGARE_DANMAKU_MODE_SCROLL) continue;
-        if ((pass == 0 && ev->overlapped) || (pass == 1 && !ev->overlapped)) continue;
-        if (!isfinite(ev->end) || ev->end <= ev->start) continue;
-        newActive[newCount++] = i;
-      }
+    for (size_t i = lo; i < _payload->count && newCount < NAGARE_DANMAKU_MAX_ACTIVE; i++) {
+      const nagare_danmaku_event_meta *ev = &_payload->metas[i];
+      if (ev->start > lookaheadEnd) break;
+      if (ev->mode != NAGARE_DANMAKU_MODE_SCROLL) continue;
+      if (ev->overlapped) continue;
+      if (!isfinite(ev->end) || ev->end <= ev->start) continue;
+      newActive[newCount++] = i;
     }
   }
 
@@ -1572,6 +1577,19 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   }
 }
 
+- (int)overlappedActiveCountForTest {
+  int count = 0;
+  if (_payload) {
+    for (size_t i = 0; i < _activeKeyCount; i++) {
+      size_t idx = _activeKeys[i];
+      if (idx < _payload->count && _payload->metas[idx].overlapped) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
 @end
 
 // ───────────────────────── 主线程全局实例与 C 桥接 ─────────────────────────
@@ -1761,6 +1779,35 @@ int nagare_danmaku_view_coords_for_test(int *out_top_origin_ok, int *out_content
     [probe removeFromSuperlayer];
     if (out_top_origin_ok) *out_top_origin_ok = topOK;
     if (out_contents_flipped) *out_contents_flipped = flipped;
+    return 1;
+  }
+}
+
+int nagare_danmaku_view_full_area_for_test(const char *json, double t, double init_w, double init_h, double resize_w,
+                                           double resize_h, double *out_container_h, int *out_layer_count,
+                                           double *out_max_y, int *out_overlapped_mounted) {
+  @autoreleasepool {
+    if (!json) return 0;
+    NagareDanmakuView *view = [[NagareDanmakuView alloc] initWithFrame:NSMakeRect(0, 0, init_w, init_h)];
+    if (!view || !view.layer || view.layer.sublayers.count == 0) return 0;
+    [view setFrameSize:NSMakeSize(resize_w, resize_h)];
+    NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+    [view applyPayloadJSONData:data];
+    [view updateTimePos:t];
+
+    CALayer *container = view.layer.sublayers[0];
+    double maxY = -1.0;
+    for (CALayer *sub in container.sublayers) {
+      if (sub.position.y > maxY) {
+        maxY = sub.position.y;
+      }
+    }
+    int overlappedMounted = [view overlappedActiveCountForTest];
+    if (out_container_h) *out_container_h = container.frame.size.height;
+    if (out_layer_count) *out_layer_count = (int)container.sublayers.count;
+    if (out_max_y) *out_max_y = maxY;
+    if (out_overlapped_mounted) *out_overlapped_mounted = overlappedMounted;
+    [view clearDanmaku];
     return 1;
   }
 }

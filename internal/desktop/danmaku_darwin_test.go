@@ -61,8 +61,8 @@ func TestDanmakuSelectActiveBinarySearchAndBoundaries(t *testing.T) {
 	assert.Equal(t, 5000, got[len(got)-1])
 }
 
-func TestDanmakuSelectActiveCap120PrefersNonOverlapped(t *testing.T) {
-	t.Run("over 120 non-overlapped drops all overlapped", func(t *testing.T) {
+func TestDanmakuSelectActiveStrictAntiOverlapAndCap120(t *testing.T) {
+	t.Run("over 120 non-overlapped drops all overlapped and caps at 120", func(t *testing.T) {
 		var events []danmakuEventMeta
 		// 交错放入 150 条非重叠 + 50 条重叠，全部在 t=5 活跃
 		for i := 0; i < 200; i++ {
@@ -81,9 +81,9 @@ func TestDanmakuSelectActiveCap120PrefersNonOverlapped(t *testing.T) {
 		}
 	})
 
-	t.Run("fills remaining slots with overlapped up to 120", func(t *testing.T) {
+	t.Run("strict anti-overlap drops overlapped even below 120", func(t *testing.T) {
 		var events []danmakuEventMeta
-		// 80 条非重叠 + 100 条重叠
+		// 80 条非重叠 + 100 条重叠：即使未满 120，也不得强行补绘重叠弹幕
 		for i := 0; i < 180; i++ {
 			ov := i >= 80
 			events = append(events, danmakuEventMeta{
@@ -94,23 +94,12 @@ func TestDanmakuSelectActiveCap120PrefersNonOverlapped(t *testing.T) {
 			})
 		}
 		got := danmakuSelectActive(events, 5.0, 120)
-		require.Len(t, got, 120)
-		nonOvCount := 0
-		ovCount := 0
+		require.Len(t, got, 80)
 		for _, idx := range got {
-			if events[idx].Overlapped {
-				ovCount++
-			} else {
-				nonOvCount++
-			}
+			assert.False(t, events[idx].Overlapped, "strict anti-overlap must drop overlapped event %d", idx)
 		}
-		assert.Equal(t, 80, nonOvCount)
-		assert.Equal(t, 40, ovCount)
-		// 前 80 个应为 0..79，后 40 个应为 80..119
 		assert.Equal(t, 0, got[0])
 		assert.Equal(t, 79, got[79])
-		assert.Equal(t, 80, got[80])
-		assert.Equal(t, 119, got[119])
 	})
 }
 
@@ -374,6 +363,36 @@ func TestDanmakuViewTopOriginNotDoubleFlipped(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, topOK, "danmaku container must not double-flip Y origin back to bottom")
 	assert.True(t, contentsFlipped, "danmaku sublayer must inherit flipped contents orientation")
+}
+
+func TestDanmakuViewFullAreaAndStrictAntiOverlapAfterResize(t *testing.T) {
+	// 满屏（DisplayRatio=0.95）、FontSize=36（23 轨）、ScrollDuration=18，200 条密集弹幕在 10s 内涌入：
+	// 从 1280×800 缩放到 1854×1044 后，_animContainer 必须同步满高，轨道覆盖到下半屏（y > 850），
+	// 且严格不挂载任何 overlapped=true 的溢出弹幕。
+	comments := make([]danmaku.Comment, 200)
+	for i := 0; i < 200; i++ {
+		comments[i] = danmaku.Comment{
+			CID:  int64(i + 1),
+			P:    fmt.Sprintf("%.2f,1,16777215", float64(i)*0.05),
+			Text: "满屏高密度测试弹幕",
+		}
+	}
+	payload, st := danmaku.BuildRenderPayload(comments, danmaku.Options{
+		DisplayRatio:   0.95,
+		FontSize:       36,
+		ScrollDuration: 18,
+	}, true)
+	require.Greater(t, st.Overlapped, 0, "测试样本应包含溢出重叠弹幕")
+
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+
+	ok, containerH, layerCount, maxY, overlappedMounted := danmakuViewFullAreaForTest(string(raw), 10.5, 1280, 800, 1854, 1044)
+	require.True(t, ok)
+	assert.InDelta(t, 1044.0, containerH, 0.5, "_animContainer 必须随视图同步到完整高度")
+	assert.GreaterOrEqual(t, layerCount, 23, "满屏高密度场景至少应铺满全部 23 条轨道")
+	assert.Greater(t, maxY, 850.0, "弹幕必须覆盖到满屏下半区而非停在半屏")
+	assert.Zero(t, overlappedMounted, "严格防重叠模式下不得挂载 overlapped=true 弹幕")
 }
 
 func TestDanmakuConcurrentLifecycleNoRaceOrDeadlock(t *testing.T) {

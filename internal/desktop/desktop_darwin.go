@@ -749,3 +749,13 @@ func danmakuViewCoordsForTest() (ok bool, topOriginOK bool, contentsFlipped bool
 	r := C.nagare_danmaku_view_coords_for_test(&topOK, &flipped)
 	return r != 0, topOK != 0, flipped != 0
 }
+
+func danmakuViewFullAreaForTest(rawJSON string, t, initW, initH, resizeW, resizeH float64) (ok bool, containerH float64, layerCount int, maxY float64, overlappedMounted int) {
+	cj := C.CString(rawJSON)
+	defer C.free(unsafe.Pointer(cj))
+	var ch, my C.double
+	var cnt, ov C.int
+	r := C.nagare_danmaku_view_full_area_for_test(cj, C.double(t), C.double(initW), C.double(initH),
+		C.double(resizeW), C.double(resizeH), &ch, &cnt, &my, &ov)
+	return r != 0, float64(ch), int(cnt), float64(my), int(ov)
+}

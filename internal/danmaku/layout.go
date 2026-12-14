@@ -67,7 +67,7 @@ func layout(items []parsed, o Options) ([]Event, int) {
 			ev.Y = geo.availableH - track*geo.lineHeight
 			ev.End = it.start + o.StillDuration
 		default:
-			track, forced = scroll.place(it.start, w, o.ScrollDuration)
+			track, forced = scroll.place(it.start, w, o.FontSize, o.ScrollDuration)
 			ev.Y = track * geo.lineHeight
 			ev.End = it.start + o.ScrollDuration
 		}
@@ -80,13 +80,13 @@ func layout(items []parsed, o Options) ([]Event, int) {
 	return events, overlapped
 }
 
-// scrollSlot 记录一条滚动轨道上最后放置的弹幕。
-// 只记最后一条即可：弹幕按时间升序放入，正常放置满足的安全条件对更早的弹幕
-// 有传递性；强制放置本就允许重叠，不再向前追溯。
+// scrollSlot 记录一条滚动轨道上最后一条非重叠放置的弹幕。
+// 只记最后一条非重叠弹幕即可：弹幕按时间升序放入，且溢出弹幕绝不覆盖槽位，
+// 正常放置满足的水平安全间隔对更早的弹幕有严格传递性。
 type scrollSlot struct {
 	used  bool
-	start float64 // tA：最后一条的出现时间
-	width int     // LA：最后一条的像素宽
+	start float64 // tA：最后一条非重叠弹幕的出现时间
+	width int     // LA：最后一条非重叠弹幕的估算像素宽
 }
 
 type scrollTracks struct{ slots []scrollSlot }
@@ -95,30 +95,59 @@ func newScrollTracks(n int) *scrollTracks {
 	return &scrollTracks{slots: make([]scrollSlot, n)}
 }
 
-// place 为出现于 tB、宽 widthB 的滚动弹幕选轨，返回（轨道号, 是否强制放置）。
+const (
+	// minScrollGapPx 同轨前后滚动弹幕在 1920×1080 画布上的最小水平呼吸间距（像素）。
+	minScrollGapPx = 48
+	// scrollWidthPadPx 补偿字体描边与光栅化留白的固定宽度安全余量（像素）。
+	scrollWidthPadPx = 12
+)
+
+// effectiveScrollWidth 在估算文本宽之上留出 10% 字体度量余量与描边留白，
+// 避免实际渲染宽于估算值时同轨前后弹幕发生水平贴边或轻度重叠。
+func effectiveScrollWidth(w int) int {
+	if w < 0 {
+		w = 0
+	}
+	return w + w/10 + scrollWidthPadPx
+}
+
+// scrollHorizontalGap 返回同轨相邻滚动弹幕之间的安全水平间距（至少 minScrollGapPx，大字号按 1×字号放大）。
+func scrollHorizontalGap(fontSize int) int {
+	if fontSize > minScrollGapPx {
+		return fontSize
+	}
+	return minScrollGapPx
+}
+
+// place 为出现于 tB、宽 widthB 的滚动弹幕选轨，返回（轨道号, 是否溢出重叠）。
 //
-// 记屏宽 W=PlayResX、跨屏历时 D。弹幕 X 的左端从 x=W 匀速移到 x=-LX，
-// 速度 vX = (W+LX)/D。新弹幕 B 要安全接在轨道最后一条 A 之后，
-// 须同时满足两个条件（danmaku2ass 同款判据）：
-//
-//  1. 入场不追尾：B 头部在右缘出现时，A 必须已完整入屏。
-//     A 完整入屏需行进自身宽度 LA，历时 LA/vA = D·LA/(W+LA)，
-//     即 tB ≥ tA + D·LA/(W+LA)。
-//  2. 离场不追尾：B 比 A 宽（更快）时可能在屏内追上。B 头部抵达左缘于
-//     tB + W/vB，A 尾部离开左缘于 tA + D；要求前者不早于后者，
-//     化简得 tB ≥ tA + D·LB/(W+LB)。
-//
-// 两式取 max 就是该轨道对 B 的空闲时刻 freeAt。匀速直线运动下两车间距单调变化，
-// 校验入场、离场两个端点即可覆盖全程。
-func (s *scrollTracks) place(tB float64, widthB int, d float64) (int, bool) {
-	bestIdx, bestFree := 0, math.Inf(1)
+// 采用两趟防碰撞排轨策略：
+//  1. 空轨优先：先自上而下寻找当前屏幕内无任何可见弹幕的轨道（未使用或前车已完全离屏 tB ≥ tA + d），
+//     使弹幕自然铺满整个 DisplayRatio 显示区域，而不是长期挤在顶部几行。
+//  2. 无碰撞复用：仅当显示区域内所有轨道均已有可见弹幕时，再寻找满足水平安全间隔 G 的轨道：
+//     - 入场安全：tB ≥ tA + d·(LA+G)/(W+LA)（前车尾端距右缘已至少留出 G）；
+//     - 离场安全：tB ≥ tA + d·(LB+G)/(W+LB)（前车离屏瞬间后车头端距左缘仍至少留出 G）。
+//     匀速直线运动下两车间距单调变化，校验两端即可覆盖全程。
+//  3. 溢出不破坏槽位：所有轨道均会碰撞时返回最早释放轨并标记 overlapped=true，
+//     但不覆盖 s.slots[bestIdx]，防止被丢弃的溢出弹幕破坏后续正常弹幕的防碰撞状态。
+func (s *scrollTracks) place(tB float64, widthB, fontSize int, d float64) (int, bool) {
+	// 第一趟：优先选择当前完全空闲（无可见弹幕）的轨道，铺满可用显示区域。
 	for i, slot := range s.slots {
-		if !slot.used {
+		if !slot.used || tB >= slot.start+d {
 			s.slots[i] = scrollSlot{used: true, start: tB, width: widthB}
 			return i, false
 		}
-		entry := d * float64(slot.width) / float64(PlayResX+slot.width) // 条件 1：前车完整入屏
-		exit := d * float64(widthB) / float64(PlayResX+widthB)          // 条件 2：后车不先到左缘
+	}
+
+	// 第二趟：所有轨道均有可见弹幕，按带水平安全间距的防追尾判据寻找最早可复用轨道。
+	gap := scrollHorizontalGap(fontSize)
+	effB := effectiveScrollWidth(widthB)
+	exit := d * float64(effB+gap) / float64(PlayResX+effB) // 条件 2：后车不追尾前车离屏
+
+	bestIdx, bestFree := 0, math.Inf(1)
+	for i, slot := range s.slots {
+		effA := effectiveScrollWidth(slot.width)
+		entry := d * float64(effA+gap) / float64(PlayResX+effA) // 条件 1：前车尾端留出安全间距
 		freeAt := slot.start + math.Max(entry, exit)
 		if tB >= freeAt {
 			s.slots[i] = scrollSlot{used: true, start: tB, width: widthB}
@@ -128,8 +157,7 @@ func (s *scrollTracks) place(tB float64, widthB int, d float64) (int, bool) {
 			bestIdx, bestFree = i, freeAt
 		}
 	}
-	// 无空闲轨道：不丢弃，选最早空闲的轨道直接放（允许视觉重叠），由调用方计数。
-	s.slots[bestIdx] = scrollSlot{used: true, start: tB, width: widthB}
+	// 所有轨道全忙：标记溢出重叠，但不覆盖原有非重叠占位记录。
 	return bestIdx, true
 }
 
@@ -141,7 +169,7 @@ func newStillTracks(n int) *stillTracks {
 }
 
 // place 为固定弹幕选轨：一条弹幕占用其轨道 [tB, tB+still)。
-// 从 0 号轨开始找第一条空闲的；全忙时选最早空闲者强制放置。
+// 从 0 号轨开始找第一条空闲的；全忙时返回最早空闲轨并标记重叠，不覆盖原有非重叠占位。
 func (s *stillTracks) place(tB, still float64) (int, bool) {
 	bestIdx, bestFree := 0, math.Inf(1)
 	for i, free := range s.freeAt {
@@ -153,7 +181,6 @@ func (s *stillTracks) place(tB, still float64) (int, bool) {
 			bestIdx, bestFree = i, free
 		}
 	}
-	s.freeAt[bestIdx] = tB + still
 	return bestIdx, true
 }
 
