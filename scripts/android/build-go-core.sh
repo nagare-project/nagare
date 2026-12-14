@@ -97,13 +97,13 @@ for abi in "${ABIS[@]}"; do
 			GOARCH="$goarch" \
 			GOARM="$goarm" \
 			CC="$cc_path" \
-			go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$out_so" ./internal/mobile
+			go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$out_so" ./internal/mobile/cshared
 	else
 		CGO_ENABLED=1 \
 			GOOS=android \
 			GOARCH="$goarch" \
 			CC="$cc_path" \
-			go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$out_so" ./internal/mobile
+			go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$out_so" ./internal/mobile/cshared
 	fi
 
 	# Keep jniLibs clean so AGP only packages .so binaries.
