@@ -1,31 +1,25 @@
 //go:build darwin && cgo && libmpv
 
-// macOS 原生 60/120Hz CoreAnimation + CoreText + CVDisplayLink 弹幕渲染叠层。
+// macOS 原生 60/120Hz CoreAnimation（WindowServer GPU 合成端 CABasicAnimation）+ CoreText 弹幕渲染叠层。
 //
 // 架构要点：
 //   - 与 docs/player-ui.md「跨平台原生弹幕渲染协议（RenderPayload v1）」逐项对齐；
 //   - 纯 C 算法核心（O(log N + K) 活跃窗口二分检索、120 条上限优先保留非重叠弹幕、
-//     end <= start 防除零守卫、256 项 O(1) LRU 缓存、单调 uint64_t 代次栅栏）同时供生产与单测复用；
-//   - CVDisplayLink 回调绝不调用 dispatch_sync，只做 stdatomic.h 原子合并后 dispatch_async 到主线程，
-//     彻底避免 CVDisplayLinkStop 死锁；
-//   - 空闲（暂停、缓冲、拖动、隐藏、空弹幕、窗口被遮挡或最小化）自动停 VSync，零后台耗电；
+//     end <= start 防除零守卫、256 项 O(1) LRU 缓存、单调 uint64_t 代次栅栏、单调 PLL 时钟）同时供生产与单测复用；
+//   - 滚动弹幕挂线性 CABasicAnimation（position.x: viewW -> -pointW）交由 WindowServer 独立实时渲染进程
+//     在 GPU 合成阶段按硬件 60Hz/120Hz 精确插值：即使主线程正在执行 mpv_render_context_render() 也不会掉帧或抖动；
+//   - 通过专用子容器 _animContainer 的 CAMediaTiming（speed/beginTime/timeOffset）实现暂停即定格、倍速与温和锁相无缝连续；
+//   - 主线程仅运行轻量 33ms dispatch_source 定时器负责 80ms 提前预生成入场与离场回收，空闲时自动停表零耗电；
 //   - CoreText 先黑色圆角描边（kCGTextStroke + kCGLineJoinRound）再彩色填充（kCGTextFill），
-//     关闭字体亚像素平滑（CGContextSetShouldSmoothFonts(ctx, false)），按物理像素缩放光栅化；
-//   - 每帧 VSync 仅在禁用隐式动画的 CATransaction 内更新像素对齐的 CALayer.position，零 setNeedsDisplay。
+//     关闭字体亚像素平滑（CGContextSetShouldSmoothFonts(ctx, false)），按物理像素缩放光栅化。
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
-#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
-#include <mach/mach_time.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "desktop_darwin.h"
 #include "desktop_internal_darwin.h"
-
-// CVDisplayLink 在 macOS 15 标记废弃，本地 CLT SDK 为 macOS 11.0（target 10.16），不能使用 macOS 14+ CAMetalDisplayLink。
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 // ───────────────────────── 纯 C 算法核心 ─────────────────────────
 
@@ -193,16 +187,6 @@ void nagare_danmaku_clock_set_speed(nagare_danmaku_clock *clk, double speed, dou
   danmakuClockSnapshotAt(clk, now_host);
   clk->speed = speed;
   clk->rate_adjust = 1.0;
-}
-
-static double nagareHostTimeToSeconds(uint64_t hostTime) {
-  static mach_timebase_info_data_t tb;
-  static dispatch_once_t onceToken;
-  dispatch_once(&onceToken, ^{
-    mach_timebase_info(&tb);
-  });
-  if (tb.denom == 0) return CACurrentMediaTime();
-  return ((double)hostTime * (double)tb.numer / (double)tb.denom) * 1e-9;
 }
 
 void nagare_danmaku_prepare_prefix_max_end(const nagare_danmaku_event_meta *events, size_t count,
@@ -879,22 +863,13 @@ static NagareDanmakuPayload *parseDanmakuPayloadJSON(NSData *data) {
   return payload;
 }
 
-// ───────────────────────── CVDisplayLink 安全桥接 ─────────────────────────
+// ───────────────────────── NagareDanmakuView（WindowServer GPU 合成端动画）─────────────────────────
 
-@class NagareDanmakuView;
-
-@interface NagareDanmakuDLContext : NSObject {
- @public
-  atomic_bool pending;
-  atomic_uint_fast64_t targetHostTime;
-}
-@property(nonatomic, weak) NagareDanmakuView *view;
-@end
-
-@implementation NagareDanmakuDLContext
-@end
-
-// ───────────────────────── NagareDanmakuView ─────────────────────────
+static const uint64_t kSchedulerIntervalNs = 33ULL * NSEC_PER_MSEC;  // 轻量 30Hz 入场/回收调度，位移由 WindowServer 60/120Hz 驱动
+static const uint64_t kSchedulerLeewayNs = 5ULL * NSEC_PER_MSEC;
+static const double kScrollPreSpawnSec = 0.08;        // 提前 80ms 在右缘外预挂动画，确保严格在 ev->start 瞬时滑入视口
+static const CFTimeInterval kContainerBaseTime = 10000.0;  // 保证所有 anim.beginTime 严格大于 0，避开 CA 哨兵值 0 / 负值陷阱
+static NSString *const kScrollAnimKey = @"nagareScrollX";
 
 static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   static NSDictionary<NSString *, id<CAAction>> *actions = nil;
@@ -911,15 +886,22 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
       @"sublayers" : nullAction,
       @"onOrderIn" : nullAction,
       @"onOrderOut" : nullAction,
+      @"speed" : nullAction,
+      @"beginTime" : nullAction,
+      @"timeOffset" : nullAction,
     };
   });
   return actions;
 }
 
 @interface NagareDanmakuView : NSView {
-  CVDisplayLinkRef _displayLink;
-  NagareDanmakuDLContext *_dlContext;
+  dispatch_source_t _schedulerTimer;
   nagare_danmaku_lru *_glyphCache;
+
+  CALayer *_animContainer;  // 独立持有 CAMediaTiming（speed/beginTime/timeOffset），不受 AppKit 布局干扰
+  CFTimeInterval _containerBeginTime;
+  CFTimeInterval _containerTimeOffset;
+  float _containerSpeed;
 
   CFMutableDictionaryRef _activeMap;  // key: (uintptr_t)(eventIndex + 1), value: CALayer*
   size_t _activeKeys[NAGARE_DANMAKU_MAX_ACTIVE];
@@ -931,6 +913,8 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   BOOL _visible;
   CGFloat _lastBackingScale;
   CGFloat _lastCanvasScale;
+  CGFloat _lastViewW;
+  CGFloat _lastViewH;
   NagareDanmakuPayload *_payload;
 }
 
@@ -949,37 +933,7 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
 - (void)handleScreenChange;
 - (void)handleBackingPropertiesChange;
 - (void)handleOcclusionChange;
-- (void)onVSyncTickAtHostTime:(uint64_t)targetHostTime;
 @end
-
-// CVDisplayLink 硬件垂直同步线程回调：
-// 绝不调用 dispatch_sync（否则与主线程 CVDisplayLinkStop 死锁）；
-// 原子写入本次硬件扫描输出时间戳 outputTime->hostTime，用 atomic_exchange 合并积压帧后 dispatch_async 到主线程。
-static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeStamp *now,
-                                            const CVTimeStamp *outputTime, CVOptionFlags flagsIn,
-                                            CVOptionFlags *flagsOut, void *ctx) {
-  (void)displayLink;
-  (void)now;
-  (void)flagsIn;
-  (void)flagsOut;
-  NagareDanmakuDLContext *dlCtx = (__bridge NagareDanmakuDLContext *)ctx;
-  if (!dlCtx) return kCVReturnSuccess;
-  uint64_t targetHost = (outputTime && (outputTime->flags & kCVTimeStampHostTimeValid)) ? outputTime->hostTime : 0;
-  atomic_store_explicit(&dlCtx->targetHostTime, targetHost, memory_order_relaxed);
-  if (atomic_exchange_explicit(&dlCtx->pending, true, memory_order_acq_rel)) {
-    return kCVReturnSuccess;
-  }
-  __weak NagareDanmakuView *weakView = dlCtx.view;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    uint64_t hostTicks = atomic_load_explicit(&dlCtx->targetHostTime, memory_order_relaxed);
-    atomic_store_explicit(&dlCtx->pending, false, memory_order_release);
-    NagareDanmakuView *strongView = weakView;
-    if (strongView) {
-      [strongView onVSyncTickAtHostTime:hostTicks];
-    }
-  });
-  return kCVReturnSuccess;
-}
 
 @implementation NagareDanmakuView
 
@@ -995,6 +949,8 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     _visible = YES;
     _lastBackingScale = 1.0;
     _lastCanvasScale = 0;
+    _lastViewW = frame.size.width;
+    _lastViewH = frame.size.height;
 
     CALayer *root = self.layer;
     root.geometryFlipped = YES;
@@ -1002,12 +958,28 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     root.allowsGroupOpacity = NO;
     root.backgroundColor = NSColor.clearColor.CGColor;
     root.actions = disabledLayerActions();
+
+    _animContainer = [CALayer layer];
+    _animContainer.geometryFlipped = YES;
+    _animContainer.masksToBounds = YES;
+    _animContainer.allowsGroupOpacity = NO;
+    _animContainer.backgroundColor = NSColor.clearColor.CGColor;
+    _animContainer.actions = disabledLayerActions();
+    _animContainer.frame = root.bounds;
+    CFTimeInterval now = [self parentHostTime];
+    _containerBeginTime = now;
+    _containerTimeOffset = kContainerBaseTime;
+    _containerSpeed = 0.0f;
+    _animContainer.beginTime = now;
+    _animContainer.timeOffset = kContainerBaseTime;
+    _animContainer.speed = 0.0f;
+    [root addSublayer:_animContainer];
   }
   return self;
 }
 
 - (void)dealloc {
-  [self teardownDisplayLink];
+  [self stopScheduler];
   [self recycleAllActiveLayers];
   if (_activeMap) {
     CFRelease(_activeMap);
@@ -1060,15 +1032,55 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   return MIN(sx, sy);
 }
 
+// ── 容器 CAMediaTiming 管理（WindowServer 实时插值基准）──
+
+- (CFTimeInterval)parentHostTime {
+  CALayer *root = self.layer;
+  if (root && root.superlayer) {
+    return [root convertTime:CACurrentMediaTime() fromLayer:nil];
+  }
+  return CACurrentMediaTime();
+}
+
+- (CFTimeInterval)containerLocalTimeAtHost:(CFTimeInterval)hostNow {
+  return (hostNow - _containerBeginTime) * (double)_containerSpeed + _containerTimeOffset;
+}
+
+- (void)resetContainerTimingAtHost:(CFTimeInterval)hostNow rate:(float)newRate {
+  _containerBeginTime = hostNow;
+  _containerTimeOffset = kContainerBaseTime;
+  _containerSpeed = newRate;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _animContainer.beginTime = hostNow;
+  _animContainer.timeOffset = kContainerBaseTime;
+  _animContainer.speed = newRate;
+  [CATransaction commit];
+}
+
+- (void)syncContainerRateAtHost:(CFTimeInterval)hostNow {
+  float wantRate = [self shouldAnimate] ? (float)danmakuClockRate(&_clock) : 0.0f;
+  if (fabsf(wantRate - _containerSpeed) <= 1e-4f) return;
+  CFTimeInterval localNow = [self containerLocalTimeAtHost:hostNow];
+  _containerTimeOffset = localNow;
+  _containerBeginTime = hostNow;
+  _containerSpeed = wantRate;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _animContainer.beginTime = hostNow;
+  _animContainer.timeOffset = localNow;
+  _animContainer.speed = wantRate;
+  [CATransaction commit];
+}
+
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
   if (!self.window) {
-    [self stopDisplayLink];
+    [self updatePlaybackRunState];
     return;
   }
   [self handleBackingPropertiesChange];
-  [self handleScreenChange];
-  [self updateDisplayLinkState];
+  [self updatePlaybackRunState];
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -1078,27 +1090,33 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 
 - (void)setFrameSize:(NSSize)newSize {
   [super setFrameSize:newSize];
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _animContainer.frame = self.bounds;
+  [CATransaction commit];
+
   CGFloat newCanvasScale = [self currentCanvasScale];
-  if (newCanvasScale > 0 && fabs(newCanvasScale - _lastCanvasScale) > 0.001) {
+  BOOL scaleChanged = newCanvasScale > 0 && fabs(newCanvasScale - _lastCanvasScale) > 0.001;
+  BOOL sizeChanged = fabs(newSize.width - _lastViewW) > 0.5 || fabs(newSize.height - _lastViewH) > 0.5;
+  _lastViewW = newSize.width;
+  _lastViewH = newSize.height;
+  if (scaleChanged) {
     _lastCanvasScale = newCanvasScale;
     [self flushGlyphCacheAndActiveLayers];
+  } else if (sizeChanged) {
+    // 视口宽度变化（例如切宽屏/全屏）：重建滚动动画的 fromValue/toValue 跨度。
+    [self recycleAllActiveLayers];
   }
-  if (_visible && !self.hidden && _payload && _payload->count > 0) {
-    [self renderFrame];
+  if ((scaleChanged || sizeChanged) && _visible && !self.hidden && _payload && _payload->count > 0) {
+    [self syncActiveLayers];
   }
 }
 
-// ── 时钟插值（单调 PLL / 死区平滑）──
+// ── 轻量调度定时器生命周期（空闲时停表零耗电）──
 
-- (double)samplePlaybackTimeAtHost:(double)sampleHost {
-  return nagare_danmaku_clock_sample(&_clock, sampleHost);
-}
-
-// ── CVDisplayLink 生命周期管理 ──
-
-- (BOOL)shouldRunDisplayLink {
+- (BOOL)shouldAnimate {
   if (!_visible || self.hidden) return NO;
-  if (!_payload || _payload->count == 0) return NO;
+  if (!_payload || _payload->count == 0 || !_clock.has_time) return NO;
   if (_clock.paused || _clock.paused_for_cache || _clock.seeking) return NO;
   NSWindow *win = self.window;
   if (!win || !win.isVisible || win.isMiniaturized) return NO;
@@ -1106,62 +1124,40 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   return YES;
 }
 
-- (void)ensureDisplayLink {
-  if (_displayLink) return;
-  CVReturn r = CVDisplayLinkCreateWithActiveCGDisplays(&_displayLink);
-  if (r != kCVReturnSuccess || !_displayLink) {
-    nagareLog(@"弹幕 CVDisplayLink 创建失败：%d", (int)r);
-    _displayLink = NULL;
-    return;
-  }
-  _dlContext = [[NagareDanmakuDLContext alloc] init];
-  _dlContext.view = self;
-  atomic_store_explicit(&_dlContext->pending, false, memory_order_relaxed);
-  atomic_store_explicit(&_dlContext->targetHostTime, 0, memory_order_relaxed);
-  CVDisplayLinkSetOutputCallback(_displayLink, danmakuDisplayLinkCallback, (__bridge void *)_dlContext);
-  [self syncDisplayLinkToWindowScreen];
-}
-
-- (void)syncDisplayLinkToWindowScreen {
-  if (!_displayLink) return;
-  NSScreen *screen = self.window.screen ?: [NSScreen mainScreen];
-  NSNumber *screenNumber = screen.deviceDescription[@"NSScreenNumber"];
-  if (screenNumber) {
-    CGDirectDisplayID displayID = (CGDirectDisplayID)[screenNumber unsignedIntValue];
-    CVDisplayLinkSetCurrentCGDisplay(_displayLink, displayID);
-  }
-}
-
-- (void)stopDisplayLink {
-  if (_displayLink && CVDisplayLinkIsRunning(_displayLink)) {
-    CVDisplayLinkStop(_displayLink);
-  }
-  if (_dlContext) {
-    atomic_store_explicit(&_dlContext->pending, false, memory_order_release);
-  }
-}
-
-- (void)teardownDisplayLink {
-  [self stopDisplayLink];
-  if (_displayLink) {
-    CVDisplayLinkRelease(_displayLink);
-    _displayLink = NULL;
-  }
-  _dlContext.view = nil;
-  _dlContext = nil;
-}
-
-- (void)updateDisplayLinkState {
-  if ([self shouldRunDisplayLink]) {
-    [self ensureDisplayLink];
-    if (_displayLink && !CVDisplayLinkIsRunning(_displayLink)) {
-      if (_dlContext) {
-        atomic_store_explicit(&_dlContext->pending, false, memory_order_release);
-      }
-      CVDisplayLinkStart(_displayLink);
+- (void)startScheduler {
+  if (_schedulerTimer) return;
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  if (!timer) return;
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)kSchedulerIntervalNs),
+                            kSchedulerIntervalNs, kSchedulerLeewayNs);
+  __weak NagareDanmakuView *weakSelf = self;
+  dispatch_source_set_event_handler(timer, ^{
+    NagareDanmakuView *strongSelf = weakSelf;
+    if (!strongSelf) return;
+    if (![strongSelf shouldAnimate]) {
+      [strongSelf updatePlaybackRunState];
+      return;
     }
+    [strongSelf syncActiveLayers];
+  });
+  _schedulerTimer = timer;
+  dispatch_resume(timer);
+}
+
+- (void)stopScheduler {
+  if (_schedulerTimer) {
+    dispatch_source_cancel(_schedulerTimer);
+    _schedulerTimer = nil;
+  }
+}
+
+- (void)updatePlaybackRunState {
+  CFTimeInterval hostNow = [self parentHostTime];
+  [self syncContainerRateAtHost:hostNow];
+  if ([self shouldAnimate]) {
+    [self startScheduler];
   } else {
-    [self stopDisplayLink];
+    [self stopScheduler];
     if (!_visible || self.hidden || !_payload || _payload->count == 0) {
       [self recycleAllActiveLayers];
     }
@@ -1172,6 +1168,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 
 - (void)recycleLayer:(CALayer *)layer {
   if (!layer) return;
+  [layer removeAllAnimations];
   [layer removeFromSuperlayer];
   layer.contents = nil;
   if (_layerPool.count < NAGARE_DANMAKU_MAX_ACTIVE) {
@@ -1215,22 +1212,9 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   return layer;
 }
 
-// ── 核心渲染循环（主线程 VSync 驱动）──
+// ── 核心入场/回收同步（已入场滚动层零改动，位移全程由 WindowServer GPU 60/120Hz 驱动）──
 
-- (void)onVSyncTickAtHostTime:(uint64_t)targetHostTime {
-  if (![self shouldRunDisplayLink]) {
-    [self stopDisplayLink];
-    return;
-  }
-  double sampleHost = targetHostTime > 0 ? nagareHostTimeToSeconds(targetHostTime) : CACurrentMediaTime();
-  [self renderFrameAtHost:sampleHost];
-}
-
-- (void)renderFrame {
-  [self renderFrameAtHost:CACurrentMediaTime()];
-}
-
-- (void)renderFrameAtHost:(double)sampleHost {
+- (void)syncActiveLayers {
   if (!_visible || self.hidden || !_payload || _payload->count == 0 || !_clock.has_time) {
     [self recycleAllActiveLayers];
     return;
@@ -1243,6 +1227,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   if (fabs(backingScale - _lastBackingScale) > 0.01) {
     _lastBackingScale = backingScale;
     self.layer.contentsScale = backingScale;
+    _animContainer.contentsScale = backingScale;
     [self flushGlyphCacheAndActiveLayers];
   }
 
@@ -1258,10 +1243,40 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     [self flushGlyphCacheAndActiveLayers];
   }
 
-  double t = [self samplePlaybackTimeAtHost:sampleHost];
+  CFTimeInterval hostNow = [self parentHostTime];
+  [self syncContainerRateAtHost:hostNow];
+  double t = nagare_danmaku_clock_sample(&_clock, hostNow);
+  CFTimeInterval localNow = [self containerLocalTimeAtHost:hostNow];
+
   size_t newActive[NAGARE_DANMAKU_MAX_ACTIVE];
   size_t newCount = nagare_danmaku_select_active(_payload->metas, _payload->prefixMaxEnd, _payload->count, t,
                                                  NAGARE_DANMAKU_MAX_ACTIVE, newActive);
+
+  // 播放中提前 80ms 预生成即将入场的滚动弹幕（藏在 viewW 右缘外，由 masksToBounds 裁剪），
+  // 让 WindowServer 在精确 ev->start 瞬时零延迟滑入屏幕。
+  double clockRate = danmakuClockRate(&_clock);
+  if (clockRate > 0 && newCount < NAGARE_DANMAKU_MAX_ACTIVE) {
+    double lookaheadEnd = t + kScrollPreSpawnSec * clockRate;
+    size_t lo = 0, hi = _payload->count;
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      if (_payload->metas[mid].start <= t) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (int pass = 0; pass < 2 && newCount < NAGARE_DANMAKU_MAX_ACTIVE; pass++) {
+      for (size_t i = lo; i < _payload->count && newCount < NAGARE_DANMAKU_MAX_ACTIVE; i++) {
+        const nagare_danmaku_event_meta *ev = &_payload->metas[i];
+        if (ev->start > lookaheadEnd) break;
+        if (ev->mode != NAGARE_DANMAKU_MODE_SCROLL) continue;
+        if ((pass == 0 && ev->overlapped) || (pass == 1 && !ev->overlapped)) continue;
+        if (!isfinite(ev->end) || ev->end <= ev->start) continue;
+        newActive[newCount++] = i;
+      }
+    }
+  }
 
   // 栈上 256 槽开放寻址集合：O(1) 判定旧活跃弹幕是否已离场，零堆分配。
   size_t setSlots[256];
@@ -1275,17 +1290,47 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     setSlots[slot] = val;
   }
 
+  // 快速路径：若本轮既无新入场也无离场，直接返回，零 CATransaction 提交。
+  BOOL hasWork = NO;
+  for (size_t i = 0; i < _activeKeyCount; i++) {
+    size_t val = _activeKeys[i] + 1;
+    size_t slot = (val * 2654435761U) & 255U;
+    BOOL present = NO;
+    while (setSlots[slot] != 0) {
+      if (setSlots[slot] == val) {
+        present = YES;
+        break;
+      }
+      slot = (slot + 1) & 255U;
+    }
+    if (!present) {
+      hasWork = YES;
+      break;
+    }
+  }
+  if (!hasWork) {
+    for (size_t i = 0; i < newCount; i++) {
+      const void *key = (const void *)(uintptr_t)(newActive[i] + 1);
+      if (!CFDictionaryGetValue(_activeMap, key)) {
+        hasWork = YES;
+        break;
+      }
+    }
+  }
+  if (!hasWork) return;
+
   CGFloat scaledFontSize = MAX(8.0, (CGFloat)_payload.fontSize * canvasScale);
   CGFloat outlinePt = MAX(0.8, (CGFloat)kBaseOutlineWidth * canvasScale);
   float layerOpacity = (float)_payload.opacity;
   double viewW = bounds.size.width;
   NSString *fontName = _payload.fontName;
   NSUInteger fontNameLen = fontName.length;
+  CAMediaTimingFunction *linearTiming = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
 
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
 
-  // 1. 回收本帧已离场的图层。
+  // 1. 回收已离场的图层。
   for (size_t i = 0; i < _activeKeyCount; i++) {
     size_t idx = _activeKeys[i];
     size_t val = idx + 1;
@@ -1308,7 +1353,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     }
   }
 
-  // 2. 更新活跃图层位置；仅对新入场弹幕查 LRU 或光栅化，已入场弹幕只改 position。
+  // 2. 仅为新入场弹幕创建图层并挂 GPU 动画；已入场图层完全不动，交由 WindowServer 平滑推进。
   size_t nextCount = 0;
   for (size_t i = 0; i < newCount; i++) {
     size_t idx = newActive[i];
@@ -1316,70 +1361,74 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     const void *key = (const void *)(uintptr_t)(idx + 1);
     CALayer *layer = (__bridge CALayer *)CFDictionaryGetValue(_activeMap, key);
 
-    double pointW = 0, pointH = 0;
-    if (!layer) {
-      NSString *text = _payload.texts[idx];
-      NSString *cacheKey = [NSString stringWithFormat:@"%06x|%.2f|%.2f|%lu:%@|%@", ev->color, (double)scaledFontSize,
-                                                      (double)backingScale, (unsigned long)fontNameLen, fontName, text];
-      const char *cKey = cacheKey.UTF8String;
-      void *cachedVal = NULL;
-      CGImageRef img = NULL;
-      BOOL ownsImg = NO;
-
-      if (cKey && nagare_danmaku_lru_get(_glyphCache, cKey, &cachedVal, &pointW, &pointH)) {
-        img = (CGImageRef)cachedVal;
-      } else {
-        img = rasterizeDanmakuGlyph(text, fontName, scaledFontSize, ev->color, outlinePt, backingScale, &pointW,
-                                    &pointH, NULL, NULL);
-        if (!img) continue;
-        if (!cKey || !nagare_danmaku_lru_put(_glyphCache, cKey, (void *)img, pointW, pointH)) {
-          ownsImg = YES;
-        }
-      }
-
-      layer = [self acquireLayer];
-      layer.contents = (__bridge id)img;
-      layer.contentsScale = backingScale;
-      layer.bounds = CGRectMake(0, 0, (CGFloat)pointW, (CGFloat)pointH);
-      layer.opacity = layerOpacity;
-      if (ownsImg) {
-        CGImageRelease(img);
-      }
-
-      [self.layer addSublayer:layer];
-      CFDictionarySetValue(_activeMap, key, (__bridge const void *)layer);
-    } else {
-      pointW = layer.bounds.size.width;
-      pointH = layer.bounds.size.height;
+    if (layer) {
+      _activeKeys[nextCount++] = idx;
+      continue;
     }
 
-    double left = 0;
+    double dur = ev->end - ev->start;
+    if (!isfinite(dur) || dur <= 0) continue;
+
+    double pointW = 0, pointH = 0;
+    NSString *text = _payload.texts[idx];
+    NSString *cacheKey = [NSString stringWithFormat:@"%06x|%.2f|%.2f|%lu:%@|%@", ev->color, (double)scaledFontSize,
+                                                    (double)backingScale, (unsigned long)fontNameLen, fontName, text];
+    const char *cKey = cacheKey.UTF8String;
+    void *cachedVal = NULL;
+    CGImageRef img = NULL;
+    BOOL ownsImg = NO;
+
+    if (cKey && nagare_danmaku_lru_get(_glyphCache, cKey, &cachedVal, &pointW, &pointH)) {
+      img = (CGImageRef)cachedVal;
+    } else {
+      img = rasterizeDanmakuGlyph(text, fontName, scaledFontSize, ev->color, outlinePt, backingScale, &pointW, &pointH,
+                                  NULL, NULL);
+      if (!img) continue;
+      if (!cKey || !nagare_danmaku_lru_put(_glyphCache, cKey, (void *)img, pointW, pointH)) {
+        ownsImg = YES;
+      }
+    }
+
+    layer = [self acquireLayer];
+    layer.contents = (__bridge id)img;
+    layer.contentsScale = backingScale;
+    layer.bounds = CGRectMake(0, 0, (CGFloat)pointW, (CGFloat)pointH);
+    layer.opacity = layerOpacity;
+    if (ownsImg) {
+      CGImageRelease(img);
+    }
+
     double top = canvasOffsetY + (double)ev->y * canvasScaleD;
     if (ev->mode == NAGARE_DANMAKU_MODE_TOP) {
-      left = canvasOffsetX + (canvasW - pointW) * 0.5;
+      double left = canvasOffsetX + (canvasW - pointW) * 0.5;
+      layer.position =
+          CGPointMake(round((CGFloat)left * backingScale) / backingScale, round((CGFloat)top * backingScale) / backingScale);
     } else if (ev->mode == NAGARE_DANMAKU_MODE_BOTTOM) {
-      left = canvasOffsetX + (canvasW - pointW) * 0.5;
+      double left = canvasOffsetX + (canvasW - pointW) * 0.5;
       top = canvasOffsetY + (double)ev->y * canvasScaleD - pointH;
+      layer.position =
+          CGPointMake(round((CGFloat)left * backingScale) / backingScale, round((CGFloat)top * backingScale) / backingScale);
     } else {
-      if (!nagare_danmaku_scroll_x(t, ev->start, ev->end, viewW, pointW, &left)) {
-        [self recycleLayer:layer];
-        CFDictionaryRemoveValue(_activeMap, key);
-        continue;
-      }
+      CGFloat posY = round((CGFloat)top * backingScale) / backingScale;
+      double curX = viewW;
+      nagare_danmaku_scroll_x(t, ev->start, ev->end, viewW, pointW, &curX);
+      layer.position = CGPointMake((CGFloat)curX, posY);
+
+      CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"position.x"];
+      anim.fromValue = @(viewW);
+      anim.toValue = @(-pointW);
+      anim.duration = dur;
+      anim.timingFunction = linearTiming;
+      anim.fillMode = kCAFillModeBoth;
+      anim.removedOnCompletion = NO;
+      CFTimeInterval animBegin = localNow + (ev->start - t);
+      if (animBegin < 1.0) animBegin = 1.0;
+      anim.beginTime = animBegin;
+      [layer addAnimation:anim forKey:kScrollAnimKey];
     }
 
-    // 纵坐标始终对齐物理像素行，避免水平笔画发虚；顶/底固定弹幕横坐标也对齐物理像素；
-    // 滚动弹幕横坐标保持平滑亚像素浮点推进，避免 1.0x 屏整数取整导致的 2-2-3 步进抖动。
-    CGFloat posX = (CGFloat)left;
-    if (ev->mode != NAGARE_DANMAKU_MODE_SCROLL) {
-      posX = round(posX * backingScale) / backingScale;
-    }
-    CGFloat posY = round((CGFloat)top * backingScale) / backingScale;
-    CGPoint nextPos = CGPointMake(posX, posY);
-    if (!CGPointEqualToPoint(layer.position, nextPos)) {
-      layer.position = nextPos;
-    }
-
+    [_animContainer addSublayer:layer];
+    CFDictionarySetValue(_activeMap, key, (__bridge const void *)layer);
     _activeKeys[nextCount++] = idx;
   }
   _activeKeyCount = nextCount;
@@ -1400,87 +1449,103 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   _payload = parsed;
   _visible = parsed.visible;
   _lastCanvasScale = [self currentCanvasScale];
-  [self updateDisplayLinkState];
+  [self updatePlaybackRunState];
   if (_visible && !self.hidden && _payload->count > 0) {
-    [self renderFrame];
+    [self syncActiveLayers];
   }
 }
 
 - (void)applyVisible:(BOOL)visible {
   if (_visible == visible) return;
   _visible = visible;
-  [self updateDisplayLinkState];
+  [self updatePlaybackRunState];
   if (_visible && !self.hidden && _payload && _payload->count > 0) {
-    [self renderFrame];
+    [self syncActiveLayers];
   }
 }
 
 - (void)clearDanmaku {
-  [self stopDisplayLink];
+  [self stopScheduler];
   _payload = nil;
+  [self syncContainerRateAtHost:[self parentHostTime]];
   [self flushGlyphCacheAndActiveLayers];
 }
 
 - (void)resetSession {
-  [self stopDisplayLink];
+  [self stopScheduler];
   _payload = nil;
   nagare_danmaku_clock_reset(&_clock);
+  [self resetContainerTimingAtHost:[self parentHostTime] rate:0.0f];
   [self flushGlyphCacheAndActiveLayers];
 }
 
 - (void)sessionStarted {
   nagare_danmaku_clock_reset(&_clock);
-  [self updateDisplayLinkState];
+  [self resetContainerTimingAtHost:[self parentHostTime] rate:0.0f];
+  [self updatePlaybackRunState];
 }
 
 // 窗口内切集（MPV_EVENT_START_FILE）：复位时钟锚点，避免新集弹幕在首个 time-pos 到来前误按上集末尾时间戳渲染。
 - (void)onStartFile {
-  nagare_danmaku_clock_on_start_file(&_clock, CACurrentMediaTime());
+  CFTimeInterval hostNow = [self parentHostTime];
+  nagare_danmaku_clock_on_start_file(&_clock, hostNow);
   [self recycleAllActiveLayers];
-  [self updateDisplayLinkState];
+  [self resetContainerTimingAtHost:hostNow rate:0.0f];
+  [self updatePlaybackRunState];
 }
 
 - (void)videoShown {
-  [self updateDisplayLinkState];
+  [self updatePlaybackRunState];
   if (_visible && !self.hidden && _payload && _payload->count > 0) {
-    [self renderFrame];
+    [self syncActiveLayers];
   }
 }
 
 - (void)updateTimePos:(double)seconds {
   if (!isfinite(seconds)) return;
-  int hardSnapped = nagare_danmaku_clock_update_time_pos(&_clock, seconds, CACurrentMediaTime());
-  // 首次同步、Seek 硬对齐、或暂停/缓冲/拖动时立即刷新一帧；正常连续播放由 CVDisplayLink 匀速推进。
-  if (hardSnapped && _visible && !self.hidden && _payload && _payload->count > 0) {
-    [self renderFrame];
+  CFTimeInterval hostNow = [self parentHostTime];
+  int hardSnapped = nagare_danmaku_clock_update_time_pos(&_clock, seconds, hostNow);
+  if (hardSnapped) {
+    // 首次同步、Seek 硬对齐、或暂停/缓冲/拖动：重建当前窗口内图层动画到精确位置。
+    [self recycleAllActiveLayers];
+    [self resetContainerTimingAtHost:hostNow rate:[self shouldAnimate] ? (float)danmakuClockRate(&_clock) : 0.0f];
+    [self updatePlaybackRunState];
+    if (_visible && !self.hidden && _payload && _payload->count > 0) {
+      [self syncActiveLayers];
+    }
+  } else {
+    // 正常播放中若有温和锁相微调（±5%），直接平滑同步容器 speed，零重排零跳动。
+    [self syncContainerRateAtHost:hostNow];
   }
 }
 
 - (void)updatePaused:(BOOL)paused {
-  nagare_danmaku_clock_set_paused(&_clock, paused ? 1 : 0, CACurrentMediaTime());
-  [self updateDisplayLinkState];
+  nagare_danmaku_clock_set_paused(&_clock, paused ? 1 : 0, [self parentHostTime]);
+  [self updatePlaybackRunState];
 }
 
 - (void)updateSpeed:(double)speed {
-  nagare_danmaku_clock_set_speed(&_clock, speed, CACurrentMediaTime());
+  CFTimeInterval hostNow = [self parentHostTime];
+  nagare_danmaku_clock_set_speed(&_clock, speed, hostNow);
+  [self syncContainerRateAtHost:hostNow];
 }
 
 - (void)updateSeeking:(BOOL)seeking {
   BOOL wasSeeking = _clock.seeking != 0;
-  nagare_danmaku_clock_set_seeking(&_clock, seeking ? 1 : 0, CACurrentMediaTime());
-  [self updateDisplayLinkState];
+  nagare_danmaku_clock_set_seeking(&_clock, seeking ? 1 : 0, [self parentHostTime]);
+  [self updatePlaybackRunState];
   if (wasSeeking && !seeking && _visible && !self.hidden && _payload && _payload->count > 0) {
-    [self renderFrame];
+    [self recycleAllActiveLayers];
+    [self syncActiveLayers];
   }
 }
 
 - (void)updatePausedForCache:(BOOL)pausedForCache {
-  nagare_danmaku_clock_set_paused_for_cache(&_clock, pausedForCache ? 1 : 0, CACurrentMediaTime());
-  [self updateDisplayLinkState];
+  nagare_danmaku_clock_set_paused_for_cache(&_clock, pausedForCache ? 1 : 0, [self parentHostTime]);
+  [self updatePlaybackRunState];
 }
 
 - (void)handleScreenChange {
-  [self syncDisplayLinkToWindowScreen];
   [self handleBackingPropertiesChange];
 }
 
@@ -1489,18 +1554,19 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   if (fabs(scale - _lastBackingScale) > 0.01) {
     _lastBackingScale = scale;
     self.layer.contentsScale = scale;
+    _animContainer.contentsScale = scale;
     // 屏幕 DPI 变化（1x <-> 2x）：清空整份 256 项 CGImage LRU 缓存，确保文字按新物理缩放清晰重绘。
     [self flushGlyphCacheAndActiveLayers];
     if (_visible && !self.hidden && _payload && _payload->count > 0) {
-      [self renderFrame];
+      [self syncActiveLayers];
     }
   }
 }
 
 - (void)handleOcclusionChange {
-  [self updateDisplayLinkState];
-  if ([self shouldRunDisplayLink]) {
-    [self renderFrame];
+  [self updatePlaybackRunState];
+  if ([self shouldAnimate]) {
+    [self syncActiveLayers];
   }
 }
 
