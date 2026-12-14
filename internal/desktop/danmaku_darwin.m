@@ -16,6 +16,7 @@
 #import <CoreText/CoreText.h>
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -33,6 +34,175 @@ int nagare_danmaku_fence_accept(nagare_danmaku_fence *fence, uint64_t generation
   if (generation <= fence->applied_gen) return 0;
   fence->applied_gen = generation;
   return 1;
+}
+
+// ── 单调平滑播放时钟（PLL + 死区，消除 24Hz time-pos 锯齿回跳）──
+
+static const double kClockDeadbandSec = 0.045;  // 覆盖完整 23.976fps 帧周期（41.7ms）与轻微派发延迟
+static const double kClockHardSnapSec = 0.250;  // 超过 250ms 视为 Seek / 章节跳转 / 严重卡顿，立即硬对齐
+static const double kClockPullGain = 0.5;       // 45~250ms 温和锁相增益
+static const double kClockMinRateAdj = 0.95;    // 柔和追齐速率下限（-5%）
+static const double kClockMaxRateAdj = 1.05;    // 柔和追齐速率上限（+5%）
+static const double kClockMaxStepSec = 0.25;    // 防休眠唤醒瞬跳
+
+static double danmakuClockRate(const nagare_danmaku_clock *clk) {
+  if (!clk || clk->paused || clk->paused_for_cache || clk->seeking || clk->speed <= 0) return 0.0;
+  double adj = (isfinite(clk->rate_adjust) && clk->rate_adjust > 0) ? clk->rate_adjust : 1.0;
+  return clk->speed * adj;
+}
+
+// 计算给定宿主机时刻（允许略早于上次未来 VSync 扫描时刻 anchor_host）对应的预测媒体时间，用于无偏差计算 drift。
+static double danmakuClockEval(const nagare_danmaku_clock *clk, double host_time) {
+  if (!clk || !clk->has_time) return 0.0;
+  double rate = danmakuClockRate(clk);
+  if (rate <= 0 || !isfinite(host_time)) return clk->media_time;
+  double dt = host_time - clk->anchor_host;
+  if (dt > kClockMaxStepSec) dt = kClockMaxStepSec;
+  if (dt < -kClockMaxStepSec) dt = -kClockMaxStepSec;
+  return clk->media_time + dt * rate;
+}
+
+static void danmakuClockSnapshotAt(nagare_danmaku_clock *clk, double snap_host) {
+  if (!clk || !clk->has_time || !isfinite(snap_host)) return;
+  if (clk->last_sample_host > snap_host) {
+    snap_host = clk->last_sample_host;
+  }
+  clk->media_time = danmakuClockEval(clk, snap_host);
+  clk->anchor_host = snap_host;
+  clk->last_sample_host = snap_host;
+}
+
+void nagare_danmaku_clock_reset(nagare_danmaku_clock *clk) {
+  if (!clk) return;
+  memset(clk, 0, sizeof(*clk));
+  clk->speed = 1.0;
+  clk->rate_adjust = 1.0;
+}
+
+void nagare_danmaku_clock_on_start_file(nagare_danmaku_clock *clk, double now_host) {
+  if (!clk) return;
+  clk->has_time = 0;
+  clk->media_time = 0.0;
+  clk->anchor_host = isfinite(now_host) ? now_host : 0.0;
+  clk->last_sample_host = clk->anchor_host;
+  clk->rate_adjust = 1.0;
+}
+
+double nagare_danmaku_clock_sample(nagare_danmaku_clock *clk, double sample_host) {
+  if (!clk || !clk->has_time) return 0.0;
+  double rate = danmakuClockRate(clk);
+  if (rate <= 0) {
+    return clk->media_time;
+  }
+  if (!isfinite(sample_host)) {
+    return clk->media_time;
+  }
+  if (clk->last_sample_host > 0 && sample_host < clk->last_sample_host) {
+    sample_host = clk->last_sample_host;
+  }
+  double step = sample_host - clk->anchor_host;
+  if (step > 0) {
+    if (step > kClockMaxStepSec) step = kClockMaxStepSec;
+    clk->media_time += step * rate;
+    clk->anchor_host = sample_host;
+  }
+  clk->last_sample_host = sample_host;
+  return clk->media_time;
+}
+
+int nagare_danmaku_clock_update_time_pos(nagare_danmaku_clock *clk, double mpv_seconds, double now_host) {
+  if (!clk || !isfinite(mpv_seconds) || !isfinite(now_host)) return 0;
+  if (!clk->has_time || clk->paused || clk->paused_for_cache || clk->seeking || clk->speed <= 0) {
+    clk->has_time = 1;
+    clk->media_time = mpv_seconds;
+    clk->anchor_host = now_host;
+    clk->last_sample_host = now_host;
+    clk->rate_adjust = 1.0;
+    return 1;
+  }
+
+  double predicted = danmakuClockEval(clk, now_host);
+  double drift = mpv_seconds - predicted;
+  if (fabs(drift) >= kClockHardSnapSec) {
+    clk->media_time = mpv_seconds;
+    clk->anchor_host = now_host;
+    clk->last_sample_host = now_host;
+    clk->rate_adjust = 1.0;
+    return 1;
+  }
+
+  double next_adj = 1.0;
+  if (fabs(drift) > kClockDeadbandSec) {
+    next_adj = 1.0 + drift * kClockPullGain;
+    if (next_adj < kClockMinRateAdj) next_adj = kClockMinRateAdj;
+    if (next_adj > kClockMaxRateAdj) next_adj = kClockMaxRateAdj;
+  }
+  if (fabs(next_adj - clk->rate_adjust) > 1e-6) {
+    // 在 max(now_host, last_sample_host) 处重锚，保证下一帧 VSync C0 连续无跳变。
+    danmakuClockSnapshotAt(clk, now_host);
+    clk->rate_adjust = next_adj;
+  }
+  return 0;
+}
+
+void nagare_danmaku_clock_set_paused(nagare_danmaku_clock *clk, int paused, double now_host) {
+  if (!clk || !isfinite(now_host)) return;
+  int next = paused ? 1 : 0;
+  if (clk->paused == next) return;
+  if (next) {
+    danmakuClockSnapshotAt(clk, now_host);
+  } else if (clk->has_time) {
+    clk->anchor_host = now_host;
+    clk->last_sample_host = now_host;
+    clk->rate_adjust = 1.0;
+  }
+  clk->paused = next;
+}
+
+void nagare_danmaku_clock_set_paused_for_cache(nagare_danmaku_clock *clk, int paused_for_cache, double now_host) {
+  if (!clk || !isfinite(now_host)) return;
+  int next = paused_for_cache ? 1 : 0;
+  if (clk->paused_for_cache == next) return;
+  if (next) {
+    danmakuClockSnapshotAt(clk, now_host);
+  } else if (clk->has_time) {
+    clk->anchor_host = now_host;
+    clk->last_sample_host = now_host;
+    clk->rate_adjust = 1.0;
+  }
+  clk->paused_for_cache = next;
+}
+
+void nagare_danmaku_clock_set_seeking(nagare_danmaku_clock *clk, int seeking, double now_host) {
+  if (!clk || !isfinite(now_host)) return;
+  int next = seeking ? 1 : 0;
+  if (clk->seeking == next) return;
+  if (next) {
+    danmakuClockSnapshotAt(clk, now_host);
+  } else if (clk->has_time) {
+    clk->anchor_host = now_host;
+    clk->last_sample_host = now_host;
+    clk->rate_adjust = 1.0;
+  }
+  clk->seeking = next;
+}
+
+void nagare_danmaku_clock_set_speed(nagare_danmaku_clock *clk, double speed, double now_host) {
+  if (!clk || !isfinite(speed) || speed <= 0 || !isfinite(now_host)) return;
+  if (fabs(clk->speed - speed) <= 1e-9) return;
+  danmakuClockSnapshotAt(clk, now_host);
+  clk->speed = speed;
+  clk->rate_adjust = 1.0;
+}
+
+static double nagareHostTimeToSeconds(uint64_t hostTime) {
+  static mach_timebase_info_data_t tb;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    mach_timebase_info(&tb);
+  });
+  if (tb.denom == 0) return CACurrentMediaTime();
+  return ((double)hostTime * (double)tb.numer / (double)tb.denom) * 1e-9;
 }
 
 void nagare_danmaku_prepare_prefix_max_end(const nagare_danmaku_event_meta *events, size_t count,
@@ -716,6 +886,7 @@ static NagareDanmakuPayload *parseDanmakuPayloadJSON(NSData *data) {
 @interface NagareDanmakuDLContext : NSObject {
  @public
   atomic_bool pending;
+  atomic_uint_fast64_t targetHostTime;
 }
 @property(nonatomic, weak) NagareDanmakuView *view;
 @end
@@ -755,13 +926,7 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   size_t _activeKeyCount;
   NSMutableArray<CALayer *> *_layerPool;
 
-  double _lastTimePos;
-  CFTimeInterval _lastClockAnchor;
-  BOOL _hasTimePos;
-  double _speed;
-  BOOL _paused;
-  BOOL _pausedForCache;
-  BOOL _seeking;
+  nagare_danmaku_clock _clock;
 
   BOOL _visible;
   CGFloat _lastBackingScale;
@@ -784,31 +949,33 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
 - (void)handleScreenChange;
 - (void)handleBackingPropertiesChange;
 - (void)handleOcclusionChange;
-- (void)onVSyncTick;
+- (void)onVSyncTickAtHostTime:(uint64_t)targetHostTime;
 @end
 
 // CVDisplayLink 硬件垂直同步线程回调：
 // 绝不调用 dispatch_sync（否则与主线程 CVDisplayLinkStop 死锁）；
-// 用 atomic_exchange 合并积压帧，仅 dispatch_async 到主线程。
+// 原子写入本次硬件扫描输出时间戳 outputTime->hostTime，用 atomic_exchange 合并积压帧后 dispatch_async 到主线程。
 static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeStamp *now,
                                             const CVTimeStamp *outputTime, CVOptionFlags flagsIn,
                                             CVOptionFlags *flagsOut, void *ctx) {
   (void)displayLink;
   (void)now;
-  (void)outputTime;
   (void)flagsIn;
   (void)flagsOut;
   NagareDanmakuDLContext *dlCtx = (__bridge NagareDanmakuDLContext *)ctx;
   if (!dlCtx) return kCVReturnSuccess;
+  uint64_t targetHost = (outputTime && (outputTime->flags & kCVTimeStampHostTimeValid)) ? outputTime->hostTime : 0;
+  atomic_store_explicit(&dlCtx->targetHostTime, targetHost, memory_order_relaxed);
   if (atomic_exchange_explicit(&dlCtx->pending, true, memory_order_acq_rel)) {
     return kCVReturnSuccess;
   }
   __weak NagareDanmakuView *weakView = dlCtx.view;
   dispatch_async(dispatch_get_main_queue(), ^{
+    uint64_t hostTicks = atomic_load_explicit(&dlCtx->targetHostTime, memory_order_relaxed);
     atomic_store_explicit(&dlCtx->pending, false, memory_order_release);
     NagareDanmakuView *strongView = weakView;
     if (strongView) {
-      [strongView onVSyncTick];
+      [strongView onVSyncTickAtHostTime:hostTicks];
     }
   });
   return kCVReturnSuccess;
@@ -824,7 +991,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     _activeMap = CFDictionaryCreateMutable(kCFAllocatorDefault, NAGARE_DANMAKU_MAX_ACTIVE, NULL,
                                            &kCFTypeDictionaryValueCallBacks);
     _layerPool = [NSMutableArray arrayWithCapacity:NAGARE_DANMAKU_MAX_ACTIVE];
-    _speed = 1.0;
+    nagare_danmaku_clock_reset(&_clock);
     _visible = YES;
     _lastBackingScale = 1.0;
     _lastCanvasScale = 0;
@@ -921,26 +1088,10 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   }
 }
 
-// ── 时钟插值 ──
+// ── 时钟插值（单调 PLL / 死区平滑）──
 
-- (double)currentPlaybackTime {
-  if (!_hasTimePos) return 0.0;
-  double t = _lastTimePos;
-  if (!_paused && !_pausedForCache && !_seeking && _speed > 0) {
-    CFTimeInterval dt = CACurrentMediaTime() - _lastClockAnchor;
-    if (dt > 0) {
-      if (dt > 1.0) dt = 1.0;  // 防休眠唤醒瞬跳
-      t += dt * _speed;
-    }
-  }
-  return t;
-}
-
-- (void)snapshotClockAnchor {
-  if (_hasTimePos) {
-    _lastTimePos = [self currentPlaybackTime];
-    _lastClockAnchor = CACurrentMediaTime();
-  }
+- (double)samplePlaybackTimeAtHost:(double)sampleHost {
+  return nagare_danmaku_clock_sample(&_clock, sampleHost);
 }
 
 // ── CVDisplayLink 生命周期管理 ──
@@ -948,7 +1099,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 - (BOOL)shouldRunDisplayLink {
   if (!_visible || self.hidden) return NO;
   if (!_payload || _payload->count == 0) return NO;
-  if (_paused || _pausedForCache || _seeking) return NO;
+  if (_clock.paused || _clock.paused_for_cache || _clock.seeking) return NO;
   NSWindow *win = self.window;
   if (!win || !win.isVisible || win.isMiniaturized) return NO;
   if ((win.occlusionState & NSWindowOcclusionStateVisible) == 0) return NO;
@@ -966,6 +1117,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   _dlContext = [[NagareDanmakuDLContext alloc] init];
   _dlContext.view = self;
   atomic_store_explicit(&_dlContext->pending, false, memory_order_relaxed);
+  atomic_store_explicit(&_dlContext->targetHostTime, 0, memory_order_relaxed);
   CVDisplayLinkSetOutputCallback(_displayLink, danmakuDisplayLinkCallback, (__bridge void *)_dlContext);
   [self syncDisplayLinkToWindowScreen];
 }
@@ -1065,16 +1217,21 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 
 // ── 核心渲染循环（主线程 VSync 驱动）──
 
-- (void)onVSyncTick {
+- (void)onVSyncTickAtHostTime:(uint64_t)targetHostTime {
   if (![self shouldRunDisplayLink]) {
     [self stopDisplayLink];
     return;
   }
-  [self renderFrame];
+  double sampleHost = targetHostTime > 0 ? nagareHostTimeToSeconds(targetHostTime) : CACurrentMediaTime();
+  [self renderFrameAtHost:sampleHost];
 }
 
 - (void)renderFrame {
-  if (!_visible || self.hidden || !_payload || _payload->count == 0 || !_hasTimePos) {
+  [self renderFrameAtHost:CACurrentMediaTime()];
+}
+
+- (void)renderFrameAtHost:(double)sampleHost {
+  if (!_visible || self.hidden || !_payload || _payload->count == 0 || !_clock.has_time) {
     [self recycleAllActiveLayers];
     return;
   }
@@ -1101,7 +1258,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     [self flushGlyphCacheAndActiveLayers];
   }
 
-  double t = [self currentPlaybackTime];
+  double t = [self samplePlaybackTimeAtHost:sampleHost];
   size_t newActive[NAGARE_DANMAKU_MAX_ACTIVE];
   size_t newCount = nagare_danmaku_select_active(_payload->metas, _payload->prefixMaxEnd, _payload->count, t,
                                                  NAGARE_DANMAKU_MAX_ACTIVE, newActive);
@@ -1211,9 +1368,14 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
       }
     }
 
-    CGFloat snappedX = round((CGFloat)left * backingScale) / backingScale;
-    CGFloat snappedY = round((CGFloat)top * backingScale) / backingScale;
-    CGPoint nextPos = CGPointMake(snappedX, snappedY);
+    // 纵坐标始终对齐物理像素行，避免水平笔画发虚；顶/底固定弹幕横坐标也对齐物理像素；
+    // 滚动弹幕横坐标保持平滑亚像素浮点推进，避免 1.0x 屏整数取整导致的 2-2-3 步进抖动。
+    CGFloat posX = (CGFloat)left;
+    if (ev->mode != NAGARE_DANMAKU_MODE_SCROLL) {
+      posX = round(posX * backingScale) / backingScale;
+    }
+    CGFloat posY = round((CGFloat)top * backingScale) / backingScale;
+    CGPoint nextPos = CGPointMake(posX, posY);
     if (!CGPointEqualToPoint(layer.position, nextPos)) {
       layer.position = nextPos;
     }
@@ -1262,32 +1424,18 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 - (void)resetSession {
   [self stopDisplayLink];
   _payload = nil;
-  _lastTimePos = 0;
-  _lastClockAnchor = 0;
-  _hasTimePos = NO;
-  _speed = 1.0;
-  _paused = NO;
-  _pausedForCache = NO;
-  _seeking = NO;
+  nagare_danmaku_clock_reset(&_clock);
   [self flushGlyphCacheAndActiveLayers];
 }
 
 - (void)sessionStarted {
-  _lastTimePos = 0;
-  _lastClockAnchor = CACurrentMediaTime();
-  _hasTimePos = NO;
-  _speed = 1.0;
-  _paused = NO;
-  _pausedForCache = NO;
-  _seeking = NO;
+  nagare_danmaku_clock_reset(&_clock);
   [self updateDisplayLinkState];
 }
 
 // 窗口内切集（MPV_EVENT_START_FILE）：复位时钟锚点，避免新集弹幕在首个 time-pos 到来前误按上集末尾时间戳渲染。
 - (void)onStartFile {
-  _lastTimePos = 0;
-  _lastClockAnchor = CACurrentMediaTime();
-  _hasTimePos = NO;
+  nagare_danmaku_clock_on_start_file(&_clock, CACurrentMediaTime());
   [self recycleAllActiveLayers];
   [self updateDisplayLinkState];
 }
@@ -1301,56 +1449,33 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 
 - (void)updateTimePos:(double)seconds {
   if (!isfinite(seconds)) return;
-  BOOL firstTimePos = !_hasTimePos;
-  _lastTimePos = seconds;
-  _lastClockAnchor = CACurrentMediaTime();
-  _hasTimePos = YES;
-  // 首个 time-pos 到达、或暂停/拖动时同步刷新一帧，保证起播/切集/拖进度条时弹幕即时对齐。
-  if (_visible && !self.hidden && _payload && _payload->count > 0 &&
-      (firstTimePos || _paused || _pausedForCache || _seeking)) {
+  int hardSnapped = nagare_danmaku_clock_update_time_pos(&_clock, seconds, CACurrentMediaTime());
+  // 首次同步、Seek 硬对齐、或暂停/缓冲/拖动时立即刷新一帧；正常连续播放由 CVDisplayLink 匀速推进。
+  if (hardSnapped && _visible && !self.hidden && _payload && _payload->count > 0) {
     [self renderFrame];
   }
 }
 
 - (void)updatePaused:(BOOL)paused {
-  if (_paused == paused) return;
-  if (paused) {
-    [self snapshotClockAnchor];
-  } else {
-    _lastClockAnchor = CACurrentMediaTime();
-  }
-  _paused = paused;
+  nagare_danmaku_clock_set_paused(&_clock, paused ? 1 : 0, CACurrentMediaTime());
   [self updateDisplayLinkState];
 }
 
 - (void)updateSpeed:(double)speed {
-  if (!isfinite(speed) || speed <= 0) return;
-  [self snapshotClockAnchor];
-  _speed = speed;
+  nagare_danmaku_clock_set_speed(&_clock, speed, CACurrentMediaTime());
 }
 
 - (void)updateSeeking:(BOOL)seeking {
-  if (_seeking == seeking) return;
-  if (seeking) {
-    [self snapshotClockAnchor];
-  } else {
-    _lastClockAnchor = CACurrentMediaTime();
-  }
-  _seeking = seeking;
+  BOOL wasSeeking = _clock.seeking != 0;
+  nagare_danmaku_clock_set_seeking(&_clock, seeking ? 1 : 0, CACurrentMediaTime());
   [self updateDisplayLinkState];
-  if (!seeking && _visible && !self.hidden && _payload && _payload->count > 0) {
+  if (wasSeeking && !seeking && _visible && !self.hidden && _payload && _payload->count > 0) {
     [self renderFrame];
   }
 }
 
 - (void)updatePausedForCache:(BOOL)pausedForCache {
-  if (_pausedForCache == pausedForCache) return;
-  if (pausedForCache) {
-    [self snapshotClockAnchor];
-  } else {
-    _lastClockAnchor = CACurrentMediaTime();
-  }
-  _pausedForCache = pausedForCache;
+  nagare_danmaku_clock_set_paused_for_cache(&_clock, pausedForCache ? 1 : 0, CACurrentMediaTime());
   [self updateDisplayLinkState];
 }
 

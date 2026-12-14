@@ -100,6 +100,32 @@ typedef struct {
 // 单调代次栅栏：仅当 generation > applied_gen 时接受并推进 applied_gen，返回 1；否则丢弃返回 0。
 int nagare_danmaku_fence_accept(nagare_danmaku_fence *fence, uint64_t generation);
 
+// 单调平滑播放时钟（纯 C 核心，供 60/120Hz VSync 渲染与回归测试共用）：
+// 吸收 mpv 23.976fps 离散 time-pos 的 ±45ms 量化/派发抖动，45~250ms 漂移以 ±5% 柔和锁相追齐，
+// 仅在首次同步、Seek（>=250ms）或暂停/缓冲/拖动时硬对齐，保证正常播放期间时间轴严格单调无回跳。
+typedef struct {
+  int has_time;
+  double media_time;
+  double anchor_host;
+  double last_sample_host;
+  double speed;
+  double rate_adjust;
+  int paused;
+  int paused_for_cache;
+  int seeking;
+} nagare_danmaku_clock;
+
+void nagare_danmaku_clock_reset(nagare_danmaku_clock *clk);
+void nagare_danmaku_clock_on_start_file(nagare_danmaku_clock *clk, double now_host);
+// 推进并采样给定宿主机时刻（如 CVDisplayLink outputTime）对应的平滑播放时间（秒）。
+double nagare_danmaku_clock_sample(nagare_danmaku_clock *clk, double sample_host);
+// 收到 mpv time-pos 通知；返回 1 表示触发了硬对齐（首次/Seek/暂停拖动），0 表示平滑跟踪。
+int nagare_danmaku_clock_update_time_pos(nagare_danmaku_clock *clk, double mpv_seconds, double now_host);
+void nagare_danmaku_clock_set_paused(nagare_danmaku_clock *clk, int paused, double now_host);
+void nagare_danmaku_clock_set_paused_for_cache(nagare_danmaku_clock *clk, int paused_for_cache, double now_host);
+void nagare_danmaku_clock_set_seeking(nagare_danmaku_clock *clk, int seeking, double now_host);
+void nagare_danmaku_clock_set_speed(nagare_danmaku_clock *clk, double speed, double now_host);
+
 // 预计算前缀最大结束时间（忽略 end <= start 或非有限值的非法事件），供 O(log N + K) 活跃窗口二分检索。
 void nagare_danmaku_prepare_prefix_max_end(const nagare_danmaku_event_meta *events, size_t count,
                                            double *out_prefix_max_end);

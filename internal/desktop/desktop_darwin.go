@@ -630,6 +630,48 @@ func (f *danmakuFence) accept(gen uint64) bool {
 	return C.nagare_danmaku_fence_accept(&f.raw, C.uint64_t(gen)) != 0
 }
 
+type danmakuClock struct {
+	raw C.nagare_danmaku_clock
+}
+
+func newDanmakuClock() *danmakuClock {
+	c := &danmakuClock{}
+	C.nagare_danmaku_clock_reset(&c.raw)
+	return c
+}
+
+func (c *danmakuClock) sample(hostSec float64) float64 {
+	return float64(C.nagare_danmaku_clock_sample(&c.raw, C.double(hostSec)))
+}
+
+func (c *danmakuClock) updateTimePos(mpvSec, hostSec float64) bool {
+	return C.nagare_danmaku_clock_update_time_pos(&c.raw, C.double(mpvSec), C.double(hostSec)) != 0
+}
+
+func (c *danmakuClock) setPaused(paused bool, hostSec float64) {
+	v := C.int(0)
+	if paused {
+		v = 1
+	}
+	C.nagare_danmaku_clock_set_paused(&c.raw, v, C.double(hostSec))
+}
+
+func (c *danmakuClock) setSeeking(seeking bool, hostSec float64) {
+	v := C.int(0)
+	if seeking {
+		v = 1
+	}
+	C.nagare_danmaku_clock_set_seeking(&c.raw, v, C.double(hostSec))
+}
+
+func (c *danmakuClock) setSpeed(speed, hostSec float64) {
+	C.nagare_danmaku_clock_set_speed(&c.raw, C.double(speed), C.double(hostSec))
+}
+
+func (c *danmakuClock) onStartFile(hostSec float64) {
+	C.nagare_danmaku_clock_on_start_file(&c.raw, C.double(hostSec))
+}
+
 type danmakuLRU struct {
 	raw   *C.nagare_danmaku_lru
 	stats *C.nagare_danmaku_lru_test_stats

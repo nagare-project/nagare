@@ -251,6 +251,62 @@ func TestDanmakuGenerationFence(t *testing.T) {
 	assert.True(t, fence.accept(6))
 }
 
+func TestDanmakuClockMonotonicUnder24HzJitter(t *testing.T) {
+	clk := newDanmakuClock()
+
+	// 首次 time-pos 硬对齐
+	require.True(t, clk.updateTimePos(10.0, 100.0))
+
+	// 模拟真实场景：60Hz CVDisplayLink（outputTime 提前 16.67ms），
+	// 同时 mpv 每 41.7ms 推一次带 18~32ms 滞后抖动的离散 time-pos。
+	// 旧实现每次 updateTimePos 硬回拉都会导致弹幕倒退抖动；新时钟必须严格单调且步长均匀。
+	const vsyncStep = 1.0 / 60.0
+	const mpvStep = 1.0 / 23.976
+	nextMpv := mpvStep
+	prevT := clk.sample(100.0 + vsyncStep)
+	for frame := 2; frame <= 180; frame++ {
+		nowHost := 100.0 + float64(frame-1)*vsyncStep
+		if nowHost-100.0 >= nextMpv {
+			// 模拟 mpv time-pos 比实时慢 22ms（在 ±45ms 死区内）
+			laggedMpv := 10.0 + (nowHost - 100.0) - 0.022
+			snapped := clk.updateTimePos(laggedMpv, nowHost)
+			assert.False(t, snapped, "24Hz frame-quantized jitter must not hard-snap")
+			nextMpv += mpvStep
+		}
+		outputHost := nowHost + vsyncStep
+		curT := clk.sample(outputHost)
+		dt := curT - prevT
+		assert.Greater(t, dt, 0.0, "frame %d moved backwards: prev=%.6f cur=%.6f", frame, prevT, curT)
+		assert.InDelta(t, vsyncStep, dt, 1e-4, "frame %d step jittered: dt=%.6f", frame, dt)
+		prevT = curT
+	}
+
+	// 温和锁相区（drift = +100ms，在 45ms..250ms 之间）：不硬跳、以 <=+5% 柔和追齐且保持 C0 连续。
+	pullStartHost := 103.0
+	tBefore := clk.sample(pullStartHost + vsyncStep)
+	assert.False(t, clk.updateTimePos(tBefore-vsyncStep+0.10, pullStartHost))
+	tNext := clk.sample(pullStartHost + 2*vsyncStep)
+	assert.Greater(t, tNext, tBefore)
+	assert.Less(t, tNext-tBefore, vsyncStep*1.055)
+
+	// 真实 Seek（跳 +3.5s >= 250ms）：立即硬对齐。
+	assert.True(t, clk.updateTimePos(20.0, 104.0))
+	assert.InDelta(t, 20.0+vsyncStep, clk.sample(104.0+vsyncStep), 1e-5)
+
+	// 暂停冻结、倍速切换 C0 连续、start-file 复位。
+	clk.setPaused(true, 105.0)
+	frozen := clk.sample(105.0)
+	assert.Equal(t, frozen, clk.sample(107.0))
+	clk.setPaused(false, 107.0)
+	clk.setSpeed(2.0, 107.5)
+	tSpeed0 := clk.sample(107.5)
+	tSpeed1 := clk.sample(107.5 + vsyncStep)
+	assert.InDelta(t, 2.0*vsyncStep, tSpeed1-tSpeed0, 1e-5)
+
+	clk.onStartFile(108.0)
+	assert.Equal(t, 0.0, clk.sample(108.5))
+}
+
 func TestDanmakuJSONParsingAndInvalidJSONSafety(t *testing.T) {
 	// 合法 RenderPayload v1（由 internal/danmaku.BuildRenderPayload 生成）
 	payload, _ := danmaku.BuildRenderPayload([]danmaku.Comment{
