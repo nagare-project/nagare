@@ -13,7 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Deserializes the repository's real Go API golden fixtures (`testdata/api/*.json`)
+ * Deserializes the repository's real Go API golden fixtures under `testdata/api/`
  * using strict unknown-key rejection so Kotlin DTOs stay lockstep with the Go backend.
  */
 class ApiGoldenContractTest {
