@@ -1258,4 +1258,75 @@ describe('LibraryPage（整页冒烟）', () => {
       vi.useRealTimers()
     }
   })
+
+  it('播放结束后自动刷新媒体库并更新「继续观看」', async () => {
+    vi.useFakeTimers()
+    try {
+      let libraryFetchCount = 0
+      let currentPlayer: PlayerStatus = {
+        playing: true,
+        fileId: 'file-1',
+        title: '葬送的芙莉莲',
+        position: 300,
+        duration: 1420,
+        paused: false,
+        danmaku: { state: 'ok', count: 100 },
+      }
+      let currentLibrary: LibraryData = structuredClone(LIBRARY)
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const path = new URL(url, 'http://127.0.0.1:8591').pathname
+        if (path === '/api/library') libraryFetchCount += 1
+        const payload: Record<string, unknown> = {
+          '/api/library': currentLibrary,
+          '/api/settings': SETTINGS,
+          '/api/player/status': currentPlayer,
+          '/api/downloads': { dir: '/Users/you/Downloads/nagare', downloads: [] },
+          '/api/update': UPDATE,
+        }
+        const data = path.startsWith('/api/anime/') ? { known: true, offset: 0 } : payload[path]
+        if (data === undefined) {
+          return new Response(JSON.stringify({ success: false, data: null, error: `未打桩的路径 ${path}` }), { status: 404, headers: { 'Content-Type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ success: true, data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { container, unmount } = await mount(<RouterProvider router={router} />)
+      await settle()
+      expect(queryByRole(container, 'region', { name: '继续观看' })).toBeNull()
+      const countBeforeEnd = libraryFetchCount
+
+      // 模拟播放结束：后端已落盘进度并把该集放进 continueWatching
+      currentPlayer = { playing: false }
+      currentLibrary = {
+        ...structuredClone(LIBRARY),
+        continueWatching: [
+          {
+            fileId: 'file-1',
+            title: '葬送的芙莉莲',
+            episodeTitle: '第1话 冒险的终点',
+            episode: 1,
+            episodeCount: 2,
+            positionSec: 420,
+            durationSec: 1420,
+            updatedAt: 1_788_000_000_000,
+          },
+        ],
+      }
+
+      // 推进播放状态轮询一拍：检测到 playing 从 true 变 false，自动重新拉取 /api/library
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100)
+      })
+      await settle()
+
+      expect(libraryFetchCount).toBeGreaterThan(countBeforeEnd)
+      expect(getByRole(container, 'region', { name: '继续观看' })).toBeDefined()
+      expect(getByText(container, /第 01 集 · 第1话 冒险的终点/)).toBeDefined()
+      await unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

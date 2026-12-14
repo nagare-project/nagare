@@ -23,6 +23,9 @@ local tracks = require 'tracks'
 local seekbar = require 'seekbar'
 local upnext = require 'upnext'
 local embed = require 'embed'
+local danmaku = require 'danmaku'
+
+danmaku.set_on_open(menu.close)
 
 local S, T, FONT, MONO = core.S, core.T, core.FONT, core.MONO
 local send, toast, request_render, scale = core.send, core.toast, core.request_render, core.scale
@@ -56,7 +59,7 @@ end
 
 local function ui_visible()
 	-- 「下一集」卡片在的时候控制条也留着：卡片贴在进度条上方，往回拖进度条就是取消
-	if menu.is_open() or S.drag or upnext.visible() then
+	if menu.is_open() or danmaku.is_open() or S.drag or upnext.visible() then
 		return true
 	end
 	if S.pause then
@@ -185,6 +188,7 @@ local function context_items()
 end
 
 local function open_menu(items, x, y, place)
+	danmaku.close()
 	menu.open(items, x, y, { place = place, w = S.w, h = S.h, scale = scale(), font = FONT })
 	request_render()
 end
@@ -328,25 +332,64 @@ local function draw_right(c, cy, compact)
 	x = x - 46 * s
 	icon_button(c, "subtitles", x - half, cy, TOUCH * s, "subtitles", 22 * s, function() open_menu_above("subtitles", tracks.subtitle_items) end)
 	local left = x - TOUCH * s
-	x = x - 46 * s
-	if tracks.has_danmaku() then
-		local id = "danmaku"
-		local bx1, bx2 = x - TOUCH * s, x
-		if S.hover_id == id then
-			c:rect(bx1, cy - half, bx2, cy + half, { color = T.color.bg_fill_hover, radius = T.radius.sm * s })
-		end
-		-- 「弹」字开关：开着是实心按钮的底 + 白字（白字在 accent 上不到 4.5:1，用深一档的 accent_fill），
-		-- 关着是次要文字色的描边框 + 字
-		local px1, px2 = bx1 + 9 * s, bx2 - 9 * s
-		local on = tracks.danmaku_visible()
+	x = x - 48 * s
+	if tracks.has_danmaku() or S.danmaku ~= nil then
+		-- 极简分段胶囊 [弹 | 微调]：左半切换弹幕显隐（未匹配时直接打开选集/搜索），右半展开单卡浮层
+		local cap_h = 34 * s
+		local pad = 3 * s
+		local inner_h = cap_h - 2 * pad
+		local left_w = 36 * s
+		local gap = 2 * s
+		local right_w = 28 * s
+		local cap_w = pad + left_w + gap + right_w + pad
+		local cap_x2 = x
+		local cap_x1 = cap_x2 - cap_w
+		local cap_y1, cap_y2 = cy - cap_h / 2, cy + cap_h / 2
+		local iy1, iy2 = cy - inner_h / 2, cy + inner_h / 2
+
+		c:rect(cap_x1, cap_y1, cap_x2, cap_y2, {
+			color = T.color.glass_light,
+			radius = T.radius.full * s,
+			border = math.max(1, s),
+			border_color = T.color.glass_light_border,
+		})
+
+		-- 左半胶囊「弹」
+		local lx1, lx2 = cap_x1 + pad, cap_x1 + pad + left_w
+		local on = tracks.has_danmaku() and tracks.danmaku_visible()
 		if on then
-			c:rect(px1, cy - 11 * s, px2, cy + 11 * s, { color = T.color.accent_fill, radius = T.radius.sm * s })
-		else
-			c:stroke_rect(px1, cy - 11 * s, px2, cy + 11 * s, { width = 1.5 * s, color = T.color.text_secondary, radius = T.radius.sm * s })
+			c:rect(lx1, iy1, lx2, iy2, {
+				color = S.hover_id == "danmaku" and T.color.accent_fill_hover or T.color.accent_fill,
+				radius = T.radius.full * s,
+			})
+		elseif S.hover_id == "danmaku" then
+			c:rect(lx1, iy1, lx2, iy2, { color = T.color.glass_heavy, radius = T.radius.full * s })
 		end
-		c:text((px1 + px2) / 2, cy, "弹", style("label", { align = 5, color = on and T.color.text or T.color.text_secondary }))
-		add_element(id, bx1, cy - half, bx2, cy + half, tracks.toggle_danmaku)
-		left = bx1
+		local text_c = on and T.color.text or (S.hover_id == "danmaku" and T.color.text or T.color.text_secondary)
+		c:text((lx1 + lx2) / 2, cy, "弹", style("label", { align = 5, color = text_c }))
+
+		-- 右半圆形「微调」
+		local rx1, rx2 = lx2 + gap, lx2 + gap + right_w
+		local panel_active = danmaku.is_open() or S.hover_id == "danmaku_panel"
+		if panel_active then
+			c:rect(rx1, iy1, rx2, iy2, { color = T.color.glass_heavy, radius = T.radius.full * s })
+		end
+		local rcx = (rx1 + rx2) / 2
+		c:icon("sliders", rcx - 8 * s, cy - 8 * s, 16 * s, panel_active and T.color.text or T.color.text_secondary)
+
+		local mid_x = (lx2 + rx1) / 2
+		add_element("danmaku", cap_x1, cy - half, mid_x, cy + half, function()
+			if tracks.has_danmaku() then
+				tracks.toggle_danmaku()
+			else
+				local eps = S.danmaku and S.danmaku.episodes
+				danmaku.open((type(eps) == "table" and #eps > 0) and "source" or "search")
+			end
+		end)
+		add_element("danmaku_panel", mid_x, cy - half, cap_x2, cy + half, function()
+			danmaku.toggle()
+		end)
+		left = cap_x1
 	end
 	return left
 end
@@ -425,7 +468,15 @@ end
 -- 只在鼠标落在按钮、进度条上（或菜单开着、正在拖）时接管左键；其余时候左键交还 mpv，
 -- 拖动窗口与双击全屏才照常可用。「下一集」卡片显示时接管 Esc（取消）与 Enter（立即播放 / 重试），
 -- 菜单开着时让给菜单。嵌进 nagare 窗口时，菜单与卡片都不要 Esc 的时候由界面接管 Esc（见 embedded_esc）。
-local bound = { mouse = false, menu = false, upnext_esc = false, upnext_enter = false, embedded_esc = false }
+local bound = {
+	mouse = false,
+	menu = false,
+	danmaku_keys = false,
+	danmaku_input = false,
+	upnext_esc = false,
+	upnext_enter = false,
+	embedded_esc = false,
+}
 
 local function set_section(key, section, on)
 	if bound[key] == on then
@@ -440,14 +491,18 @@ local function set_section(key, section, on)
 end
 
 local function update_bindings()
-	local over = S.shown and S.hover and element_at(S.mx, S.my) ~= nil
-	local capture = menu.is_open() or S.drag ~= nil or over
+	local dm_open = danmaku.is_open()
+	local dm_input = danmaku.is_text_input_active()
+	local over = S.shown and S.hover and (element_at(S.mx, S.my) ~= nil or (dm_open and danmaku.contains(S.mx, S.my)))
+	local capture = menu.is_open() or dm_open or S.drag ~= nil or over
 	set_section("mouse", "nagare-mouse", capture)
 	set_section("menu", "nagare-menu-keys", menu.is_open())
-	local card_keys = upnext.visible() and not menu.is_open()
+	set_section("danmaku_keys", "nagare-danmaku-keys", dm_open and not menu.is_open() and not dm_input)
+	set_section("danmaku_input", "nagare-danmaku-input", dm_open and not menu.is_open() and dm_input)
+	local card_keys = upnext.visible() and not menu.is_open() and not dm_open
 	set_section("upnext_esc", "nagare-upnext-esc", card_keys)
 	set_section("upnext_enter", "nagare-upnext-enter", card_keys and upnext.takes_enter())
-	set_section("embedded_esc", "nagare-embedded-esc", S.embedded and not menu.is_open() and not card_keys)
+	set_section("embedded_esc", "nagare-embedded-esc", S.embedded and not menu.is_open() and not dm_open and not card_keys)
 	-- 宿主据 capture 决定这一下按下是交给界面还是拖动窗口（mpv 自己的拖窗在宿主模式下不生效）
 	embed.publish(capture)
 end
@@ -470,6 +525,9 @@ local function render()
 	end
 	draw_toast(c, visible)
 	upnext.draw(c)
+	if danmaku.is_open() then
+		danmaku.draw(c)
+	end
 	if menu.is_open() then
 		menu.render(c)
 	end
@@ -501,9 +559,22 @@ local function on_mouse_down()
 	if menu.is_open() then
 		return -- 菜单在松开时处理
 	end
+	if danmaku.is_open() then
+		if danmaku.mouse_down(S.mx, S.my) then
+			S.drag = "danmaku"
+			request_render()
+			return
+		end
+	end
 	local e = element_at(S.mx, S.my)
 	if not e then
 		return
+	end
+	if danmaku.is_open() and not danmaku.contains(S.mx, S.my) then
+		if e.id ~= "danmaku_panel" and e.id ~= "danmaku" and e.id ~= "subtitles"
+			and e.id ~= "anime4k" and e.id ~= "speed" and e.id ~= "more" then
+			danmaku.close()
+		end
 	end
 	S.pressed = e.id
 	if e.id == "seek" then
@@ -529,6 +600,13 @@ local function on_mouse_up()
 		request_render()
 		return
 	end
+	if S.drag == "danmaku" then
+		danmaku.mouse_up(S.mx, S.my)
+		S.drag = nil
+		S.pressed = nil
+		request_render()
+		return
+	end
 	if S.drag == "seek" then
 		seekbar.drag(true)
 	end
@@ -538,11 +616,20 @@ local function on_mouse_up()
 	local pressed = S.pressed
 	S.pressed = nil
 	local e = element_at(S.mx, S.my)
+	if danmaku.is_open() and not danmaku.contains(S.mx, S.my) and not e then
+		danmaku.close()
+		request_render()
+		return
+	end
 	-- 有的输入只发一个「按下即松开」的事件（模拟点击、部分触控板轻点）：没有按下的记录时，
 	-- 按光标下的元素算一次点击
 	if not was_drag and not pressed and e then
 		pressed = e.id
-		if e.id == "seek" then
+		if danmaku.is_slider(e.id) then
+			danmaku.tap_slider(e.id, S.mx)
+			request_render()
+			return
+		elseif e.id == "seek" then
 			local t = seekbar.time_at(S.mx)
 			if t then
 				mp.commandv("seek", t, "absolute+exact")
@@ -579,6 +666,33 @@ mp.set_key_bindings({
 	{ "kp_enter", menu_key("enter") },
 }, "nagare-menu-keys", "force")
 
+-- 弹幕浮层打开时的按键：Esc 关闭，滚轮滚动列表（同时拦截 mpv 默认滚轮调音量）
+mp.set_key_bindings({
+	{ "esc", function() danmaku.key("esc") end },
+	{ "wheel_up", function() danmaku.scroll(-1) end },
+	{ "wheel_down", function() danmaku.scroll(1) end },
+}, "nagare-danmaku-keys", "force")
+
+-- 无原生输入弹窗与 mp.input 时的内联搜索键捕获（仅回车发送搜索）
+local danmaku_input_bindings = {
+	{ "esc", function() danmaku.input_cancel() end },
+	{ "enter", function() danmaku.input_submit() end },
+	{ "kp_enter", function() danmaku.input_submit() end },
+	{ "bs", function() danmaku.input_backspace() end },
+	{ "space", function() danmaku.input_char(" ") end },
+	{ "wheel_up", function() danmaku.scroll(-1) end },
+	{ "wheel_down", function() danmaku.scroll(1) end },
+}
+for code = 33, 126 do
+	local ch = string.char(code)
+	local key = ch == "#" and "SHARP" or ch
+	danmaku_input_bindings[#danmaku_input_bindings + 1] = {
+		key,
+		function() danmaku.input_char(ch) end,
+	}
+end
+mp.set_key_bindings(danmaku_input_bindings, "nagare-danmaku-input", "force")
+
 -- 卡片的 Esc 与 Enter 分开两区：准备中只有「取消」，Enter 照旧是全屏（倒计时与出错时 Enter 归卡片）
 mp.set_key_bindings({
 	{ "esc", function() upnext.key("esc") end },
@@ -610,7 +724,9 @@ mp.observe_property("mouse-pos", "native", function(_, pos)
 	if menu.is_open() then
 		menu.mouse_move(S.mx, S.my)
 	end
-	if S.drag == "seek" then
+	if S.drag == "danmaku" then
+		danmaku.mouse_move(S.mx, S.my)
+	elseif S.drag == "seek" then
 		seekbar.drag(false)
 	elseif S.drag == "volume" then
 		drag_volume()
@@ -774,10 +890,17 @@ local function apply_state(json)
 	if type(st.nav) == "table" then
 		S.nav = st.nav
 	end
+	if type(st.danmaku) == "table" then
+		S.danmaku = st.danmaku
+		danmaku.on_state_update()
+	end
 	request_render()
 end
 
 mp.register_script_message("state", apply_state)
+mp.register_script_message("danmaku-view", function(v)
+	danmaku.open(v)
+end)
 mp.register_script_message("toast", function(text, sub)
 	if text and text ~= "" then
 		toast(text, (sub and sub ~= "") and sub or nil)
@@ -790,6 +913,7 @@ mp.register_event("start-file", function()
 	S.seeking = false
 	clear_seek_buffering()
 	upnext.clear()
+	danmaku.reset_session()
 end)
 mp.register_event("end-file", function()
 	S.seeking = false

@@ -55,6 +55,14 @@ type AnimegoClient interface {
 // Launcher 抽象 mpv.Launch，测试注入假实现。
 type Launcher func(ctx context.Context, opts mpv.LaunchOptions) (*mpv.Player, error)
 
+// DanmakuRenderer 是跨平台原生高帧率弹幕渲染接口（由桌面端/移动端宿主注入）。
+// 为 nil 时退回 mpv 外挂 ASS 字幕轨模式。实现必须并发安全。
+type DanmakuRenderer interface {
+	SetDanmaku(payload danmaku.RenderPayload)
+	SetVisible(visible bool)
+	Clear()
+}
+
 // Options 是 Manager 的全部依赖。
 type Options struct {
 	Store      *store.Store
@@ -99,6 +107,43 @@ type Options struct {
 	// 可为 nil：窗口里不切集，播完即关窗，与没有这个功能时完全一样（不设 keep-open，
 	// 界面状态里的 nav 恒为两个 false）。
 	Navigator Navigator
+	// DanmakuSpotlight 在支持原生浮层的桌面窗口里打开 Spotlight 风格毛玻璃弹幕选番卡片
+	// （如 macOS，完整支持中文 IME 与内联选集网格）。为 nil 时界面回落到播放器内置搜索视图。
+	DanmakuSpotlight func(ctx context.Context, req DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool)
+	// DanmakuRenderer 注入跨平台原生高帧率弹幕渲染层（如 macOS 原生叠层）。
+	// 为 nil 时使用 mpv 外挂 ASS 字幕轨模式（Linux/CLI/Windows 回退路径）。
+	DanmakuRenderer DanmakuRenderer
+}
+
+// DanmakuSpotlightAnime 是原生 Spotlight 选番浮层展示的候选番剧。
+type DanmakuSpotlightAnime struct {
+	Title         string
+	DandanAnimeID int64
+	BgmID         int
+	Episodes      int
+}
+
+// DanmakuSpotlightEpisode 是原生 Spotlight 选集网格的单集项。
+type DanmakuSpotlightEpisode struct {
+	ID    int64
+	Num   string
+	Title string
+}
+
+// DanmakuSpotlightRequest 描述一次原生 Spotlight 弹幕选番会话的初值与异步回调。
+type DanmakuSpotlightRequest struct {
+	InitialQuery     string
+	InitialResults   []DanmakuSpotlightAnime
+	CurrentEpisodeID int64
+	Search           func(ctx context.Context, keyword string) ([]DanmakuSpotlightAnime, error)
+	Episodes         func(ctx context.Context, anime DanmakuSpotlightAnime) ([]DanmakuSpotlightEpisode, error)
+}
+
+// DanmakuSpotlightPick 是用户在原生 Spotlight 中最终选定的番剧与单集。
+type DanmakuSpotlightPick struct {
+	Anime     DanmakuSpotlightAnime
+	Episodes  []DanmakuSpotlightEpisode
+	EpisodeID int64
 }
 
 // DanmakuInfo 是弹幕链路的结果状态 —— 失败必须可见（CQ3：不静默）。
@@ -202,6 +247,22 @@ type Manager struct {
 	// kicked 数着 KickPendingSyncs 起的后台轮次：退出不等它们（随 retryLife 停下），只有测试要等。
 	retryQueued atomic.Bool
 	kicked      sync.WaitGroup
+
+	// dmRenderMu 串行化对原生 DanmakuRenderer 的全部调用并保护 session.dmEnded，
+	// 防止切集或停止播放后滞后的后台任务把旧弹幕写回渲染层。
+	// 锁序：sess.trackMu → dmRenderMu → sess.mu（严禁在持 m.mu 或 sess.mu 时加此锁）。
+	dmRenderMu sync.Mutex
+
+	// 弹幕剧集列表内存缓存（带容量上限，见 danmaku_ctrl.go）：
+	// dmMatchEpisodes 缓存 Match 返回的正片剧集（重播或同番换集时零网络立即可用）；
+	// dmFullEpisodes 缓存 DandanEpisodes 返回的全集（含 OVA/SP），一次载入整个应用存活期复用。
+	dmCacheMu       sync.Mutex
+	dmMatchEpisodes map[int][]uiDanmakuEpisode
+	dmMatchOrder    []int
+	dmMatchByKey    map[string][]uiDanmakuEpisode
+	dmMatchKeyOrder []string
+	dmFullEpisodes  map[string][]uiDanmakuEpisode
+	dmFullOrder     []string
 }
 
 // New 构造 Manager。
@@ -359,32 +420,76 @@ func (m *Manager) resolveDanmaku(sess *session) {
 	defer cancel()
 
 	binding, dan := m.ensureBinding(ctx, sess.src, sess.item)
+	eps, allLoaded := m.cachedEpisodesFor(binding, sess.item.FileID)
 	assPath := ""
+	var comments []danmaku.Comment
+	var hm []float64
+	hmWithDur := false
 	if dan.State == "ok" {
-		if count, err := m.writeDanmakuASS(ctx, sess.assTarget, binding.DandanEpisodeID); err != nil {
+		loaded, count, err := m.fetchAndPrepareDanmaku(ctx, sess, binding.DandanEpisodeID)
+		if err != nil {
 			dan = DanmakuInfo{State: "unavailable", Reason: err.Error()}
 		} else {
-			assPath, dan.Count = sess.assTarget, count
+			if !m.nativeDanmaku() {
+				assPath = sess.assTarget
+			}
+			dan.Count, comments = count, loaded
+			if count > 0 {
+				dur := 0.0
+				if sess.player != nil {
+					dur = sess.player.State().Duration
+				}
+				hm = danmaku.Heatmap(loaded, dur, danmakuHeatmapBuckets)
+				hmWithDur = dur > 0
+			}
 		}
 	}
-	sess.applyDanmaku(binding, pickTitle(binding, sess.item), assPath, dan)
+	if merged, shouldPersist := sess.applyDanmakuResolved(binding, pickTitle(binding, sess.item), assPath, dan, comments, hm, hmWithDur, eps, allLoaded); shouldPersist && sess.item.FileID != "" && m.opts.Store != nil {
+		m.saveBinding(sess.item.FileID, merged)
+	}
 	if binding.Episode > 0 {
 		m.warmEpisodeSpace(binding.AnilistID)
 	}
 }
 
-// writeDanmakuASS 拉取弹幕并写到 path（每会话唯一，避免并发解析互相覆盖），
-// 返回弹幕条数。
-func (m *Manager) writeDanmakuASS(ctx context.Context, path string, episodeID int64) (int, error) {
+func (m *Manager) nativeDanmaku() bool {
+	return m.opts.DanmakuRenderer != nil
+}
+
+func (m *Manager) playerConfig() store.PlayerConfig {
+	if m.opts.Store == nil {
+		return store.PlayerConfig{}
+	}
+	return m.opts.Store.PlayerConfig()
+}
+
+// fetchAndPrepareDanmaku 拉取弹幕并按运行模式准备数据：
+// 原生模式下仅在内存中完成排轨统计（零 ASS 落盘）；ASS 模式下带写锁原子写入 sess.assTarget。
+// 若用户已手动切换弹幕源，不再覆盖手动弹幕。
+func (m *Manager) fetchAndPrepareDanmaku(ctx context.Context, sess *session, episodeID int64) ([]danmaku.Comment, int, error) {
 	comments, err := m.opts.Client.Comments(ctx, episodeID)
 	if err != nil {
-		return 0, fmt.Errorf("拉取弹幕失败：%s", classifyAnimegoErr(err))
+		return nil, 0, fmt.Errorf("拉取弹幕失败：%s", classifyAnimegoErr(err))
 	}
-	stats, err := danmaku.WriteFile(path, comments, danmaku.Options{})
+	if sess.hasManualDanmaku() {
+		return nil, 0, nil
+	}
+	opts, _ := danmakuOptionsFromConfig(m.playerConfig())
+	if m.nativeDanmaku() {
+		_, stats := danmaku.Layout(comments, opts)
+		return comments, stats.Converted, nil
+	}
+	sess.assWriteMu.Lock()
+	if sess.hasManualDanmaku() {
+		sess.assWriteMu.Unlock()
+		return nil, 0, nil
+	}
+	stats, err := danmaku.WriteFile(sess.assTarget, comments, opts)
+	sess.assWriteMu.Unlock()
 	if err != nil {
-		return 0, fmt.Errorf("生成弹幕字幕失败：%w", err)
+		return nil, 0, fmt.Errorf("生成弹幕字幕失败：%w", err)
 	}
-	return stats.Converted, nil
+	return comments, stats.Converted, nil
 }
 
 // 起播失败时给用户的恢复办法。命令行 mpv 是「确认装好了」；桌面窗口里的 mpv 在进程里、随 nagare 一起，
@@ -454,6 +559,7 @@ func (m *Manager) takeAndStopCurrent() {
 	case <-pb.finished:
 	case <-time.After(5 * time.Second):
 		// 事件循环卡死属程序缺陷，不该拖死调用方；进度可能少一拍。
+		m.clearSessionDanmaku(pb.episode())
 	}
 }
 

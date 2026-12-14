@@ -135,6 +135,7 @@ local function drop_last_char(s)
 	end
 	return s:sub(1, i - 1)
 end
+M.drop_last_char = drop_last_char
 
 -- 按 max_w 折行，最多 max_lines 行：放不下的，最后一行以「…」结尾。
 -- 一整行都放不下的词（路径、网址）按字切开；文字里的换行照样换行。
@@ -226,6 +227,73 @@ local function rrect_path(x1, y1, x2, y2, r)
 	}, " ")
 end
 
+-- 多边形路径（至少 3 个点：{ {x, y}, ... }）
+local function polygon_path(pts)
+	if not pts or #pts < 3 then
+		return nil
+	end
+	local parts = {}
+	for i = 1, #pts do
+		local p = pts[i]
+		parts[#parts + 1] = (i == 1 and "m " or "l ") .. num(p[1]) .. " " .. num(p[2])
+	end
+	return table.concat(parts, " ")
+end
+M.polygon_path = polygon_path
+
+-- 平滑波浪面积路径：pts 按 x 单调递增 { {x, y}, ... }，底边落在 base_y。
+-- 使用单调三次贝塞尔（相邻段斜率夹紧），曲线平滑且不会向下穿过 base_y 或在峰谷处过冲。
+local function smooth_area_path(pts, base_y)
+	local n = pts and #pts or 0
+	if n < 2 then
+		return nil
+	end
+	local slopes = {}
+	for i = 1, n do
+		if i == 1 then
+			local dx = pts[2][1] - pts[1][1]
+			slopes[i] = dx > 0 and ((pts[2][2] - pts[1][2]) / dx) or 0
+		elseif i == n then
+			local dx = pts[n][1] - pts[n - 1][1]
+			slopes[i] = dx > 0 and ((pts[n][2] - pts[n - 1][2]) / dx) or 0
+		else
+			local dx1 = pts[i][1] - pts[i - 1][1]
+			local dx2 = pts[i + 1][1] - pts[i][1]
+			local m1 = dx1 > 0 and ((pts[i][2] - pts[i - 1][2]) / dx1) or 0
+			local m2 = dx2 > 0 and ((pts[i + 1][2] - pts[i][2]) / dx2) or 0
+			if m1 * m2 <= 0 then
+				slopes[i] = 0
+			else
+				slopes[i] = (m1 + m2) * 0.5
+			end
+		end
+	end
+	local parts = {
+		"m", num(pts[1][1]), num(base_y),
+		"l", num(pts[1][1]), num(pts[1][2]),
+	}
+	for i = 1, n - 1 do
+		local x1, y1 = pts[i][1], pts[i][2]
+		local x2, y2 = pts[i + 1][1], pts[i + 1][2]
+		local dx = x2 - x1
+		local lo, hi = math.min(y1, y2), math.min(base_y, math.max(y1, y2))
+		local cy1 = math.max(lo, math.min(hi, y1 + slopes[i] * dx / 3))
+		local cy2 = math.max(lo, math.min(hi, y2 - slopes[i + 1] * dx / 3))
+		parts[#parts + 1] = "b"
+		parts[#parts + 1] = num(x1 + dx / 3)
+		parts[#parts + 1] = num(cy1)
+		parts[#parts + 1] = num(x2 - dx / 3)
+		parts[#parts + 1] = num(cy2)
+		parts[#parts + 1] = num(x2)
+		parts[#parts + 1] = num(y2)
+	end
+	parts[#parts + 1] = "l"
+	parts[#parts + 1] = num(pts[n][1])
+	parts[#parts + 1] = num(base_y)
+	return table.concat(parts, " ")
+end
+M.smooth_area_path = smooth_area_path
+
 -- 环形扇区（角度制，0° 朝右、顺时针为正，与屏幕坐标一致）
 local function arc_path(cx, cy, ro, ri, a1, a2, steps)
 	steps = steps or 24
@@ -299,6 +367,13 @@ local icons = {
 	close = line_path(6, 6, 18, 18, 1.8) .. " " .. line_path(18, 6, 6, 18, 1.8),
 	-- 「返回」的左箭头：一整个折线形状（粗约 2.3），不用两段线叠出来
 	chevron_left = "m 14.6 4.6 l 16.2 6.2 l 10.4 12 l 16.2 17.8 l 14.6 19.4 l 7.2 12",
+	chevron_right = "m 9.4 4.6 l 7.8 6.2 l 13.6 12 l 7.8 17.8 l 9.4 19.4 l 16.8 12",
+	-- 微调滑块：两条横杠加左右交错的圆形把手
+	sliders = rrect_path(3, 7.1, 21, 8.9, 0.9) .. " " .. circle_path(9, 8, 2.8) .. " "
+		.. rrect_path(3, 15.1, 21, 16.9, 0.9) .. " " .. circle_path(15, 16, 2.8),
+	-- 放大镜：圆环 + 45° 手柄
+	search = arc_path(10.5, 10.5, 6.5, 4.7, 0, 360, 28) .. " "
+		.. line_path(15.0, 15.0, 20.2, 20.2, 2.0) .. " " .. circle_path(20.2, 20.2, 1.0),
 	check = line_path(5, 12.5, 9.8, 17.3, 2.2) .. " " .. line_path(8.3, 17.3, 19, 6.6, 2.2),
 	-- 快退 / 快进 10 秒：一圈缺个角的环 + 箭头，「10」另用文字画
 	back = arc_path(12, 12.5, 8.6, 7, -90, 180, 28) .. " m 12 1.9 l 12 6 l 8.6 4",
@@ -354,6 +429,22 @@ end
 function Canvas:shape(path, color, opacity)
 	local c, a = paint(color, opacity)
 	self:push(fill_tags(c, a) .. path .. "{\\p0}")
+end
+
+-- 多边形填充（pts 为屏幕坐标点列 { {x, y}, ... }）
+function Canvas:polygon(pts, color, opacity)
+	local path = polygon_path(pts)
+	if path then
+		self:shape(path, color, opacity)
+	end
+end
+
+-- 平滑波浪填充（pts 按 x 递增，底边落在 base_y）
+function Canvas:wave(pts, base_y, color, opacity)
+	local path = smooth_area_path(pts, base_y)
+	if path then
+		self:shape(path, color, opacity)
+	end
 end
 
 function Canvas:rect(x1, y1, x2, y2, o)

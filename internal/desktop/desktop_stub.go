@@ -21,6 +21,17 @@ func Ready() error { return errors.New("这个构建没有桌面窗口") }
 // InProcess 报告 mpv 是不是跑在 nagare 进程里（桩里没有窗口，无从谈起）。
 func InProcess() bool { return false }
 
+// SupportsDanmakuSpotlight 报告当前构建是否支持原生毛玻璃弹幕选番卡片（桩里永远为假）。
+func SupportsDanmakuSpotlight() bool { return false }
+
+// PickDanmakuSource 在桩里不可用。
+func PickDanmakuSource(context.Context, DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
+	return DanmakuSpotlightPick{}, false
+}
+
+// NativeDanmaku 返回当前构建的原生高帧率弹幕渲染层；桩构建返回 nil（回落 ASS 外挂字幕轨）。
+func NativeDanmaku() DanmakuRenderer { return nil }
+
 // Init 在桩里什么都不做。
 func Init(Options) {}
 

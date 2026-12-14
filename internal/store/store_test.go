@@ -57,7 +57,7 @@ func TestRoundTrip(t *testing.T) {
 	_, err := s.AddFolder("/tmp/a")
 	require.NoError(t, err)
 	require.NoError(t, s.SetHash("id1", "deadbeef"))
-	require.NoError(t, s.SetBinding("id1", Binding{AnilistID: 9, DandanEpisodeID: 184300007, Episode: 7, Title: "芙莉莲", MatchedAt: 1}))
+	require.NoError(t, s.SetBinding("id1", Binding{AnilistID: 9, DandanAnimeID: 18430, BgmID: 400602, DandanEpisodeID: 184300007, Episode: 7, Title: "芙莉莲", MatchedAt: 1}))
 	require.NoError(t, s.SetProgress("id1", Progress{PositionSec: 12.5, DurationSec: 1420, UpdatedAt: 2, Completed: false}))
 	require.NoError(t, s.SetAnimegoSession(AnimegoSession{Email: "a@b.c", AccessToken: "tok", RefreshCookie: "rc"}))
 
@@ -68,6 +68,8 @@ func TestRoundTrip(t *testing.T) {
 	assert.Equal(t, "deadbeef", re.Hash("id1"))
 	b, ok := re.Binding("id1")
 	require.True(t, ok)
+	assert.Equal(t, int64(18430), b.DandanAnimeID)
+	assert.Equal(t, 400602, b.BgmID)
 	assert.Equal(t, int64(184300007), b.DandanEpisodeID)
 	p, ok := re.Progress("id1")
 	require.True(t, ok)

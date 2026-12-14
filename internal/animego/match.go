@@ -49,6 +49,8 @@ type MatchResult struct {
 	// phase1 命中时只有 TitleNative/CoverImageURL，AnilistID 可能为 0 ——
 	// 调用方要接受「匹配到了但没有 anilistId」的局面（此时进度同步不可用）。
 	AnilistID     int
+	DandanAnimeID int64
+	BgmID         int
 	TitleChinese  string
 	TitleNative   string
 	TitleRomaji   string
@@ -72,6 +74,8 @@ type matchFile struct {
 // 全部字段 optional，多余字段忽略。
 type animeWire struct {
 	AnilistID     int    `json:"anilistId"`
+	DandanAnimeID int64  `json:"dandanAnimeId"`
+	BgmID         int    `json:"bgmId"`
 	TitleChinese  string `json:"titleChinese"`
 	TitleNative   string `json:"titleNative"`
 	TitleRomaji   string `json:"titleRomaji"`
@@ -160,6 +164,8 @@ func (c *Client) Match(ctx context.Context, in MatchInput) (MatchResult, error) 
 		Matched:       true,
 		Source:        wire.Source,
 		AnilistID:     merged.AnilistID,
+		DandanAnimeID: merged.DandanAnimeID,
+		BgmID:         merged.BgmID,
 		TitleChinese:  merged.TitleChinese,
 		TitleNative:   merged.TitleNative,
 		TitleRomaji:   merged.TitleRomaji,
@@ -180,6 +186,12 @@ func mergeAnime(site, fallback *animeWire) animeWire {
 		}
 		if out.AnilistID == 0 {
 			out.AnilistID = src.AnilistID
+		}
+		if out.DandanAnimeID == 0 {
+			out.DandanAnimeID = src.DandanAnimeID
+		}
+		if out.BgmID == 0 {
+			out.BgmID = src.BgmID
 		}
 		if out.TitleChinese == "" {
 			out.TitleChinese = src.TitleChinese

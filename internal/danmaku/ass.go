@@ -6,18 +6,19 @@ import (
 	"strings"
 )
 
-// 画布分辨率固定 1920×1080：所有坐标按此计算，libass 会随实际窗口等比缩放。
+// 画布分辨率固定 1920×1080：所有坐标按此计算，ASS 渲染与原生渲染层均按实际窗口缩放。
 const (
-	playResX = 1920
-	playResY = 1080
+	PlayResX = 1920
+	PlayResY = 1080
 )
 
 // colorWhite 是 dandanplay 的默认弹幕色，等于基础样式主色，无需行内覆写。
 const colorWhite = 0xFFFFFF
 
 // assHeader 是 Script Info、样式段与事件表头。
-// 基础样式 Danmaku：白色主色、黑色 1px 描边（Outline=1）、无阴影（Shadow=0）、
-// 不加粗（Bold=0），Alignment=7（左上锚点）——\move/\pos 坐标即文本框左上角，
+// Script Info 声明 YCbCr Matrix: None 以禁用 VSFilter 色彩空间换算，保证弹幕白字与描边颜色准确。
+// 基础样式 Danmaku：白色主色、黑色 1.8px 描边（Outline=1.8）、无阴影（Shadow=0）、
+// 中等字重加粗（Bold=-1，Medium weight），Alignment=7（左上锚点）——\move/\pos 坐标即文本框左上角，
 // 排轨换算最直接。个别弹幕的颜色/透明度用行内 override 叠加。
 const assHeader = `[Script Info]
 ; 由 nagare 从 dandanplay 弹幕生成，请勿手工编辑
@@ -26,10 +27,11 @@ PlayResX: %d
 PlayResY: %d
 WrapStyle: 2
 ScaledBorderAndShadow: yes
+YCbCr Matrix: None
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Danmaku,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,7,0,0,0,1
+Style: Danmaku,%s,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -37,7 +39,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 // writeHeader 写入 ASS 头。字体名与字号来自 Options（已填默认值）。
 func writeHeader(b *strings.Builder, o Options) {
-	fmt.Fprintf(b, assHeader, playResX, playResY, o.FontName, o.FontSize)
+	fmt.Fprintf(b, assHeader, PlayResX, PlayResY, o.FontName, o.FontSize)
 }
 
 // writeDialogue 把一条事件渲染成 Dialogue 行：
@@ -45,26 +47,26 @@ func writeHeader(b *strings.Builder, o Options) {
 //   - 顶部：{\an8\pos(960,y)}（\an8 覆盖行锚点为上中，y 是文本上缘）；
 //   - 底部：{\an2\pos(960,y)}（锚点改为下中，y 是文本下缘）；
 //   - 颜色非白追加 \c&HBBGGRR&（ASS 行内色是 BGR 序）；Opacity<1 追加 \alpha&HXX&。
-func writeDialogue(b *strings.Builder, ev event, o Options) {
+func writeDialogue(b *strings.Builder, ev Event, o Options) {
 	var tags strings.Builder
-	switch ev.mode {
-	case modeTop:
-		fmt.Fprintf(&tags, `\an8\pos(%d,%d)`, playResX/2, ev.y)
-	case modeBottom:
-		fmt.Fprintf(&tags, `\an2\pos(%d,%d)`, playResX/2, ev.y)
+	switch ev.Mode {
+	case ModeTop:
+		fmt.Fprintf(&tags, `\an8\pos(%d,%d)`, PlayResX/2, ev.Y)
+	case ModeBottom:
+		fmt.Fprintf(&tags, `\an2\pos(%d,%d)`, PlayResX/2, ev.Y)
 	default:
-		fmt.Fprintf(&tags, `\move(%d,%d,%d,%d)`, playResX, ev.y, -ev.width, ev.y)
+		fmt.Fprintf(&tags, `\move(%d,%d,%d,%d)`, PlayResX, ev.Y, -ev.Width, ev.Y)
 	}
-	if ev.color != colorWhite {
+	if ev.Color != colorWhite {
 		// dandanplay 颜色是十进制 RGB；ASS 写作 &HBBGGRR&，字节序要反过来。
 		fmt.Fprintf(&tags, `\c&H%02X%02X%02X&`,
-			ev.color&0xFF, (ev.color>>8)&0xFF, (ev.color>>16)&0xFF)
+			ev.Color&0xFF, (ev.Color>>8)&0xFF, (ev.Color>>16)&0xFF)
 	}
 	if a := alphaByte(o.Opacity); a > 0 {
 		fmt.Fprintf(&tags, `\alpha&H%02X&`, a)
 	}
 	fmt.Fprintf(b, "Dialogue: 0,%s,%s,Danmaku,,0,0,0,,{%s}%s\n",
-		formatTime(ev.start), formatTime(ev.end), tags.String(), ev.text)
+		formatTime(ev.Start), formatTime(ev.End), tags.String(), ev.Text)
 }
 
 // alphaByte 把不透明度换算成 ASS 的 alpha 字节：0x00 全不透明、0xFF 全透明。

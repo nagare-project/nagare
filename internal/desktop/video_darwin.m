@@ -275,7 +275,7 @@ static NSString *mouseButtonName(NSInteger button) {
   return YES;
 }
 - (BOOL)acceptsFirstResponder {
-  return YES;
+  return !gSpotlightActive;
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e {
   return YES;
@@ -327,12 +327,14 @@ static NSString *mouseButtonName(NSInteger button) {
 - (void)pokeCursor {
   [NSCursor setHiddenUntilMouseMoves:NO];
   [gCursorTimer invalidate];
+  if (gSpotlightActive) return;
   __weak NagareMPVView *weakSelf = self;
   gCursorTimer = [NSTimer scheduledTimerWithTimeInterval:kCursorHideAfter
                                                  repeats:NO
                                                    block:^(NSTimer *t) {
                                                      NagareMPVView *v = weakSelf;
-                                                     if (v && gPlaying && !v.hidden && v.window.isKeyWindow && [v pointerInside]) {
+                                                     if (v && gPlaying && !gSpotlightActive && !v.hidden &&
+                                                         v.window.isKeyWindow && [v pointerInside]) {
                                                        [NSCursor setHiddenUntilMouseMoves:YES];
                                                      }
                                                    }];
@@ -348,13 +350,16 @@ static NSString *mouseButtonName(NSInteger button) {
 }
 
 - (void)mouseEntered:(NSEvent *)e {
+  if (gSpotlightActive) return;
   nagareCommand(@[ @"keypress", @"MOUSE_ENTER" ]);
 }
 - (void)mouseExited:(NSEvent *)e {
+  if (gSpotlightActive) return;
   nagareCommand(@[ @"keypress", @"MOUSE_LEAVE" ]);
   [NSCursor setHiddenUntilMouseMoves:NO];
 }
 - (void)mouseMoved:(NSEvent *)e {
+  if (gSpotlightActive) return;
   [self sendPosition:e];
 }
 - (void)rightMouseDragged:(NSEvent *)e {
@@ -436,11 +441,12 @@ static NSString *mouseButtonName(NSInteger button) {
 // 「全部松开」必须写成 keyup ""：mpv 0.41 的 keyup 不带参数时键名是 NULL、直接解引用，整个 mpv
 // （进程内就是整个 nagare）段错误退出 —— 实测命令行 mpv 经 IPC 发 ["keyup"] 也一样崩。
 - (void)keyDown:(NSEvent *)e {
-  if (e.isARepeat) return;
+  if (gSpotlightActive || e.isARepeat) return;
   NSString *k = keyName(e);
   if (k) nagareCommand(@[ @"keydown", k ]);
 }
 - (void)keyUp:(NSEvent *)e {
+  if (gSpotlightActive) return;
   nagareCommand(@[ @"keyup", @"" ]);
 }
 

@@ -180,9 +180,12 @@ const (
 	// continueMinSec 是进入「继续观看」的最低已看时长。
 	// 点开三秒就退出的不算「在看」，那多半是点错了。
 	continueMinSec = 30
-	// continueDoneRatio 是「看到这个比例就算这一集结束了」。
+	// continueDoneRatio 是未标记看完的条目「看到这个比例就算这一集结束了」。
 	// 与 player 的完成判定分开：那边决定要不要回写账号，这里只决定要不要还挂在首页。
 	continueDoneRatio = 0.95
+	// continueRewatchMaxRatio 是已标记看完的条目重看上限（对齐 player.completionRatio=0.90）：
+	// 正常看完停在 90%+ 不算「重看到一半」，应顺延推出下一集；重看停在 30s~90% 则重新上榜。
+	continueRewatchMaxRatio = 0.90
 )
 
 type clusterEntry struct {
@@ -539,7 +542,87 @@ func (s *LibraryService) identifySnapshot() IdentifyStatus {
 	return status()
 }
 
-// continueWatching 组装「继续观看」：看过一点、又没看完的条目，按最近观看倒序。
+// isContinueInProgress 判断一条进度是否处于「看到一半」状态：
+//   - 未看完条目：位置在 [continueMinSec, continueDoneRatio) 内；
+//   - 已标记看完的条目（重看）：位置在 [continueMinSec, continueRewatchMaxRatio) 内。
+func isContinueInProgress(p store.Progress) bool {
+	if p.PositionSec < continueMinSec {
+		return false
+	}
+	if p.Completed {
+		return p.DurationSec > 0 && p.PositionSec/p.DurationSec < continueRewatchMaxRatio
+	}
+	return !(p.DurationSec > 0 && p.PositionSec/p.DurationSec >= continueDoneRatio)
+}
+
+// isContinueFinished 判断一条进度是否已看完（不含正重看到一半的条目）。
+func isContinueFinished(p store.Progress) bool {
+	if isContinueInProgress(p) {
+		return false
+	}
+	if p.Completed {
+		return true
+	}
+	return p.DurationSec > 0 && p.PositionSec/p.DurationSec >= continueDoneRatio
+}
+
+// pickNextEpisode 在同分组内为刚看完的集数寻找下一集未看完正片：
+// 跳过同集号任意副本已看完的集；同集号有多字幕组副本时优先同字幕组，否则按文件名稳定取第一条。
+func pickNextEpisode(items []library.Item, after library.Item, progress map[string]store.Progress) (library.Item, bool) {
+	if after.ParsedKind != "main" || after.Episode == nil {
+		return library.Item{}, false
+	}
+	finishedEps := map[int]bool{}
+	for _, it := range items {
+		if it.ParsedKind != "main" || it.Episode == nil {
+			continue
+		}
+		if p, ok := progress[it.FileID]; ok && isContinueFinished(p) {
+			finishedEps[*it.Episode] = true
+		}
+	}
+	var best library.Item
+	hasBest := false
+	for _, it := range items {
+		if it.ParsedKind != "main" || it.Episode == nil {
+			continue
+		}
+		ep := *it.Episode
+		if ep <= *after.Episode || finishedEps[ep] {
+			continue
+		}
+		if !hasBest {
+			best, hasBest = it, true
+			continue
+		}
+		bestEp := *best.Episode
+		if ep < bestEp {
+			best = it
+			continue
+		}
+		if ep == bestEp {
+			curSame := sameParsedGroup(after.ParsedGroup, it.ParsedGroup)
+			bestSame := sameParsedGroup(after.ParsedGroup, best.ParsedGroup)
+			if curSame != bestSame {
+				if curSame {
+					best = it
+				}
+				continue
+			}
+			if it.FileName < best.FileName {
+				best = it
+			}
+		}
+	}
+	return best, hasBest
+}
+
+func sameParsedGroup(a, b *string) bool {
+	return a != nil && b != nil && *a != "" && *a == *b
+}
+
+// continueWatching 组装「继续观看」：每个作品分组取最近一条有效播放记录，
+// 看到一半（含重看已看完集数）直接续播，刚看完则顺延推出同组下一集未看正片，按最近观看倒序。
 func (s *LibraryService) continueWatching(
 	clusters []clusterEntry,
 	prefix string,
@@ -547,64 +630,108 @@ func (s *LibraryService) continueWatching(
 	bindings map[string]store.Binding,
 	assocs map[string]store.Association,
 ) []ViewContinue {
-	// 集数取自所属簇：Binding 里没有总集数，而「第 5 集 / 共 13 集」
-	// 里的分母正是用户判断还剩多少的依据。
-	total := map[string]int{}
-	for _, ce := range clusters {
-		n := 0
-		for _, it := range ce.cluster.Items {
-			if it.ParsedKind == "main" {
-				n++
-			}
-		}
-		if n == 0 {
-			n = len(ce.cluster.Items)
-		}
-		for _, it := range ce.cluster.Items {
-			total[it.FileID] = n
-		}
-	}
-
 	out := []ViewContinue{}
 	for _, ce := range clusters {
+		epCount := 0
+		for _, it := range ce.cluster.Items {
+			if it.ParsedKind == "main" {
+				epCount++
+			}
+		}
+		if epCount == 0 {
+			epCount = len(ce.cluster.Items)
+		}
+
+		// 找出本分组最近一次有效播放（在看或已看完）；忽略未满 30s 的误点。
+		var latestItem library.Item
+		var latestProg store.Progress
+		hasLatest := false
 		for _, it := range ce.cluster.Items {
 			p, ok := progress[it.FileID]
-			if !ok || p.Completed || p.PositionSec < continueMinSec {
+			if !ok || (!isContinueInProgress(p) && !isContinueFinished(p)) {
 				continue
 			}
-			// 已经看到尾巴的不再挂在首页：即使 Completed 还没置位
-			//（用户在片尾手动退出，没触发 EOF），它对用户也已经"看完了"。
-			if p.DurationSec > 0 && p.PositionSec/p.DurationSec >= continueDoneRatio {
-				continue
+			if !hasLatest || p.UpdatedAt > latestProg.UpdatedAt ||
+				(p.UpdatedAt == latestProg.UpdatedAt && (episodeOrMax(it) > episodeOrMax(latestItem) ||
+					(episodeOrMax(it) == episodeOrMax(latestItem) && it.FileName < latestItem.FileName))) {
+				latestItem, latestProg, hasLatest = it, p, true
 			}
-			b := bindings[it.FileID]
-			// 手动认定的作品优先：自动匹配的标题、集标题与封面可能正是认错的那部
-			if a, ok := assocs[ce.cluster.ClusterKey]; ok && b.AnilistID != a.AnilistID {
-				b = store.Binding{}
-			}
-			title, cover := b.Title, artURL(prefix, it.FileID, b)
-			coverSource := b.CoverURL
-			if a, ok := assocs[ce.cluster.ClusterKey]; ok {
-				title = a.Title
-				cover = associatedCover(prefix, ce.cluster.ClusterKey, a, cover)
-				coverSource = associatedCoverSource(a, coverSource)
-			}
-			if title == "" {
-				title = clusterTitle(ce.cluster)
-			}
-			out = append(out, ViewContinue{
-				FileID:       it.FileID,
-				Title:        title,
-				EpisodeTitle: b.EpisodeTitle,
-				Episode:      it.Episode,
-				EpisodeCount: total[it.FileID],
-				Cover:        cover,
-				PositionSec:  p.PositionSec,
-				DurationSec:  p.DurationSec,
-				UpdatedAt:    p.UpdatedAt,
-				coverSource:  coverSource,
-			})
 		}
+		if !hasLatest {
+			continue
+		}
+
+		target := latestItem
+		posSec := latestProg.PositionSec
+		durSec := latestProg.DurationSec
+		updatedAt := latestProg.UpdatedAt
+		var fallbackItem *library.Item
+
+		if !isContinueInProgress(latestProg) {
+			next, ok := pickNextEpisode(ce.cluster.Items, latestItem, progress)
+			if !ok {
+				continue
+			}
+			target = next
+			prevCopy := latestItem
+			fallbackItem = &prevCopy
+			if np, ok := progress[next.FileID]; ok && isContinueInProgress(np) {
+				posSec, durSec = np.PositionSec, np.DurationSec
+				if np.UpdatedAt > updatedAt {
+					updatedAt = np.UpdatedAt
+				}
+			} else {
+				posSec, durSec = 0, 0
+			}
+		}
+
+		assoc, hasAssoc := assocs[ce.cluster.ClusterKey]
+		bindingFor := func(fileID string) store.Binding {
+			b := bindings[fileID]
+			// 手动认定的作品优先：自动匹配的标题、集标题与封面可能正是认错的那部
+			if hasAssoc && b.AnilistID != assoc.AnilistID {
+				return store.Binding{}
+			}
+			return b
+		}
+
+		b := bindingFor(target.FileID)
+		title := b.Title
+		cover := artURL(prefix, target.FileID, b)
+		coverSource := b.CoverURL
+
+		// 顺延推出的下一集尚未播放/匹配时，借用刚看完那一集（或组内任一匹配集）的作品标题与封面。
+		if fallbackItem != nil && (title == "" || cover == "") {
+			fb := bindingFor(fallbackItem.FileID)
+			if title == "" {
+				title = fb.Title
+			}
+			if cover == "" {
+				if u := artURL(prefix, fallbackItem.FileID, fb); u != "" {
+					cover, coverSource = u, fb.CoverURL
+				}
+			}
+		}
+		if hasAssoc {
+			title = assoc.Title
+			cover = associatedCover(prefix, ce.cluster.ClusterKey, assoc, cover)
+			coverSource = associatedCoverSource(assoc, coverSource)
+		}
+		if title == "" {
+			title = clusterTitle(ce.cluster)
+		}
+		out = append(out, ViewContinue{
+			FileID:       target.FileID,
+			Title:        title,
+			EpisodeTitle: b.EpisodeTitle,
+			Episode:      target.Episode,
+			EpisodeCount: epCount,
+			Cover:        cover,
+			PositionSec:  posSec,
+			DurationSec:  durSec,
+			UpdatedAt:    updatedAt,
+			coverSource:  coverSource,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
 	if len(out) > continueLimit {

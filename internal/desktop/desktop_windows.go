@@ -62,6 +62,17 @@ func Available() bool { return true }
 // InProcess 报告 mpv 是不是跑在 nagare 进程里：Windows 用的是外部 mpv.exe（要可执行文件，thumbfast 照常）。
 func InProcess() bool { return false }
 
+// SupportsDanmakuSpotlight 报告当前构建是否支持原生毛玻璃弹幕选番卡片：Windows 由播放器内的 mp.input / Lua 兜底。
+func SupportsDanmakuSpotlight() bool { return false }
+
+// PickDanmakuSource 在 Windows 上不弹出原生卡片，由调用方回退到播放器的选番视图。
+func PickDanmakuSource(context.Context, DanmakuSpotlightRequest) (DanmakuSpotlightPick, bool) {
+	return DanmakuSpotlightPick{}, false
+}
+
+// NativeDanmaku 返回当前构建的原生高帧率弹幕渲染层；Windows 在后续 DirectComposition PR 前返回 nil（回落 ASS）。
+func NativeDanmaku() DanmakuRenderer { return nil }
+
 // Init 记下界面地址与选项，不建窗口（窗口在消息循环起来后、第一次显示时才建）。
 func Init(o Options) {
 	ui.mu.Lock()

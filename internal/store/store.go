@@ -25,6 +25,8 @@ type Folder struct {
 // Binding 是某个文件（软 id）与 dandanplay/animego 的匹配结果。
 type Binding struct {
 	AnilistID       int    `json:"anilistId,omitempty"`
+	DandanAnimeID   int64  `json:"dandanAnimeId,omitempty"`
+	BgmID           int    `json:"bgmId,omitempty"`
 	DandanEpisodeID int64  `json:"dandanEpisodeId,omitempty"`
 	Episode         int    `json:"episode,omitempty"`
 	Title           string `json:"title,omitempty"`

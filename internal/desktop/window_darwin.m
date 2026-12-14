@@ -23,8 +23,10 @@
 mpv_handle *gMpv;
 NSWindow *gWin;
 NSView *gVideo;
+NSView *gDanmaku;
 BOOL gPlaying;
 BOOL gCapture;
+BOOL gSpotlightActive;
 
 static WKWebView *gWeb;
 static NSString *gURL, *gOrigin;
@@ -152,19 +154,25 @@ static void setMpvFlag(const char *name, BOOL value) {
 // ───────────────────────── 两层切换 ─────────────────────────
 
 static void showVideo(void) {
+  nagareSpotlightDismissActive();
   gPlaying = YES;
   gWin.titlebarAppearsTransparent = YES;
   gWin.titleVisibility = NSWindowTitleHidden;
   gWeb.hidden = YES;
   gVideo.hidden = NO;
+  gDanmaku.hidden = NO;
   [gWin makeFirstResponder:gVideo];
   nagareVideoReset();
+  nagareDanmakuVideoShown();
   setTitlebarAlpha(1, NO);
 }
 
 static void showWeb(void) {
+  nagareSpotlightDismissActive();
+  nagareDanmakuResetSession();
   gPlaying = NO;
   gCapture = NO;
+  gDanmaku.hidden = YES;
   gVideo.hidden = YES;
   gWeb.hidden = NO;
   gWin.titlebarAppearsTransparent = NO;
@@ -185,6 +193,8 @@ static void showWeb(void) {
 // 窗口冻住。全局量先清空，之后迟到的唤醒对不上 gMpv == h，直接忽略。⌘Q 时进程在系统答复之后就退了，
 // 后台这一步做没做完都无所谓（核心的收尾不碰我们的状态）。
 static void teardownMpv(BOOL toWeb) {
+  nagareSpotlightDismissActive();
+  nagareDanmakuResetSession();
   mpv_handle *h = gMpv;
   gMpv = NULL;
   [gPendingReplies removeAllObjects];
@@ -231,6 +241,15 @@ static void handleProperty(mpv_event_property *p) {
   } else if ([name isEqualToString:@"pause"]) {
     gPaused = flag;
     nagareMediaKeysUpdate(gMediaTitle, gPaused);
+    nagareDanmakuUpdatePaused(flag);
+  } else if ([name isEqualToString:@"seeking"]) {
+    nagareDanmakuUpdateSeeking(flag);
+  } else if ([name isEqualToString:@"paused-for-cache"]) {
+    nagareDanmakuUpdatePausedForCache(flag);
+  } else if ([name isEqualToString:@"time-pos"] && p->format == MPV_FORMAT_DOUBLE && p->data) {
+    nagareDanmakuUpdateTimePos(*(double *)p->data);
+  } else if ([name isEqualToString:@"speed"] && p->format == MPV_FORMAT_DOUBLE && p->data) {
+    nagareDanmakuUpdateSpeed(*(double *)p->data);
   } else if ([name isEqualToString:@"media-title"] && p->format == MPV_FORMAT_STRING && p->data) {
     // 标题栏在播放时藏着；这个标题给「窗口」菜单、调度中心和「正在播放」看
     NSString *t = @(*(char **)p->data);
@@ -248,6 +267,9 @@ static void drainEvents(mpv_handle *h) {
     switch (ev->event_id) {
       case MPV_EVENT_NONE:
         return;
+      case MPV_EVENT_START_FILE:
+        nagareDanmakuOnStartFile();
+        break;
       case MPV_EVENT_PROPERTY_CHANGE:
         handleProperty(ev->data);
         break;
@@ -337,8 +359,10 @@ static NSString *startSession(NSArray<NSDictionary *> *opts) {
   gCapture = NO;
   gShown = YES;
   const char *flags[] = {"fullscreen", "window-maximized", "window-minimized", "ontop", "pause",
-                         "user-data/nagare/capture", "user-data/nagare/shown", NULL};
+                         "seeking", "paused-for-cache", "user-data/nagare/capture", "user-data/nagare/shown", NULL};
   for (int i = 0; flags[i]; i++) mpv_observe_property(h, 0, flags[i], MPV_FORMAT_FLAG);
+  mpv_observe_property(h, 0, "time-pos", MPV_FORMAT_DOUBLE);
+  mpv_observe_property(h, 0, "speed", MPV_FORMAT_DOUBLE);
   mpv_observe_property(h, 0, "media-title", MPV_FORMAT_STRING);
   mpv_set_wakeup_callback(h, onWakeup, h);
   // 渲染上下文还没建：这里还能用同步调用
@@ -354,9 +378,11 @@ static NSString *startSession(NSArray<NSDictionary *> *opts) {
   gPaused = NO;
   gMediaTitle = nil;
   nagareMediaKeysStart();
+  nagareDanmakuSessionStarted();
   showVideo();
   [gWin makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
+  nagareDanmakuOcclusionChanged();
   return nil;
 }
 
@@ -404,6 +430,8 @@ static WKNavigationActionPolicy applyNav(NSURLRequest *req, BOOL newWindow, BOOL
 // 关窗口（红钮 / ⌘W）：播放中就停播（与命令行下关掉 mpv 窗口一样发 quit：进度落盘、OnSessionEnd
 // 跟着 IPC 走），然后藏起窗口 —— nagare 照旧在后台，点 Dock 或托盘再打开。
 - (BOOL)windowShouldClose:(NSWindow *)w {
+  nagareSpotlightDismissActive();
+  nagareDanmakuResetSession();
   if (gMpv) {
     nagareLog(@"关窗口：停止播放");
     nagareCommand(@[ @"quit" ]);
@@ -465,18 +493,25 @@ static WKNavigationActionPolicy applyNav(NSURLRequest *req, BOOL newWindow, BOOL
     gMpvMinimized = YES;
     setMpvFlag("window-minimized", YES);
   }
+  nagareDanmakuOcclusionChanged();
 }
 - (void)windowDidDeminiaturize:(NSNotification *)n {
   if (gMpv && gMpvMinimized) {
     gMpvMinimized = NO;
     setMpvFlag("window-minimized", NO);
   }
+  nagareDanmakuOcclusionChanged();
 }
 - (void)windowDidChangeBackingProperties:(NSNotification *)n {
   nagarePublishHidpi();
+  nagareDanmakuBackingPropertiesChanged();
 }
 - (void)windowDidChangeScreen:(NSNotification *)n {
   nagarePublishHidpi();
+  nagareDanmakuScreenChanged();
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)n {
+  nagareDanmakuOcclusionChanged();
 }
 
 // 网页的导航：规则见 nav_darwin.m（窗口里只开我们自己的源，外链交给默认浏览器，其余拦下）
@@ -564,6 +599,11 @@ static void ensureWindow(void) {
   gVideo.hidden = YES;
   [root addSubview:gVideo];
 
+  gDanmaku = nagareMakeDanmakuView(root.bounds);
+  gDanmaku.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  gDanmaku.hidden = YES;
+  [root addSubview:gDanmaku positioned:NSWindowAbove relativeTo:gVideo];
+
   if (gURL.length) [gWeb loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:gURL]]];
   nagareLog(@"窗口已建好（屏幕缩放 %.1f）", gWin.backingScaleFactor);
 }
@@ -575,7 +615,7 @@ WKWebView *nagareWebView(void) {
 
 // 把窗口提到前面：关掉的（红钮 / ⌘W 只是藏起来）、最小化的、⌘H 隐藏的都算。点 Dock、托盘「打开 nagare」、
 // 访达里再开一次 .app、终端里再启动一次（POST /api/window/show）都走这里。
-static void bringToFront(void) {
+void nagareBringToFront(void) {
   gHideAfterFullscreen = NO;  // 全屏时关了窗、正在退全屏：用户又要它了，退完别再藏
   if (NSApp.isHidden) [NSApp unhide:nil];
   if (gWin.isMiniaturized) [gWin deminiaturize:nil];
@@ -584,6 +624,12 @@ static void bringToFront(void) {
   // 终端里再启动一次时前台是终端：macOS 14 起激活要「协商」，系统可以不让我们抢前台（用新 SDK 链接时）。
   // 那样窗口至少要浮到别的应用前面让人看见，键盘焦点留在原处。已经激活了的话这一句什么都不改。
   [gWin orderFrontRegardless];
+  nagareDanmakuOcclusionChanged();
+}
+
+void nagareRestoreFocus(void) {
+  if (!gWin) return;
+  [gWin makeFirstResponder:(gPlaying ? gVideo : gWeb)];
 }
 
 // ───────────────────────── C 接口 ─────────────────────────
@@ -659,7 +705,7 @@ void nagare_desktop_init(const char *url, const char *origin) {
 void nagare_desktop_show(void) {
   nagareOnMain(^{
     ensureWindow();
-    bringToFront();
+    nagareBringToFront();
   });
 }
 
@@ -669,7 +715,7 @@ void nagare_desktop_open(const char *url) {
     ensureWindow();
     NSURL *nu = [NSURL URLWithString:u];
     if (nu) [gWeb loadRequest:[NSURLRequest requestWithURL:nu]];
-    bringToFront();
+    nagareBringToFront();
   });
 }
 

@@ -189,3 +189,18 @@ func TestMatchEmptyFileName(t *testing.T) {
 	assertKind(t, err, animego.ErrBadRequest)
 	assert.Empty(t, rec.all(), "本地即拒，不发请求")
 }
+
+func TestMatchCapturesDandanAnimeIDAndBgmID(t *testing.T) {
+	// siteAnime 提供 bgmId，dandanAnimeId 缺省（null）时从 anime 补齐。
+	c := matchServer(t, nil, http.StatusOK, `{
+		"matched":true,"source":"dandanplay",
+		"anime":{"dandanAnimeId":18430,"bgmId":999999,"titleNative":"葬送のフリーレン"},
+		"siteAnime":{"anilistId":154587,"dandanAnimeId":null,"bgmId":400602,"titleChinese":"葬送的芙莉莲"},
+		"episodeMap":{"1":{"dandanEpisodeId":184300001,"title":"第1话"}}}`)
+
+	got, err := c.Match(context.Background(), animego.MatchInput{FileName: "f01.mkv", Episode: 1})
+	require.NoError(t, err)
+	assert.Equal(t, 154587, got.AnilistID)
+	assert.Equal(t, int64(18430), got.DandanAnimeID, "siteAnime 缺 dandanAnimeId 时回落到 anime")
+	assert.Equal(t, 400602, got.BgmID, "siteAnime 的 bgmId 优先于 anime")
+}

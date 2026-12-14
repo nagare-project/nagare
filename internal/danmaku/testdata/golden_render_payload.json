@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "playResX": 1920,
+  "playResY": 1080,
+  "style": {
+    "fontName": "PingFang SC",
+    "fontSize": 48,
+    "opacity": 0.75,
+    "displayRatio": 0.72,
+    "scrollDuration": 12,
+    "stillDuration": 5
+  },
+  "visible": true,
+  "events": [
+    {
+      "start": 0,
+      "end": 12,
+      "mode": 1,
+      "color": 16777215,
+      "text": "前方高能预警！",
+      "width": 336,
+      "y": 0
+    },
+    {
+      "start": 0,
+      "end": 12,
+      "mode": 1,
+      "color": 16711680,
+      "text": "红色弹幕来了",
+      "width": 288,
+      "y": 58
+    },
+    {
+      "start": 1.2,
+      "end": 6.2,
+      "mode": 5,
+      "color": 16777215,
+      "text": "顶部白字",
+      "width": 192,
+      "y": 0
+    },
+    {
+      "start": 1.2,
+      "end": 6.2,
+      "mode": 5,
+      "color": 16776960,
+      "text": "顶部黄字",
+      "width": 192,
+      "y": 58
+    },
+    {
+      "start": 2,
+      "end": 7,
+      "mode": 4,
+      "color": 65280,
+      "text": "底部绿字",
+      "width": 192,
+      "y": 777
+    },
+    {
+      "start": 2.5,
+      "end": 7.5,
+      "mode": 4,
+      "color": 65535,
+      "text": "底部青字 cyan",
+      "width": 312,
+      "y": 719
+    },
+    {
+      "start": 3,
+      "end": 15,
+      "mode": 1,
+      "color": 255,
+      "text": "Blue scrolling comment in ASCII",
+      "width": 744,
+      "y": 116
+    },
+    {
+      "start": 3,
+      "end": 15,
+      "mode": 1,
+      "color": 16777215,
+      "text": "mode=2 也按滚动处理",
+      "width": 456,
+      "y": 174
+    },
+    {
+      "start": 4.75,
+      "end": 16.75,
+      "mode": 1,
+      "color": 16777215,
+      "text": "很长很长很长很长很长很长很长的一条弹幕追上前车",
+      "width": 1104,
+      "y": 232
+    },
+    {
+      "start": 6,
+      "end": 11,
+      "mode": 5,
+      "color": 16777215,
+      "text": "第二批顶部弹幕",
+      "width": 336,
+      "y": 116
+    },
+    {
+      "start": 7,
+      "end": 12,
+      "mode": 4,
+      "color": 16777215,
+      "text": "第二批底部弹幕",
+      "width": 336,
+      "y": 777
+    },
+    {
+      "start": 59.99,
+      "end": 71.99000000000001,
+      "mode": 1,
+      "color": 9868950,
+      "text": "灰色弹幕 0x969696",
+      "width": 408,
+      "y": 0
+    },
+    {
+      "start": 3600,
+      "end": 3612,
+      "mode": 1,
+      "color": 16777215,
+      "text": "一小时后的滚动弹幕",
+      "width": 432,
+      "y": 0
+    },
+    {
+      "start": 3600,
+      "end": 3605,
+      "mode": 4,
+      "color": 16777215,
+      "text": "Bottom at exactly one hour",
+      "width": 624,
+      "y": 777
+    }
+  ]
+}

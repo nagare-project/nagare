@@ -15,8 +15,17 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/nagare-project/nagare/internal/danmaku"
 	"github.com/nagare-project/nagare/internal/mpv"
 )
+
+// DanmakuRenderer 是桌面宿主提供的原生高帧率弹幕渲染层接口。
+// 实现方必须保证任意 goroutine 并发安全，并对异步调度提供单调代次（generation）乱序保护。
+type DanmakuRenderer interface {
+	SetDanmaku(payload danmaku.RenderPayload)
+	SetVisible(visible bool)
+	Clear()
+}
 
 // Options 是窗口的输入。
 type Options struct {

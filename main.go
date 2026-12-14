@@ -348,6 +348,11 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 	// 只有 macOS 的窗口是进程内 libmpv（不要 mpv 可执行文件）；Windows 的窗口里放的仍是内置的 mpv.exe
 	inProcess := window && desktop.InProcess()
+	var danmakuSpotlight func(ctx context.Context, req player.DanmakuSpotlightRequest) (player.DanmakuSpotlightPick, bool)
+	if window && desktop.SupportsDanmakuSpotlight() {
+		danmakuSpotlight = pickDanmakuSpotlight
+	}
+	danmakuRenderer := nativeDanmakuRenderer(window)
 	uiPreparer := mpv.NewUIConfigPreparer(runtimeDir)
 	mgr := player.New(player.Options{
 		Launch:        launch,
@@ -372,8 +377,10 @@ func buildServices(configDir string, window bool) (*services, error) {
 			return paths
 		},
 		// 播放器界面（nagare 自己的 mpv 配置目录）由准备器串行缓存与探活
-		UIConfigDir:   uiPreparer.Prepare,
-		ScreenshotDir: screenshotDir(),
+		UIConfigDir:      uiPreparer.Prepare,
+		ScreenshotDir:    screenshotDir(),
+		DanmakuSpotlight: danmakuSpotlight,
+		DanmakuRenderer:  danmakuRenderer,
 		// 桌面窗口：在窗口里放（播放从哪个网页发起都一样）；进程内 libmpv 时不要 mpv 可执行文件
 		EmbeddedMPV: inProcess,
 		// 用户直接关掉 mpv 窗口时没有任何 API 请求发生，没有这个回调，
@@ -782,4 +789,96 @@ func listenAndBuild(
 		ShowWindow:  showWindow,
 		ArtOrigin:   artOrigin,
 	}), ln, port, nil
+}
+
+// nativeDanmakuRenderer 只在桌面窗口启用时注入原生高帧率弹幕渲染层；
+// 浏览器模式 / --no-window 走外部独立 mpv，必须保持 nil 以回落到 ASS 字幕轨。
+func nativeDanmakuRenderer(window bool) player.DanmakuRenderer {
+	if !window {
+		return nil
+	}
+	return desktop.NativeDanmaku()
+}
+
+// pickDanmakuSpotlight 把 player 的 Spotlight 请求适配给 desktop 原生毛玻璃选番卡片。
+func pickDanmakuSpotlight(ctx context.Context, req player.DanmakuSpotlightRequest) (player.DanmakuSpotlightPick, bool) {
+	initial := make([]desktop.DanmakuSpotlightAnime, 0, len(req.InitialResults))
+	for _, it := range req.InitialResults {
+		initial = append(initial, desktop.DanmakuSpotlightAnime{
+			Title:         it.Title,
+			DandanAnimeID: it.DandanAnimeID,
+			BgmID:         it.BgmID,
+			Episodes:      it.Episodes,
+		})
+	}
+	dReq := desktop.DanmakuSpotlightRequest{
+		InitialQuery:     req.InitialQuery,
+		InitialResults:   initial,
+		CurrentEpisodeID: req.CurrentEpisodeID,
+		Search: func(sCtx context.Context, keyword string) ([]desktop.DanmakuSpotlightAnime, error) {
+			if req.Search == nil {
+				return nil, nil
+			}
+			items, err := req.Search(sCtx, keyword)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]desktop.DanmakuSpotlightAnime, 0, len(items))
+			for _, it := range items {
+				out = append(out, desktop.DanmakuSpotlightAnime{
+					Title:         it.Title,
+					DandanAnimeID: it.DandanAnimeID,
+					BgmID:         it.BgmID,
+					Episodes:      it.Episodes,
+				})
+			}
+			return out, nil
+		},
+		Episodes: func(eCtx context.Context, anime desktop.DanmakuSpotlightAnime) ([]desktop.DanmakuSpotlightEpisode, error) {
+			if req.Episodes == nil {
+				return nil, nil
+			}
+			eps, err := req.Episodes(eCtx, player.DanmakuSpotlightAnime{
+				Title:         anime.Title,
+				DandanAnimeID: anime.DandanAnimeID,
+				BgmID:         anime.BgmID,
+				Episodes:      anime.Episodes,
+			})
+			if err != nil {
+				return nil, err
+			}
+			out := make([]desktop.DanmakuSpotlightEpisode, 0, len(eps))
+			for _, ep := range eps {
+				out = append(out, desktop.DanmakuSpotlightEpisode{
+					ID:    ep.ID,
+					Num:   ep.Num,
+					Title: ep.Title,
+				})
+			}
+			return out, nil
+		},
+	}
+
+	pick, ok := desktop.PickDanmakuSource(ctx, dReq)
+	if !ok {
+		return player.DanmakuSpotlightPick{}, false
+	}
+	eps := make([]player.DanmakuSpotlightEpisode, 0, len(pick.Episodes))
+	for _, ep := range pick.Episodes {
+		eps = append(eps, player.DanmakuSpotlightEpisode{
+			ID:    ep.ID,
+			Num:   ep.Num,
+			Title: ep.Title,
+		})
+	}
+	return player.DanmakuSpotlightPick{
+		Anime: player.DanmakuSpotlightAnime{
+			Title:         pick.Anime.Title,
+			DandanAnimeID: pick.Anime.DandanAnimeID,
+			BgmID:         pick.Anime.BgmID,
+			Episodes:      pick.Anime.Episodes,
+		},
+		Episodes:  eps,
+		EpisodeID: pick.EpisodeID,
+	}, true
 }

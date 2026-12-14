@@ -55,6 +55,17 @@ export function LibraryPage() {
     new Set((downloads?.recentDone ?? []).map((item) => item.id)),
   )
   const reloadLibrary = library.reload
+  // 播放结束返回媒体库时立即刷新：让「继续观看」与刚落盘的单集进度当场更新（桌面窗口内切回网页层尤其需要）
+  const wasPlayingRef = useRef(false)
+  const playerStatus = player.status
+  useEffect(() => {
+    if (playerStatus === null) return
+    if (wasPlayingRef.current && !playerStatus.playing) {
+      void reloadLibrary()
+    }
+    wasPlayingRef.current = playerStatus.playing
+  }, [playerStatus, reloadLibrary])
+
   useEffect(() => {
     const recent = downloads?.recentDone
     if (!recent) return

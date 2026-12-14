@@ -33,7 +33,49 @@ type uiState struct {
 	Info    string `json:"info"`
 	Anime4K string `json:"anime4k"`
 	// Nav 每次都带（没有邻居时是两个 false）：界面据此显示或藏起 ⏮ ⏭。
-	Nav uiNav `json:"nav"`
+	Nav     uiNav      `json:"nav"`
+	Danmaku *uiDanmaku `json:"danmaku,omitempty"`
+}
+
+// uiDanmakuEpisode 是弹幕选集列表里的单集条目。
+type uiDanmakuEpisode struct {
+	ID    int64  `json:"id"`
+	Num   string `json:"num"`
+	Title string `json:"title"`
+}
+
+// uiDanmakuSearchItem 是搜番结果列表里的单条候选作品。
+type uiDanmakuSearchItem struct {
+	Source        string `json:"source"`
+	Title         string `json:"title"`
+	DandanAnimeID int64  `json:"dandanAnimeId,omitempty"`
+	BgmID         int    `json:"bgmId,omitempty"`
+	Episodes      int    `json:"episodes,omitempty"`
+}
+
+// uiDanmaku 是弹幕浮层与进度条热力图的全部状态。
+type uiDanmaku struct {
+	HasTrack      bool                  `json:"hasTrack"`
+	NativeRender  bool                  `json:"nativeRender,omitempty"`
+	Visible       bool                  `json:"visible"`
+	Loading       bool                  `json:"loading"`
+	EpLabel       string                `json:"epLabel"`
+	Count         int                   `json:"count"`
+	AnimeTitle    string                `json:"animeTitle"`
+	EpisodeID     int64                 `json:"episodeId"`
+	Opacity       int                   `json:"opacity"`
+	Area          float64               `json:"area"`
+	FontSize      int                   `json:"fontSize"`
+	ScrollDur     float64               `json:"scrollDur"`
+	Heatmap       []float64             `json:"heatmap,omitempty"`
+	Episodes      []uiDanmakuEpisode    `json:"episodes,omitempty"`
+	AllLoaded     bool                  `json:"allLoaded"`
+	LoadingAll    bool                  `json:"loadingAll"`
+	Searching     bool                  `json:"searching"`
+	SearchQuery   string                `json:"searchQuery"`
+	SearchResults []uiDanmakuSearchItem `json:"searchResults,omitempty"`
+	SearchError   string                `json:"searchError,omitempty"`
+	NativePrompt  bool                  `json:"nativePrompt"`
 }
 
 // uiNav 是界面上的上一集 / 下一集按钮。
@@ -115,10 +157,18 @@ func (m *Manager) pushUIState(sess *session) bool {
 	return true
 }
 
+// uiStateFor 构造推送给界面脚本的完整状态（包含弹幕浮层与热力图数据）。
+func (m *Manager) uiStateFor(sess *session) uiState {
+	cfg := m.opts.Store.PlayerConfig()
+	st := buildUIState(sess, cfg)
+	st.Danmaku = m.buildUIDanmaku(sess, cfg)
+	return st
+}
+
 // sendUIState 是 pushUIState 去掉日志的那一半：调用方自己决定失败要不要说（见 probeUI）。
 // sess 与它的 player 必须非 nil。
 func (m *Manager) sendUIState(sess *session) error {
-	return sess.player.SendUIState(buildUIState(sess, m.opts.Store.PlayerConfig()))
+	return sess.player.SendUIState(m.uiStateFor(sess))
 }
 
 // handleUIMessage 处理界面发来的一条消息。在会话的事件循环里同步调用（可以发 IPC 命令）。
@@ -161,9 +211,29 @@ func (m *Manager) handleUIMessage(sess *session, args []string) {
 			return
 		}
 		hidden := args[1] == "hidden"
-		if _, err := m.opts.Store.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = hidden }); err != nil {
-			log.Printf("player: 保存弹幕开关失败：%v", err)
+		if m.opts.Store != nil {
+			if _, err := m.opts.Store.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = hidden }); err != nil {
+				log.Printf("player: 保存弹幕开关失败：%v", err)
+			}
 		}
+		if m.nativeDanmaku() {
+			m.setNativeDanmakuVisible(sess, !hidden)
+			m.pushUIState(sess)
+		}
+	case "danmaku-style":
+		m.handleDanmakuStyle(sess, args)
+	case "danmaku-reset":
+		m.handleDanmakuReset(sess)
+	case "danmaku-source":
+		m.handleDanmakuSource(sess, args)
+	case "danmaku-load-all":
+		m.handleDanmakuLoadAll(sess)
+	case "danmaku-search":
+		m.handleDanmakuSearch(sess, args)
+	case "danmaku-search-prompt":
+		m.handleDanmakuSearchPrompt(sess)
+	case "danmaku-pick-anime":
+		m.handleDanmakuPickAnime(sess, args)
 	case "volume":
 		if len(args) < 2 {
 			return

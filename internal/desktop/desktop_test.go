@@ -181,4 +181,8 @@ func TestStubIsUnavailable(t *testing.T) {
 	}
 	_, err := Launch(t.Context(), mpv.LaunchOptions{})
 	assert.Error(t, err)
+	assert.False(t, SupportsDanmakuSpotlight())
+	pick, ok := PickDanmakuSource(t.Context(), DanmakuSpotlightRequest{InitialQuery: "葬送的芙莉莲"})
+	assert.False(t, ok)
+	assert.Zero(t, pick.EpisodeID)
 }

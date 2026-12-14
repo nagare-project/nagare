@@ -74,15 +74,25 @@ func (pb *playback) setEpisode(sess *session) {
 // 下次播放直接用（关窗之前就是这样）。只有在同一个窗口里换到别的集时，才取消被换走那一集
 // 的 ctx（sess.cancel）——那时它的弹幕已经没人要了，磁力头部也不必再等。
 func (m *Manager) newSession(pb *playback, src MediaSource, item library.Item, title string) *session {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancelResolve := context.WithCancel(context.Background())
+	uiCtx, cancelUI := context.WithCancel(pb.ctx)
+	cancel := func() {
+		cancelResolve()
+		cancelUI()
+	}
+	assTarget := ""
+	if !m.nativeDanmaku() {
+		assTarget = filepath.Join(m.opts.RuntimeDir, "danmaku-"+random.Hex(8)+".ass")
+	}
 	return &session{
 		src:          src,
 		item:         item,
 		player:       pb.player,
 		danmakuReady: make(chan struct{}),
-		assTarget:    filepath.Join(m.opts.RuntimeDir, "danmaku-"+random.Hex(8)+".ass"),
+		assTarget:    assTarget,
 		ctx:          ctx,
 		cancel:       cancel,
+		uiCtx:        uiCtx,
 		title:        title,
 		danmaku:      DanmakuInfo{State: "loading", Reason: "正在匹配弹幕…"},
 	}
@@ -266,6 +276,9 @@ func (m *Manager) handleEvent(w *windowLoop, ev mpv.Event) {
 			m.flushProgress(loop.sess, false)
 			loop.lastFlush = time.Now()
 		}
+		if loop.sess.recomputeHeatmapIfNeeded() {
+			m.pushUIState(loop.sess)
+		}
 		m.probeUI(w)
 	case mpv.EventEOF:
 		m.reachedEOF(w)
@@ -288,6 +301,7 @@ func (m *Manager) fileReady(w *windowLoop) {
 	}
 	loop.fileLoaded = true
 	m.addSidecar(loop)
+	loop.sess.recomputeHeatmapIfNeeded()
 	m.pushWindowState(w)
 	m.maybeArrange(w)
 }
@@ -315,6 +329,7 @@ func (m *Manager) maybeArrange(w *windowLoop) {
 	}
 	loop.arranged = true
 	m.arrangeTracks(loop.sess)
+	loop.sess.recomputeHeatmapIfNeeded()
 	// 弹幕匹配完标题也可能升级成了作品名：编排完再推一次
 	m.pushWindowState(w)
 }
@@ -391,6 +406,7 @@ func (m *Manager) endWindow(w *windowLoop) {
 // 换集那边在这之后再调 sess.cancel()。
 func (m *Manager) endEpisode(pb *playback, sess *session, st mpv.State, endedByEOF bool) {
 	sess.endOnce.Do(func() {
+		m.clearSessionDanmaku(sess)
 		m.flushProgressAt(sess, st, endedByEOF)
 		// 后台解析可能在此之后才落盘（关窗时它照样做完），残留由启动时的 SweepRuntimeDir 兜底清掉。
 		if sess.assTarget != "" {
