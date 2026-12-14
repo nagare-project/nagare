@@ -23,6 +23,7 @@
 mpv_handle *gMpv;
 NSWindow *gWin;
 NSView *gVideo;
+NSView *gDanmaku;
 BOOL gPlaying;
 BOOL gCapture;
 BOOL gSpotlightActive;
@@ -159,15 +160,19 @@ static void showVideo(void) {
   gWin.titleVisibility = NSWindowTitleHidden;
   gWeb.hidden = YES;
   gVideo.hidden = NO;
+  gDanmaku.hidden = NO;
   [gWin makeFirstResponder:gVideo];
   nagareVideoReset();
+  nagareDanmakuVideoShown();
   setTitlebarAlpha(1, NO);
 }
 
 static void showWeb(void) {
   nagareSpotlightDismissActive();
+  nagareDanmakuResetSession();
   gPlaying = NO;
   gCapture = NO;
+  gDanmaku.hidden = YES;
   gVideo.hidden = YES;
   gWeb.hidden = NO;
   gWin.titlebarAppearsTransparent = NO;
@@ -189,6 +194,7 @@ static void showWeb(void) {
 // 后台这一步做没做完都无所谓（核心的收尾不碰我们的状态）。
 static void teardownMpv(BOOL toWeb) {
   nagareSpotlightDismissActive();
+  nagareDanmakuResetSession();
   mpv_handle *h = gMpv;
   gMpv = NULL;
   [gPendingReplies removeAllObjects];
@@ -235,6 +241,15 @@ static void handleProperty(mpv_event_property *p) {
   } else if ([name isEqualToString:@"pause"]) {
     gPaused = flag;
     nagareMediaKeysUpdate(gMediaTitle, gPaused);
+    nagareDanmakuUpdatePaused(flag);
+  } else if ([name isEqualToString:@"seeking"]) {
+    nagareDanmakuUpdateSeeking(flag);
+  } else if ([name isEqualToString:@"paused-for-cache"]) {
+    nagareDanmakuUpdatePausedForCache(flag);
+  } else if ([name isEqualToString:@"time-pos"] && p->format == MPV_FORMAT_DOUBLE && p->data) {
+    nagareDanmakuUpdateTimePos(*(double *)p->data);
+  } else if ([name isEqualToString:@"speed"] && p->format == MPV_FORMAT_DOUBLE && p->data) {
+    nagareDanmakuUpdateSpeed(*(double *)p->data);
   } else if ([name isEqualToString:@"media-title"] && p->format == MPV_FORMAT_STRING && p->data) {
     // 标题栏在播放时藏着；这个标题给「窗口」菜单、调度中心和「正在播放」看
     NSString *t = @(*(char **)p->data);
@@ -341,8 +356,10 @@ static NSString *startSession(NSArray<NSDictionary *> *opts) {
   gCapture = NO;
   gShown = YES;
   const char *flags[] = {"fullscreen", "window-maximized", "window-minimized", "ontop", "pause",
-                         "user-data/nagare/capture", "user-data/nagare/shown", NULL};
+                         "seeking", "paused-for-cache", "user-data/nagare/capture", "user-data/nagare/shown", NULL};
   for (int i = 0; flags[i]; i++) mpv_observe_property(h, 0, flags[i], MPV_FORMAT_FLAG);
+  mpv_observe_property(h, 0, "time-pos", MPV_FORMAT_DOUBLE);
+  mpv_observe_property(h, 0, "speed", MPV_FORMAT_DOUBLE);
   mpv_observe_property(h, 0, "media-title", MPV_FORMAT_STRING);
   mpv_set_wakeup_callback(h, onWakeup, h);
   // 渲染上下文还没建：这里还能用同步调用
@@ -358,9 +375,11 @@ static NSString *startSession(NSArray<NSDictionary *> *opts) {
   gPaused = NO;
   gMediaTitle = nil;
   nagareMediaKeysStart();
+  nagareDanmakuSessionStarted();
   showVideo();
   [gWin makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
+  nagareDanmakuOcclusionChanged();
   return nil;
 }
 
@@ -409,6 +428,7 @@ static WKNavigationActionPolicy applyNav(NSURLRequest *req, BOOL newWindow, BOOL
 // 跟着 IPC 走），然后藏起窗口 —— nagare 照旧在后台，点 Dock 或托盘再打开。
 - (BOOL)windowShouldClose:(NSWindow *)w {
   nagareSpotlightDismissActive();
+  nagareDanmakuResetSession();
   if (gMpv) {
     nagareLog(@"关窗口：停止播放");
     nagareCommand(@[ @"quit" ]);
@@ -470,18 +490,25 @@ static WKNavigationActionPolicy applyNav(NSURLRequest *req, BOOL newWindow, BOOL
     gMpvMinimized = YES;
     setMpvFlag("window-minimized", YES);
   }
+  nagareDanmakuOcclusionChanged();
 }
 - (void)windowDidDeminiaturize:(NSNotification *)n {
   if (gMpv && gMpvMinimized) {
     gMpvMinimized = NO;
     setMpvFlag("window-minimized", NO);
   }
+  nagareDanmakuOcclusionChanged();
 }
 - (void)windowDidChangeBackingProperties:(NSNotification *)n {
   nagarePublishHidpi();
+  nagareDanmakuBackingPropertiesChanged();
 }
 - (void)windowDidChangeScreen:(NSNotification *)n {
   nagarePublishHidpi();
+  nagareDanmakuScreenChanged();
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)n {
+  nagareDanmakuOcclusionChanged();
 }
 
 // 网页的导航：规则见 nav_darwin.m（窗口里只开我们自己的源，外链交给默认浏览器，其余拦下）
@@ -569,6 +596,11 @@ static void ensureWindow(void) {
   gVideo.hidden = YES;
   [root addSubview:gVideo];
 
+  gDanmaku = nagareMakeDanmakuView(root.bounds);
+  gDanmaku.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  gDanmaku.hidden = YES;
+  [root addSubview:gDanmaku positioned:NSWindowAbove relativeTo:gVideo];
+
   if (gURL.length) [gWeb loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:gURL]]];
   nagareLog(@"窗口已建好（屏幕缩放 %.1f）", gWin.backingScaleFactor);
 }
@@ -589,6 +621,7 @@ void nagareBringToFront(void) {
   // 终端里再启动一次时前台是终端：macOS 14 起激活要「协商」，系统可以不让我们抢前台（用新 SDK 链接时）。
   // 那样窗口至少要浮到别的应用前面让人看见，键盘焦点留在原处。已经激活了的话这一句什么都不改。
   [gWin orderFrontRegardless];
+  nagareDanmakuOcclusionChanged();
 }
 
 void nagareRestoreFocus(void) {

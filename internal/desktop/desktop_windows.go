@@ -70,6 +70,9 @@ func PickDanmakuSource(context.Context, DanmakuSpotlightRequest) (DanmakuSpotlig
 	return DanmakuSpotlightPick{}, false
 }
 
+// NativeDanmaku 返回当前构建的原生高帧率弹幕渲染层；Windows 在后续 DirectComposition PR 前返回 nil（回落 ASS）。
+func NativeDanmaku() DanmakuRenderer { return nil }
+
 // Init 记下界面地址与选项，不建窗口（窗口在消息循环起来后、第一次显示时才建）。
 func Init(o Options) {
 	ui.mu.Lock()

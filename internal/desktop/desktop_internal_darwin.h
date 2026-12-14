@@ -12,6 +12,7 @@
 extern mpv_handle *gMpv;           // 当前会话的 mpv 句柄；没有会话时为 NULL
 extern NSWindow *gWin;
 extern NSView *gVideo;              // 画面层（MPVView）
+extern NSView *gDanmaku;            // 原生高帧率弹幕叠层（NagareDanmakuView，位于 gVideo 之上、Spotlight 之下）
 extern BOOL gPlaying;               // 窗口正显示画面层
 extern BOOL gCapture;               // Lua 说：光标下是界面上能点的东西，这一下按下归界面
 extern BOOL gSpotlightActive;       // Spotlight 选番浮层正盖在画面上（暂停自动藏光标与底栏鼠标追踪）
@@ -61,5 +62,23 @@ void nagareRestoreFocus(void);
 // ── spotlight_darwin.m ──
 // 切离播放层或会话结束时强制收起正在显示的 Spotlight 卡片（只在主线程调）。
 void nagareSpotlightDismissActive(void);
+
+// ── danmaku_darwin.m ──
+// 创建原生弹幕叠层视图（wantsLayer=YES, isFlipped=YES, hitTest 返回 nil；只在主线程调）。
+NSView *nagareMakeDanmakuView(NSRect frame);
+// 播放会话生命周期同步（只在主线程调）。
+void nagareDanmakuSessionStarted(void);
+void nagareDanmakuVideoShown(void);
+void nagareDanmakuResetSession(void);
+// mpv 播放时钟与状态同步（由 window_darwin.m 的 handleProperty 转发，只在主线程调）。
+void nagareDanmakuUpdateTimePos(double seconds);
+void nagareDanmakuUpdatePaused(BOOL paused);
+void nagareDanmakuUpdateSpeed(double speed);
+void nagareDanmakuUpdateSeeking(BOOL seeking);
+void nagareDanmakuUpdatePausedForCache(BOOL pausedForCache);
+// 窗口屏幕、缩放比与遮挡状态变更通知（只在主线程调）。
+void nagareDanmakuScreenChanged(void);
+void nagareDanmakuBackingPropertiesChanged(void);
+void nagareDanmakuOcclusionChanged(void);
 
 #endif

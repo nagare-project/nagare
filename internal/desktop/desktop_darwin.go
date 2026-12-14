@@ -4,7 +4,7 @@ package desktop
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework OpenGL -framework QuartzCore -framework MediaPlayer -lmpv.2
+#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework OpenGL -framework QuartzCore -framework MediaPlayer -framework CoreVideo -framework CoreText -lmpv.2
 #include <stdlib.h>
 #include "desktop_darwin.h"
 */
@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/nagare-project/nagare/internal/danmaku"
 	"github.com/nagare-project/nagare/internal/mpv"
 )
 
@@ -67,6 +68,45 @@ var (
 // Available 报告这个构建里有没有桌面窗口：带 libmpv 标签的 macOS cgo 构建恒为真。
 // 能不能用还要看有没有 Cocoa 事件循环（托盘），由调用方判断。
 func Available() bool { return true }
+
+type darwinDanmakuRenderer struct {
+	gen atomic.Uint64
+}
+
+var darwinDanmaku = &darwinDanmakuRenderer{}
+
+// NativeDanmaku 返回 macOS 原生 60/120Hz CoreAnimation 弹幕渲染层。
+func NativeDanmaku() DanmakuRenderer { return darwinDanmaku }
+
+func (r *darwinDanmakuRenderer) SetDanmaku(payload danmaku.RenderPayload) {
+	gen := r.gen.Add(1)
+	if payload.Events == nil {
+		payload.Events = []danmaku.Event{}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("desktop: 序列化弹幕载荷失败：%v", err)
+		C.nagare_desktop_danmaku_clear(C.uint64_t(gen))
+		return
+	}
+	cJSON := C.CString(string(raw))
+	defer C.free(unsafe.Pointer(cJSON))
+	C.nagare_desktop_danmaku_set(cJSON, C.uint64_t(gen))
+}
+
+func (r *darwinDanmakuRenderer) SetVisible(visible bool) {
+	gen := r.gen.Add(1)
+	v := C.int(0)
+	if visible {
+		v = 1
+	}
+	C.nagare_desktop_danmaku_set_visible(v, C.uint64_t(gen))
+}
+
+func (r *darwinDanmakuRenderer) Clear() {
+	gen := r.gen.Add(1)
+	C.nagare_desktop_danmaku_clear(C.uint64_t(gen))
+}
 
 // SupportsDanmakuSpotlight 报告当前构建是否支持原生毛玻璃弹幕选番卡片（完整支持 macOS 原生中文输入法）。
 func SupportsDanmakuSpotlight() bool { return true }
@@ -525,4 +565,133 @@ func navDecision(url string, newWindow, subframe bool, origin string) int {
 //export nagareDesktopLog
 func nagareDesktopLog(msg *C.char) {
 	log.Printf("desktop: %s", C.GoString(msg))
+}
+
+// ── 弹幕纯 C 算法核心的 Go 测试桥接（供 danmaku_darwin_test.go 使用）──
+
+type danmakuEventMeta struct {
+	Start      float64
+	End        float64
+	Mode       int
+	Color      int
+	Width      int
+	Y          int
+	Overlapped bool
+}
+
+func danmakuSelectActive(events []danmakuEventMeta, t float64, cap int) []int {
+	if len(events) == 0 || cap <= 0 {
+		return nil
+	}
+	cEvents := make([]C.nagare_danmaku_event_meta, len(events))
+	for i, ev := range events {
+		ov := C.int(0)
+		if ev.Overlapped {
+			ov = 1
+		}
+		cEvents[i] = C.nagare_danmaku_event_meta{
+			start:      C.double(ev.Start),
+			end:        C.double(ev.End),
+			mode:       C.int(ev.Mode),
+			color:      C.int(ev.Color),
+			width:      C.int(ev.Width),
+			y:          C.int(ev.Y),
+			overlapped: ov,
+		}
+	}
+	prefix := make([]C.double, len(events))
+	C.nagare_danmaku_prepare_prefix_max_end(&cEvents[0], C.size_t(len(events)), &prefix[0])
+	out := make([]C.size_t, cap)
+	n := C.nagare_danmaku_select_active(&cEvents[0], &prefix[0], C.size_t(len(events)), C.double(t), C.size_t(cap), &out[0])
+	res := make([]int, int(n))
+	for i := 0; i < int(n); i++ {
+		res[i] = int(out[i])
+	}
+	return res
+}
+
+func danmakuScrollX(t, start, end, canvasW, itemW float64) (float64, bool) {
+	var out C.double
+	ok := C.nagare_danmaku_scroll_x(C.double(t), C.double(start), C.double(end), C.double(canvasW), C.double(itemW), &out)
+	return float64(out), ok != 0
+}
+
+type danmakuFence struct {
+	raw C.nagare_danmaku_fence
+}
+
+func (f *danmakuFence) accept(gen uint64) bool {
+	return C.nagare_danmaku_fence_accept(&f.raw, C.uint64_t(gen)) != 0
+}
+
+type danmakuLRU struct {
+	raw   *C.nagare_danmaku_lru
+	stats *C.nagare_danmaku_lru_test_stats
+}
+
+func newDanmakuLRU(capacity int) *danmakuLRU {
+	st := (*C.nagare_danmaku_lru_test_stats)(C.calloc(1, C.size_t(unsafe.Sizeof(C.nagare_danmaku_lru_test_stats{}))))
+	raw := C.nagare_danmaku_lru_create(C.size_t(capacity), C.nagare_danmaku_lru_release_fn(C.nagare_danmaku_lru_test_release), unsafe.Pointer(st))
+	return &danmakuLRU{raw: raw, stats: st}
+}
+
+func (l *danmakuLRU) destroy() {
+	if l.raw != nil {
+		C.nagare_danmaku_lru_destroy(l.raw)
+		l.raw = nil
+	}
+	if l.stats != nil {
+		C.free(unsafe.Pointer(l.stats))
+		l.stats = nil
+	}
+}
+
+func (l *danmakuLRU) clear() {
+	C.nagare_danmaku_lru_clear(l.raw)
+}
+
+func (l *danmakuLRU) count() int {
+	return int(C.nagare_danmaku_lru_count(l.raw))
+}
+
+func (l *danmakuLRU) releasedCount() int {
+	return int(l.stats.released_count)
+}
+
+func (l *danmakuLRU) lastReleased() uintptr {
+	return uintptr(l.stats.last_released)
+}
+
+func (l *danmakuLRU) put(key string, val uintptr, w, h float64) bool {
+	ck := C.CString(key)
+	defer C.free(unsafe.Pointer(ck))
+	return C.nagare_danmaku_lru_test_put_id(l.raw, ck, C.uintptr_t(val), C.double(w), C.double(h)) != 0
+}
+
+func (l *danmakuLRU) get(key string) (val uintptr, w, h float64, ok bool) {
+	ck := C.CString(key)
+	defer C.free(unsafe.Pointer(ck))
+	var id C.uintptr_t
+	var cw, ch C.double
+	hit := C.nagare_danmaku_lru_test_get_id(l.raw, ck, &id, &cw, &ch)
+	return uintptr(id), float64(cw), float64(ch), hit != 0
+}
+
+func danmakuParseJSONForTest(raw string) (ok bool, count int, visible bool, opacity float64) {
+	cj := C.CString(raw)
+	defer C.free(unsafe.Pointer(cj))
+	var cnt, vis C.int
+	var op C.double
+	r := C.nagare_danmaku_parse_json_for_test(cj, &cnt, &vis, &op)
+	return r != 0, int(cnt), vis != 0, float64(op)
+}
+
+func danmakuRasterizeForTest(text, fontName string, fontSize float64, color int, backingScale float64) (ok bool, pixW, pixH int) {
+	ct := C.CString(text)
+	cf := C.CString(fontName)
+	defer C.free(unsafe.Pointer(ct))
+	defer C.free(unsafe.Pointer(cf))
+	var pw, ph C.size_t
+	r := C.nagare_danmaku_rasterize_for_test(ct, cf, C.double(fontSize), C.int(color), C.double(backingScale), &pw, &ph)
+	return r != 0, int(pw), int(ph)
 }
