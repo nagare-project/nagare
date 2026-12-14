@@ -347,6 +347,25 @@ func (s *Store) SetBinding(fileID string, b Binding) error {
 	})
 }
 
+// UpdateBinding 在写锁内原子读改写单个文件的绑定记录；mutate 返回 false 时跳过落盘。
+func (s *Store) UpdateBinding(fileID string, mutate func(b *Binding, exists bool) bool) (Binding, error) {
+	var out Binding
+	err := s.write(func(d *Data) (bool, error) {
+		if d.Bindings == nil {
+			d.Bindings = map[string]Binding{}
+		}
+		cur, exists := d.Bindings[fileID]
+		if !mutate(&cur, exists) {
+			out = cur
+			return false, nil
+		}
+		d.Bindings[fileID] = cur
+		out = cur
+		return true, nil
+	})
+	return out, err
+}
+
 // Binding 读取匹配结果。
 func (s *Store) Binding(fileID string) (Binding, bool) {
 	s.mu.RLock()
@@ -388,6 +407,25 @@ func (s *Store) SetProgress(fileID string, p Progress) error {
 		d.Progress[fileID] = p
 		return true, nil
 	})
+}
+
+// UpdateProgress 在写锁内原子读改写单个文件的观看进度；mutate 返回 false 时跳过落盘。
+func (s *Store) UpdateProgress(fileID string, mutate func(p *Progress, exists bool) bool) (Progress, error) {
+	var out Progress
+	err := s.write(func(d *Data) (bool, error) {
+		if d.Progress == nil {
+			d.Progress = map[string]Progress{}
+		}
+		cur, exists := d.Progress[fileID]
+		if !mutate(&cur, exists) {
+			out = cur
+			return false, nil
+		}
+		d.Progress[fileID] = cur
+		out = cur
+		return true, nil
+	})
+	return out, err
 }
 
 // Progress 读取进度。

@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
-# internal/api 的依赖图守卫。
+# internal/api 与 internal/mobile 的依赖图守卫。
 #
-# 磁力引擎、来源插件、磁力源规则只能经 internal/api/sources 进二进制 —— 那个子包只由桌面版的 main 注册。
-# internal/api 一旦（直接或间接）依赖它们，不 import api/sources 的构建（iOS）也会把整套磁力代码编进去，
-# 而且只有那次构建才发现得了。这里每个目标平台各查一次：平台专属文件（_windows.go 之类）可能各自引入依赖；
-# darwin / ios 另按 cgo + libmpv 构建标签再查一次（带 libmpv 的构建会编进另一批文件）。
+# 桌面专属包（internal/desktop、internal/tray）以及磁力引擎、来源插件、磁力源规则
+# （经 internal/api/sources 进二进制）只能由桌面版 main 注册。
+# internal/api 或 internal/mobile 一旦（直接或间接）依赖它们，移动端构建（iOS / Android）
+# 就会把整套桌面/磁力代码编进去，而且只有交叉构建才发现得了。这里每个目标平台各查一次：
+# 平台专属文件（_windows.go 之类）可能各自引入依赖；darwin / ios 另按 cgo + libmpv 构建标签再查一次。
 #
-# 用法：scripts/ci/check-api-deps.sh [包...]   不给包时查 ./internal/api
+# 用法：scripts/ci/check-api-deps.sh [包...]   不给包时同时查 ./internal/api 与 ./internal/mobile
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
 if [ $# -eq 0 ]; then
-	set -- ./internal/api
+	set -- ./internal/api ./internal/mobile
 fi
 
 # 一行一个导入路径。用 [.] 而不是 \.：同一个正则还要交给 awk，awk -v 会吃掉反斜杠。
-forbidden='^(github[.]com/nagare-project/nagare/internal/(torrentstream|sourceplugin|rules|rulesync)|github[.]com/anacrolix/[^ ]+)(/[^ ]*)?$'
+forbidden='^(github[.]com/nagare-project/nagare/internal/(desktop|tray|torrentstream|sourceplugin|rules|rulesync|api/sources)|github[.]com/anacrolix/[^ ]+)(/[^ ]*)?$'
 # 目标写成 goos/goarch，带 :libmpv 的按 CGO_ENABLED=1 -tags libmpv 查（go list 只解析，不调 C 编译器）。
-# ios/amd64 是 Intel Mac 上的模拟器；android/arm64 留给以后的安卓版（它同样只该引 internal/api 本体）。
-targets="linux/amd64 linux/arm64 darwin/arm64 windows/amd64 ios/arm64 ios/amd64 android/arm64 darwin/arm64:libmpv ios/arm64:libmpv"
+# ios/amd64 是 Intel Mac 上的模拟器；android/arm64 与 android/amd64 覆盖真机与模拟器。
+targets="linux/amd64 linux/arm64 darwin/arm64 windows/amd64 ios/arm64 ios/amd64 android/arm64 android/amd64 darwin/arm64:libmpv ios/arm64:libmpv"
 
 list_deps() { # list_deps <目标> <go list 的其余参数...>
 	local target=$1 platform cgo=0 tags=""
@@ -51,11 +52,11 @@ for target in $targets; do
 	fi
 	hits=$(grep -E "$forbidden" <<<"$deps" || true)
 	if [ -z "$hits" ]; then
-		echo "✓ ${*}（${target}）不依赖磁力 / 来源插件 / 规则引擎"
+		echo "✓ ${*}（${target}）不依赖桌面专属 / 磁力 / 来源插件 / 规则引擎包"
 		continue
 	fi
 	status=1
-	echo "::error::${*}（${target}）依赖了只该经 internal/api/sources 进来的包："
+	echo "::error::${*}（${target}）依赖了禁止引入的桌面或磁力相关包："
 	echo "$hits" | sed 's/^/    /'
 	# 指出是谁直接 import 的：上面那份清单里有传递依赖，修的时候要找的是这一层
 	echo "  直接引入者："
@@ -64,6 +65,6 @@ for target in $targets; do
 done
 
 if [ "$status" -ne 0 ]; then
-	echo "磁力、来源插件、规则引擎相关的代码放进 internal/api/sources（只由桌面版 main 注册），internal/api 只留共用部分。" >&2
+	echo "桌面专属包（desktop/tray）与磁力、来源插件、规则引擎（api/sources）只能由桌面版 main 注册，internal/api 与 internal/mobile 只留跨平台共用部分。" >&2
 fi
 exit "$status"
