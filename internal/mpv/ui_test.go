@@ -1166,3 +1166,406 @@ assert_eq(danmaku.is_open(), false, "start-file closes popover")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "nagare Lua danmaku test failed:\n%s", string(out))
 }
+
+func TestNagareUIDanmakuDualMode(t *testing.T) {
+	luajit, err := exec.LookPath("luajit")
+	if err != nil {
+		t.Skip("luajit not found in PATH")
+	}
+	dir := t.TempDir()
+	root, err := PrepareUIConfig(dir)
+	require.NoError(t, err)
+
+	scriptDir := filepath.Join(root, "scripts", "nagare")
+	harnessPath := filepath.Join(dir, "test_nagare_danmaku_dual_mode.lua")
+	const harness = `
+local script_dir = arg[1]
+package.path = script_dir .. "/?.lua;" .. package.path
+
+local now = 10.0
+local observers = {}
+local events = {}
+local script_messages = {}
+local key_bindings = {}
+local named_key_bindings = {}
+local timers = {}
+local periodic_timers = {}
+local commands = {}
+local prop_calls = {}
+local last_overlay_data = ""
+local overlay_updates = 0
+local json_fixtures = {}
+
+local function make_timer(due, fn)
+	local tm = { due = due, fn = fn, killed = false }
+	function tm:kill()
+		self.killed = true
+	end
+	timers[#timers + 1] = tm
+	return tm
+end
+
+local mp = {}
+function mp.get_time() return now end
+function mp.get_property(name)
+	if name == "platform" then return "darwin" end
+	return nil
+end
+function mp.get_property_bool() return false end
+function mp.get_property_number(_, def) return def or 0 end
+function mp.set_property(name, val)
+	prop_calls[#prop_calls + 1] = { fn = "set_property", name = name, val = val }
+end
+function mp.set_property_bool(name, val)
+	prop_calls[#prop_calls + 1] = { fn = "set_property_bool", name = name, val = val }
+	for _, fn in ipairs(observers[name] or {}) do
+		fn(name, val)
+	end
+end
+function mp.set_property_number(name, val)
+	prop_calls[#prop_calls + 1] = { fn = "set_property_number", name = name, val = val }
+end
+function mp.set_property_native() end
+function mp.enable_key_bindings() end
+function mp.disable_key_bindings() end
+function mp.register_script_message(name, fn)
+	script_messages[name] = fn
+end
+function mp.add_key_binding(_, name, fn)
+	if name then
+		named_key_bindings[name] = fn
+	end
+end
+function mp.commandv(...)
+	commands[#commands + 1] = { ... }
+end
+function mp.create_osd_overlay()
+	local o = { res_x = 0, res_y = 0, data = "" }
+	function o:update()
+		overlay_updates = overlay_updates + 1
+		last_overlay_data = self.data or ""
+	end
+	return o
+end
+function mp.observe_property(name, _, fn)
+	observers[name] = observers[name] or {}
+	observers[name][#observers[name] + 1] = fn
+end
+function mp.register_event(name, fn)
+	events[name] = events[name] or {}
+	events[name][#events + 1] = fn
+end
+function mp.set_key_bindings(list, section)
+	key_bindings[section] = {}
+	for _, entry in ipairs(list) do
+		key_bindings[section][entry[1]] = { up = entry[2], down = entry[3] }
+	end
+end
+function mp.add_timeout(sec, fn)
+	return make_timer(now + sec, fn)
+end
+function mp.add_periodic_timer(interval, fn)
+	local tm = { interval = interval, next_due = now + interval, fn = fn, killed = false }
+	function tm:kill() self.killed = true end
+	periodic_timers[#periodic_timers + 1] = tm
+	return tm
+end
+
+package.preload["mp"] = function() return mp end
+package.preload["mp.utils"] = function()
+	return {
+		parse_json = function(s) return json_fixtures[s] end,
+	}
+end
+
+local function emit_prop(name, val)
+	for _, fn in ipairs(observers[name] or {}) do
+		fn(name, val)
+	end
+end
+
+local function push_state(key, tbl)
+	json_fixtures[key] = tbl
+	script_messages["state"](key)
+end
+
+local function advance(dt)
+	local target = now + dt
+	while true do
+		local next_t, next_kind, next_item = nil, nil, nil
+		for _, tm in ipairs(timers) do
+			if not tm.killed and tm.due <= target + 1e-9 then
+				if not next_t or tm.due < next_t then
+					next_t, next_kind, next_item = tm.due, "once", tm
+				end
+			end
+		end
+		for _, pt in ipairs(periodic_timers) do
+			if not pt.killed and pt.next_due <= target + 1e-9 then
+				if not next_t or pt.next_due < next_t then
+					next_t, next_kind, next_item = pt.next_due, "periodic", pt
+				end
+			end
+		end
+		if not next_t then
+			break
+		end
+		now = next_t
+		if next_kind == "once" then
+			next_item.killed = true
+			next_item.fn()
+		else
+			next_item.next_due = next_item.next_due + next_item.interval
+			next_item.fn()
+		end
+	end
+	now = target
+end
+
+local function nagare_events()
+	local out = {}
+	for _, c in ipairs(commands) do
+		if c[1] == "script-message" and c[2] == "nagare-event" then
+			local ev = {}
+			for i = 3, #c do
+				ev[#ev + 1] = c[i]
+			end
+			out[#out + 1] = ev
+		end
+	end
+	return out
+end
+
+local function clear_records()
+	commands = {}
+	prop_calls = {}
+end
+
+local function assert_eq(got, want, msg)
+	if got ~= want then
+		error(string.format("%s: got %s, want %s", msg, tostring(got), tostring(want)), 2)
+	end
+end
+
+local function assert_contains(haystack, needle, msg)
+	if not haystack:find(needle, 1, true) then
+		error(string.format("%s: expected overlay to contain %q", msg, needle), 2)
+	end
+end
+
+local function assert_not_contains(haystack, needle, msg)
+	if haystack:find(needle, 1, true) then
+		error(string.format("%s: expected overlay NOT to contain %q", msg, needle), 2)
+	end
+end
+
+local function assert_no_sub_visibility_calls(msg)
+	for _, call in ipairs(prop_calls) do
+		if call.fn == "set_property_bool" and (call.name == "sub-visibility" or call.name == "secondary-sub-visibility") then
+			error(string.format("%s: unexpected %s(%s, %s)", msg, call.fn, tostring(call.name), tostring(call.val)), 2)
+		end
+	end
+end
+
+dofile(script_dir .. "/main.lua")
+local core = require("core")
+local tracks = require("tracks")
+local menu = require("menu")
+local S = core.S
+
+local played_wave_tag = "\\1c&HFFFFFF&\\1a&HB3&\\p1}m "
+
+emit_prop("osd-dimensions", { w = 1280, h = 720 })
+emit_prop("duration", 1440)
+emit_prop("time-pos", 720)
+emit_prop("pause", true)
+
+-- =========================================================================
+-- 1. nativeRender = true, count > 0, visible = true / false (无 ASS 弹幕轨)
+-- =========================================================================
+emit_prop("track-list", {
+	{ id = 1, type = "sub", lang = "chs", title = "简日双语", external = false },
+})
+emit_prop("sid", 1)
+emit_prop("secondary-sid", false)
+emit_prop("sub-visibility", true)
+emit_prop("secondary-sub-visibility", true)
+push_state("native_on", {
+	title = "葬送的芙莉莲",
+	danmaku = {
+		nativeRender = true,
+		visible = true,
+		count = 1834,
+		heatmap = { 0.1, 0.5, 1.0, 0.4 },
+	},
+})
+advance(0.05)
+
+assert_eq(tracks.has_danmaku(), true, "nativeRender count>0 has_danmaku")
+assert_eq(tracks.danmaku_visible(), true, "nativeRender visible=true danmaku_visible")
+assert_contains(last_overlay_data, played_wave_tag, "nativeRender heatmap shown when visible=true")
+
+-- 无 nagare-danmaku ASS 轨时 subtitle_items() 正常工作
+local subs = tracks.subtitle_items()
+assert_eq(#subs, 2, "nativeRender subtitle_items count")
+assert_eq(subs[1].label, "关闭字幕", "nativeRender subtitle off label")
+assert_eq(subs[1].checked, false, "nativeRender subtitle off unchecked when sid=1")
+assert_eq(subs[2].checked, true, "nativeRender dialogue sub checked")
+clear_records()
+subs[1].action()
+assert_eq(#prop_calls, 1, "nativeRender subtitle off emits one set_property")
+assert_eq(prop_calls[1].fn, "set_property", "nativeRender subtitle off fn")
+assert_eq(prop_calls[1].name, "sid", "nativeRender subtitle off prop")
+assert_eq(prop_calls[1].val, "no", "nativeRender subtitle off val")
+
+-- 切回 sid=1，测试 toggle_danmaku() 隐藏弹幕：不碰 sub-visibility / secondary-sub-visibility，乐观更新并立即重绘
+emit_prop("sid", 1)
+advance(0.05)
+clear_records()
+local updates_before = overlay_updates
+named_key_bindings["toggle-danmaku"]()
+assert_eq(S.danmaku.visible, false, "nativeRender toggle optimistically sets visible=false")
+assert_eq(tracks.danmaku_visible(), false, "nativeRender danmaku_visible becomes false")
+assert_eq(S.toast and S.toast.text, "弹幕：已隐藏", "nativeRender hide toast")
+assert_no_sub_visibility_calls("nativeRender hide must not touch mpv sub visibility")
+local evs = nagare_events()
+assert_eq(#evs, 1, "nativeRender hide emits one nagare-event")
+assert_eq(evs[1][1], "danmaku", "nativeRender hide event name")
+assert_eq(evs[1][2], "hidden", "nativeRender hide event arg")
+advance(0.05)
+assert(overlay_updates > updates_before, "nativeRender hide triggers UI redraw")
+assert_not_contains(last_overlay_data, played_wave_tag, "nativeRender heatmap hides immediately")
+
+-- 右键菜单在 nativeRender 下显示「弹幕 / 关 · D」
+named_key_bindings["menu"]()
+advance(0.05)
+assert_eq(menu.is_open(), true, "context menu opens in nativeRender mode")
+assert_contains(last_overlay_data, "关 · D", "context menu shows danmaku off hint in nativeRender")
+menu.close()
+advance(0.05)
+
+-- 再次 toggle_danmaku() 重新显示弹幕
+clear_records()
+updates_before = overlay_updates
+tracks.toggle_danmaku()
+assert_eq(S.danmaku.visible, true, "nativeRender toggle optimistically sets visible=true")
+assert_eq(tracks.danmaku_visible(), true, "nativeRender danmaku_visible becomes true")
+assert_eq(S.toast and S.toast.text, "弹幕：已显示", "nativeRender show toast")
+assert_no_sub_visibility_calls("nativeRender show must not touch mpv sub visibility")
+evs = nagare_events()
+assert_eq(#evs, 1, "nativeRender show emits one nagare-event")
+assert_eq(evs[1][1], "danmaku", "nativeRender show event name")
+assert_eq(evs[1][2], "shown", "nativeRender show event arg")
+advance(0.05)
+assert(overlay_updates > updates_before, "nativeRender show triggers UI redraw")
+assert_contains(last_overlay_data, played_wave_tag, "nativeRender heatmap reappears immediately")
+
+-- =========================================================================
+-- 2. nativeRender = true, count == 0
+-- =========================================================================
+push_state("native_empty", {
+	title = "葬送的芙莉莲",
+	danmaku = {
+		nativeRender = true,
+		visible = true,
+		count = 0,
+		heatmap = { 0.2, 0.8 },
+	},
+})
+advance(0.05)
+
+assert_eq(tracks.has_danmaku(), false, "nativeRender count==0 has_danmaku is false")
+assert_eq(tracks.danmaku_visible(), false, "nativeRender count==0 danmaku_visible is false")
+assert_not_contains(last_overlay_data, played_wave_tag, "nativeRender count==0 hides heatmap")
+
+clear_records()
+tracks.toggle_danmaku()
+assert_eq(S.toast and S.toast.text, "这一集没有弹幕", "nativeRender count==0 toggle toasts no danmaku")
+assert_eq(#nagare_events(), 0, "nativeRender count==0 toggle emits zero nagare-events")
+assert_no_sub_visibility_calls("nativeRender count==0 toggle does not touch sub visibility")
+assert_eq(S.danmaku.visible, true, "nativeRender count==0 toggle does not mutate visible")
+
+-- =========================================================================
+-- 3. nativeRender = false（以及省略 / S.danmaku = nil）：ASS 回退模式保持原行为
+-- =========================================================================
+emit_prop("track-list", {
+	{ id = 1, type = "sub", lang = "chs", title = "简日双语", external = false },
+	{ id = 2, type = "sub", title = "nagare-danmaku", external = true },
+})
+emit_prop("sid", 1)
+emit_prop("secondary-sid", 2)
+emit_prop("secondary-sub-visibility", true)
+emit_prop("sub-visibility", true)
+push_state("ass_fallback_false", {
+	title = "葬送的芙莉莲",
+	danmaku = {
+		nativeRender = false,
+		visible = false, -- ASS 模式下以 mpv secondary-sub-visibility 为准
+		count = 1834,
+	},
+})
+advance(0.05)
+
+assert_eq(tracks.has_danmaku(), true, "ASS secondary has_danmaku")
+assert_eq(tracks.danmaku_visible(), true, "ASS secondary follows secondary-sub-visibility")
+
+clear_records()
+tracks.toggle_danmaku()
+assert_eq(#prop_calls, 1, "ASS secondary toggle sets one mpv property")
+assert_eq(prop_calls[1].fn, "set_property_bool", "ASS secondary uses set_property_bool")
+assert_eq(prop_calls[1].name, "secondary-sub-visibility", "ASS secondary toggles secondary-sub-visibility")
+assert_eq(prop_calls[1].val, false, "ASS secondary sets false")
+evs = nagare_events()
+assert_eq(#evs, 1, "ASS secondary hide emits one nagare-event")
+assert_eq(evs[1][1], "danmaku", "ASS secondary hide event name")
+assert_eq(evs[1][2], "hidden", "ASS secondary hide event arg")
+assert_eq(S.toast and S.toast.text, "弹幕：已隐藏", "ASS secondary hide toast")
+
+-- ASS 主轨模式（nativeRender 省略）
+S.danmaku = nil
+emit_prop("track-list", {
+	{ id = 2, type = "sub", title = "nagare-danmaku", external = true },
+})
+emit_prop("sid", 2)
+emit_prop("secondary-sid", false)
+emit_prop("sub-visibility", true)
+advance(0.05)
+
+assert_eq(tracks.has_danmaku(), true, "ASS primary (omitted danmaku) has_danmaku")
+assert_eq(tracks.danmaku_visible(), true, "ASS primary follows sub-visibility")
+
+clear_records()
+tracks.toggle_danmaku()
+assert_eq(#prop_calls, 1, "ASS primary toggle sets one mpv property")
+assert_eq(prop_calls[1].fn, "set_property_bool", "ASS primary uses set_property_bool")
+assert_eq(prop_calls[1].name, "sub-visibility", "ASS primary toggles sub-visibility")
+assert_eq(prop_calls[1].val, false, "ASS primary sets false")
+evs = nagare_events()
+assert_eq(#evs, 1, "ASS primary hide emits one nagare-event")
+assert_eq(evs[1][1], "danmaku", "ASS primary hide event name")
+assert_eq(evs[1][2], "hidden", "ASS primary hide event arg")
+
+-- ASS 回退模式下没有 nagare-danmaku 轨时，即使 S.danmaku.count > 0 也应报告无弹幕
+emit_prop("track-list", {
+	{ id = 1, type = "sub", lang = "chs", title = "简日双语", external = false },
+})
+emit_prop("sid", 1)
+emit_prop("secondary-sid", false)
+push_state("ass_no_track", {
+	title = "葬送的芙莉莲",
+	danmaku = {
+		nativeRender = false,
+		visible = true,
+		count = 500,
+	},
+})
+advance(0.05)
+assert_eq(tracks.has_danmaku(), false, "ASS mode without nagare-danmaku track has_danmaku is false")
+assert_eq(tracks.danmaku_visible(), false, "ASS mode without nagare-danmaku track danmaku_visible is false")
+`
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harness), 0o600))
+
+	cmd := exec.Command(luajit, harnessPath, scriptDir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "nagare Lua danmaku dual-mode test failed:\n%s", string(out))
+}

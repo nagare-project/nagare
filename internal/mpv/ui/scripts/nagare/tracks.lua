@@ -49,11 +49,22 @@ local function danmaku_mode()
 	return nil
 end
 
+-- 原生渲染模式（macOS 桌面端）：弹幕由宿主叠层直接绘制，不再挂载 ASS 字幕轨
+local function is_native_render()
+	return type(S.danmaku) == "table" and S.danmaku.nativeRender == true
+end
+
 function M.has_danmaku()
+	if is_native_render() then
+		return (tonumber(S.danmaku.count) or 0) > 0
+	end
 	return danmaku_mode() ~= nil
 end
 
 function M.danmaku_visible()
+	if is_native_render() then
+		return M.has_danmaku() and (S.danmaku.visible == true)
+	end
 	local mode = danmaku_mode()
 	if mode == "secondary" then
 		return S.secondary_visible
@@ -64,6 +75,18 @@ function M.danmaku_visible()
 end
 
 function M.toggle_danmaku()
+	if is_native_render() then
+		if not M.has_danmaku() then
+			core.toast("这一集没有弹幕")
+			return
+		end
+		local visible = not M.danmaku_visible()
+		S.danmaku.visible = visible
+		core.send("danmaku", visible and "shown" or "hidden")
+		core.toast(visible and "弹幕：已显示" or "弹幕：已隐藏")
+		core.request_render()
+		return
+	end
 	local mode = danmaku_mode()
 	if not mode then
 		core.toast("这一集没有弹幕")
@@ -78,12 +101,13 @@ end
 function M.subtitle_items()
 	local items = {}
 	local dm = danmaku_track_id()
+	local is_dm_primary = dm ~= nil and S.sid == dm
 	-- 弹幕占着主轨时，对白字幕本来就是关着的；这时再点「关闭字幕」会把弹幕一起关掉
-	local none = S.sid == false or S.sid == nil or S.sid == "no" or S.sid == dm
+	local none = S.sid == false or S.sid == nil or S.sid == "no" or is_dm_primary
 	items[#items + 1] = {
 		label = "关闭字幕", checked = none,
 		action = function()
-			if S.sid ~= dm then
+			if not is_dm_primary then
 				mp.set_property("sid", "no")
 			end
 		end,
