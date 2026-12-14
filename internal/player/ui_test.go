@@ -159,10 +159,10 @@ func TestUIScriptOptsPassMPVPathToThumbnailer(t *testing.T) {
 
 func TestDanmakuOptionsDefaultsAndClamping(t *testing.T) {
 	opts, style := danmakuOptionsFromConfig(store.PlayerConfig{})
-	assert.Equal(t, uiDanmakuStyle{Opacity: 75, Area: 0.75, FontSize: 48, ScrollDur: 11.0}, style)
+	assert.Equal(t, uiDanmakuStyle{Opacity: 75, Area: 0.75, FontSize: 50, ScrollDur: 11.0}, style)
 	assert.InDelta(t, 0.75, opts.Opacity, 1e-6)
 	assert.InDelta(t, 0.75, opts.DisplayRatio, 1e-6)
-	assert.Equal(t, 48, opts.FontSize)
+	assert.Equal(t, 50, opts.FontSize)
 	assert.InDelta(t, 11.0, opts.ScrollDuration, 1e-6)
 
 	loOp, hiFS := 1, 999
@@ -175,11 +175,18 @@ func TestDanmakuOptionsDefaultsAndClamping(t *testing.T) {
 			ScrollDur:    &hiDur,
 		},
 	})
-	assert.Equal(t, uiDanmakuStyle{Opacity: 10, Area: 0.25, FontSize: 80, ScrollDur: 24.0}, style)
+	assert.Equal(t, uiDanmakuStyle{Opacity: 10, Area: 0.25, FontSize: 100, ScrollDur: 24.0}, style)
 	assert.InDelta(t, 0.10, opts.Opacity, 1e-6)
 	assert.InDelta(t, 0.25, opts.DisplayRatio, 1e-6)
-	assert.Equal(t, 80, opts.FontSize)
+	assert.Equal(t, 100, opts.FontSize)
 	assert.InDelta(t, 24.0, opts.ScrollDuration, 1e-6)
+
+	loFS := 1
+	optsLo, styleLo := danmakuOptionsFromConfig(store.PlayerConfig{
+		Danmaku: &store.DanmakuConfig{FontSize: &loFS},
+	})
+	assert.Equal(t, 10, styleLo.FontSize)
+	assert.Equal(t, 10, optsLo.FontSize)
 }
 
 func TestUIStateForCarriesDanmakuContract(t *testing.T) {

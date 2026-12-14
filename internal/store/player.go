@@ -5,7 +5,7 @@ package store
 type DanmakuConfig struct {
 	Opacity      *int     `json:"opacity,omitempty"`      // 10..100, nil=default (75)
 	DisplayRatio *float64 `json:"displayRatio,omitempty"` // 0.25..1.0, nil=default (0.75)
-	FontSize     *int     `json:"fontSize,omitempty"`     // 1920x1080 canvas px, nil=default (48)
+	FontSize     *int     `json:"fontSize,omitempty"`     // 10..100 (1920x1080 canvas px), nil=default (50)
 	ScrollDur    *float64 `json:"scrollDur,omitempty"`    // scroll duration in seconds, nil=default (11)
 }
 

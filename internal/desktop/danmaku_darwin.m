@@ -1326,8 +1326,9 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
   }
   if (!hasWork) return;
 
-  CGFloat scaledFontSize = MAX(8.0, (CGFloat)_payload.fontSize * canvasScale);
-  CGFloat outlinePt = MAX(0.8, (CGFloat)kBaseOutlineWidth * canvasScale);
+  CGFloat scaledFontSize = MAX(4.0, (CGFloat)_payload.fontSize * canvasScale);
+  CGFloat baseOutline = MIN((CGFloat)kBaseOutlineWidth, (CGFloat)_payload.fontSize * 0.045);
+  CGFloat outlinePt = MAX(0.6, baseOutline * canvasScale);
   float layerOpacity = (float)_payload.opacity;
   double viewW = bounds.size.width;
   NSString *fontName = _payload.fontName;

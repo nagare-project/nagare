@@ -930,7 +930,7 @@ local base_state = {
 		episodeId = 1012,
 		opacity = 75,
 		area = 0.75,
-		fontSize = 48,
+		fontSize = 50,
 		scrollDur = 11,
 		heatmap = { 0.1, 0.4, 0.8, 1.0, 0.5, 0.2 },
 		episodes = base_episodes,
@@ -1013,7 +1013,7 @@ assert_eq(#evs, 1, "debounced danmaku-style emitted after 0.15s")
 assert_eq(evs[1][1], "danmaku-style", "event name is danmaku-style")
 assert_eq(evs[1][2], "28", "debounced opacity is 28")
 assert_eq(evs[1][3], "0.75", "area preserved")
-assert_eq(evs[1][4], "48", "fontSize preserved")
+assert_eq(evs[1][4], "50", "fontSize preserved")
 assert_eq(evs[1][5], "11.0", "scrollDur preserved")
 
 -- 继续拖到最右并松手：立即发送最终值
@@ -1040,6 +1040,37 @@ evs = nagare_events()
 assert_eq(#evs, 1, "area release emits danmaku-style")
 assert_eq(evs[1][3], "0.25", "area updated to 0.25")
 
+-- 拖动弹幕字号滑块：10..100 按步长 10 吸附
+local fs_el = core.find_element("dm_slider_fontSize")
+assert(fs_el ~= nil, "fontSize slider element exists")
+local fs_y = (fs_el.y1 + fs_el.y2) / 2
+clear_commands()
+emit_prop("mouse-pos", { x = fs_el.x1, y = fs_y, hover = true })
+advance(0.04)
+mouse_down()
+mouse_up()
+evs = nagare_events()
+assert_eq(#evs, 1, "fontSize min emits danmaku-style")
+assert_eq(evs[1][4], "10", "fontSize snaps to min 10")
+
+clear_commands()
+emit_prop("mouse-pos", { x = fs_el.x1 + (fs_el.x2 - fs_el.x1) * (2 / 9), y = fs_y, hover = true })
+advance(0.04)
+mouse_down()
+mouse_up()
+evs = nagare_events()
+assert_eq(#evs, 1, "fontSize step emits danmaku-style")
+assert_eq(evs[1][4], "30", "fontSize snaps by step 10 to 30")
+
+clear_commands()
+emit_prop("mouse-pos", { x = fs_el.x2, y = fs_y, hover = true })
+advance(0.04)
+mouse_down()
+mouse_up()
+evs = nagare_events()
+assert_eq(#evs, 1, "fontSize max emits danmaku-style")
+assert_eq(evs[1][4], "100", "fontSize snaps to max 100")
+
 -- 点击「恢复默认」：发 danmaku-reset 并重置显示
 clear_commands()
 click_elem("dm_reset")
@@ -1048,6 +1079,7 @@ assert_eq(#evs, 1, "reset emits one event")
 assert_eq(evs[1][1], "danmaku-reset", "event name is danmaku-reset")
 assert_contains(last_overlay_data, "75%", "opacity reset to 75%")
 assert_contains(last_overlay_data, "3/4屏", "area reset to 3/4屏")
+assert_contains(last_overlay_data, "}50", "fontSize reset to 50")
 
 -- 3. 点击「更换」切到缓存剧集视图（0 网络请求）
 clear_commands()

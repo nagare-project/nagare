@@ -38,7 +38,7 @@ local POPOVER_ABOVE_SEEK = 38
 local DEFAULTS = {
 	opacity = 75,
 	area = 0.75,
-	fontSize = 48,
+	fontSize = 50,
 	scrollDur = 11,
 }
 
@@ -47,14 +47,6 @@ local AREA_STOPS = {
 	{ label = "半屏", val = 0.50 },
 	{ label = "3/4屏", val = 0.75 },
 	{ label = "满屏", val = 0.95 },
-}
-
-local FONT_STOPS = {
-	{ label = "极小", val = 36 },
-	{ label = "较小", val = 42 },
-	{ label = "标准", val = 48 },
-	{ label = "较大", val = 56 },
-	{ label = "极大", val = 64 },
 }
 
 local SPEED_STOPS = {
@@ -66,9 +58,9 @@ local SPEED_STOPS = {
 }
 
 local SLIDERS = {
-	{ key = "opacity", id = "dm_slider_opacity", label = "不透明度", min = 10, max = 100 },
+	{ key = "opacity", id = "dm_slider_opacity", label = "不透明度", min = 10, max = 100, suffix = "%" },
 	{ key = "area", id = "dm_slider_area", label = "显示区域", stops = AREA_STOPS },
-	{ key = "fontSize", id = "dm_slider_fontSize", label = "弹幕字号", stops = FONT_STOPS },
+	{ key = "fontSize", id = "dm_slider_fontSize", label = "弹幕字号", min = 10, max = 100, step = 10 },
 	{ key = "scrollDur", id = "dm_slider_scrollDur", label = "滚动速度", stops = SPEED_STOPS },
 }
 
@@ -149,7 +141,8 @@ local function slider_value_text(sl)
 		local idx = nearest_stop_index(sl.stops, vals[sl.key])
 		return sl.stops[idx].label, false
 	end
-	return string.format("%d%%", math.floor((vals[sl.key] or DEFAULTS.opacity) + 0.5)), true
+	local n = math.floor((vals[sl.key] or DEFAULTS[sl.key] or sl.min) + 0.5)
+	return tostring(n) .. (sl.suffix or ""), true
 end
 
 local function dm_state()
@@ -199,6 +192,10 @@ local function apply_slider_x(sl, mx)
 	if sl.stops then
 		local idx = clamp(math.floor(t * (#sl.stops - 1) + 0.5) + 1, 1, #sl.stops)
 		next_val = sl.stops[idx].val
+	elseif sl.step then
+		local steps = math.floor((sl.max - sl.min) / sl.step + 0.5)
+		local idx = clamp(math.floor(t * steps + 0.5), 0, steps)
+		next_val = clamp(sl.min + idx * sl.step, sl.min, sl.max)
 	else
 		next_val = math.floor(sl.min + t * (sl.max - sl.min) + 0.5)
 	end
@@ -319,7 +316,7 @@ function M.on_state_update()
 			vals.area = AREA_STOPS[nearest_stop_index(AREA_STOPS, dm.area)].val
 		end
 		if tonumber(dm.fontSize) then
-			vals.fontSize = FONT_STOPS[nearest_stop_index(FONT_STOPS, dm.fontSize)].val
+			vals.fontSize = clamp(math.floor(tonumber(dm.fontSize) + 0.5), 10, 100)
 		end
 		if tonumber(dm.scrollDur) then
 			vals.scrollDur = SPEED_STOPS[nearest_stop_index(SPEED_STOPS, dm.scrollDur)].val

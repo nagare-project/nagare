@@ -27,9 +27,9 @@ const (
 	danmakuDefaultArea      = 0.75
 	danmakuMinArea          = 0.25
 	danmakuMaxArea          = 1.0
-	danmakuDefaultFontSize  = 48
-	danmakuMinFontSize      = 24
-	danmakuMaxFontSize      = 80
+	danmakuDefaultFontSize  = 50
+	danmakuMinFontSize      = 10
+	danmakuMaxFontSize      = 100
 	danmakuDefaultScrollDur = 11.0
 	danmakuMinScrollDur     = 4.0
 	danmakuMaxScrollDur     = 24.0
