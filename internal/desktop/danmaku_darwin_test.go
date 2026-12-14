@@ -147,6 +147,43 @@ func TestDanmakuScrollXAndDivByZeroGuard(t *testing.T) {
 	assert.InDelta(t, -300.0, xEnd, 1e-6)
 }
 
+func TestDanmakuCanvasRectLetterboxAndPillarbox(t *testing.T) {
+	// 16:9 精确匹配（1920x1080）
+	scale, ox, oy, cw, ch, ok := danmakuCanvasRect(1920, 1080, 1920, 1080)
+	require.True(t, ok)
+	assert.InDelta(t, 1.0, scale, 1e-6)
+	assert.InDelta(t, 0.0, ox, 1e-6)
+	assert.InDelta(t, 0.0, oy, 1e-6)
+	assert.InDelta(t, 1920.0, cw, 1e-6)
+	assert.InDelta(t, 1080.0, ch, 1e-6)
+
+	// 16:10 MacBook 窗口（1280x800）：水平撑满 1280，16:9 画面高 720，上下各留 40pt 黑边偏移
+	scale, ox, oy, cw, ch, ok = danmakuCanvasRect(1280, 800, 1920, 1080)
+	require.True(t, ok)
+	assert.InDelta(t, 1280.0/1920.0, scale, 1e-6)
+	assert.InDelta(t, 0.0, ox, 1e-6)
+	assert.InDelta(t, 40.0, oy, 1e-6)
+	assert.InDelta(t, 1280.0, cw, 1e-6)
+	assert.InDelta(t, 720.0, ch, 1e-6)
+
+	// 21:9 超宽屏（2560x1080）：垂直撑满 1080，16:9 画面宽 1920，左右各留 320pt 偏移
+	scale, ox, oy, cw, ch, ok = danmakuCanvasRect(2560, 1080, 1920, 1080)
+	require.True(t, ok)
+	assert.InDelta(t, 1.0, scale, 1e-6)
+	assert.InDelta(t, 320.0, ox, 1e-6)
+	assert.InDelta(t, 0.0, oy, 1e-6)
+	assert.InDelta(t, 1920.0, cw, 1e-6)
+	assert.InDelta(t, 1080.0, ch, 1e-6)
+
+	// 非法维度安全拒绝
+	_, _, _, _, _, ok = danmakuCanvasRect(0, 800, 1920, 1080)
+	assert.False(t, ok)
+	_, _, _, _, _, ok = danmakuCanvasRect(1280, -1, 1920, 1080)
+	assert.False(t, ok)
+	_, _, _, _, _, ok = danmakuCanvasRect(math.NaN(), 800, 1920, 1080)
+	assert.False(t, ok)
+}
+
 func TestDanmakuLRU256EvictionAndZeroLeak(t *testing.T) {
 	const cap256 = 256
 	lru := newDanmakuLRU(cap256)

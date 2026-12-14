@@ -616,6 +616,12 @@ func danmakuScrollX(t, start, end, canvasW, itemW float64) (float64, bool) {
 	return float64(out), ok != 0
 }
 
+func danmakuCanvasRect(viewW, viewH, playResX, playResY float64) (scale, offsetX, offsetY, canvasW, canvasH float64, ok bool) {
+	var cs, ox, oy, cw, ch C.double
+	r := C.nagare_danmaku_canvas_rect(C.double(viewW), C.double(viewH), C.double(playResX), C.double(playResY), &cs, &ox, &oy, &cw, &ch)
+	return float64(cs), float64(ox), float64(oy), float64(cw), float64(ch), r != 0
+}
+
 type danmakuFence struct {
 	raw C.nagare_danmaku_fence
 }

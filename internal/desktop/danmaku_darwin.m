@@ -118,6 +118,29 @@ int nagare_danmaku_scroll_x(double t, double start, double end, double canvas_w,
   return 1;
 }
 
+int nagare_danmaku_canvas_rect(double view_w, double view_h, double play_res_x, double play_res_y, double *out_scale,
+                               double *out_offset_x, double *out_offset_y, double *out_canvas_w,
+                               double *out_canvas_h) {
+  if (!isfinite(view_w) || !isfinite(view_h) || !isfinite(play_res_x) || !isfinite(play_res_y)) return 0;
+  if (view_w <= 0 || view_h <= 0 || play_res_x <= 0 || play_res_y <= 0) return 0;
+  double sx = view_w / play_res_x;
+  double sy = view_h / play_res_y;
+  double scale = sx < sy ? sx : sy;
+  if (scale <= 0 || !isfinite(scale)) return 0;
+  double cw = play_res_x * scale;
+  double ch = play_res_y * scale;
+  double ox = (view_w - cw) * 0.5;
+  double oy = (view_h - ch) * 0.5;
+  if (ox < 0) ox = 0;
+  if (oy < 0) oy = 0;
+  if (out_scale) *out_scale = scale;
+  if (out_offset_x) *out_offset_x = ox;
+  if (out_offset_y) *out_offset_y = oy;
+  if (out_canvas_w) *out_canvas_w = cw;
+  if (out_canvas_h) *out_canvas_h = ch;
+  return 1;
+}
+
 // ── 256 项有界 O(1) LRU 缓存（FNV-1a 哈希链 + 双向链表）──
 
 typedef struct nagare_lru_node {
@@ -751,6 +774,7 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
 - (void)clearDanmaku;
 - (void)resetSession;
 - (void)sessionStarted;
+- (void)onStartFile;
 - (void)videoShown;
 - (void)updateTimePos:(double)seconds;
 - (void)updatePaused:(BOOL)paused;
@@ -1050,7 +1074,7 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 }
 
 - (void)renderFrame {
-  if (!_visible || self.hidden || !_payload || _payload->count == 0) {
+  if (!_visible || self.hidden || !_payload || _payload->count == 0 || !_hasTimePos) {
     [self recycleAllActiveLayers];
     return;
   }
@@ -1065,8 +1089,13 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     [self flushGlyphCacheAndActiveLayers];
   }
 
-  CGFloat canvasScale = [self currentCanvasScale];
-  if (canvasScale <= 0) return;
+  double canvasScaleD = 0, canvasOffsetX = 0, canvasOffsetY = 0, canvasW = 0, canvasH = 0;
+  if (!nagare_danmaku_canvas_rect(bounds.size.width, bounds.size.height, _payload.playResX, _payload.playResY,
+                                  &canvasScaleD, &canvasOffsetX, &canvasOffsetY, &canvasW, &canvasH)) {
+    return;
+  }
+  (void)canvasH;
+  CGFloat canvasScale = (CGFloat)canvasScaleD;
   if (fabs(canvasScale - _lastCanvasScale) > 0.001) {
     _lastCanvasScale = canvasScale;
     [self flushGlyphCacheAndActiveLayers];
@@ -1168,12 +1197,12 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
     }
 
     double left = 0;
-    double top = (double)ev->y * (double)canvasScale;
+    double top = canvasOffsetY + (double)ev->y * canvasScaleD;
     if (ev->mode == NAGARE_DANMAKU_MODE_TOP) {
-      left = (viewW - pointW) * 0.5;
+      left = canvasOffsetX + (canvasW - pointW) * 0.5;
     } else if (ev->mode == NAGARE_DANMAKU_MODE_BOTTOM) {
-      left = (viewW - pointW) * 0.5;
-      top = (double)ev->y * (double)canvasScale - pointH;
+      left = canvasOffsetX + (canvasW - pointW) * 0.5;
+      top = canvasOffsetY + (double)ev->y * canvasScaleD - pointH;
     } else {
       if (!nagare_danmaku_scroll_x(t, ev->start, ev->end, viewW, pointW, &left)) {
         [self recycleLayer:layer];
@@ -1254,6 +1283,15 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
   [self updateDisplayLinkState];
 }
 
+// 窗口内切集（MPV_EVENT_START_FILE）：复位时钟锚点，避免新集弹幕在首个 time-pos 到来前误按上集末尾时间戳渲染。
+- (void)onStartFile {
+  _lastTimePos = 0;
+  _lastClockAnchor = CACurrentMediaTime();
+  _hasTimePos = NO;
+  [self recycleAllActiveLayers];
+  [self updateDisplayLinkState];
+}
+
 - (void)videoShown {
   [self updateDisplayLinkState];
   if (_visible && !self.hidden && _payload && _payload->count > 0) {
@@ -1263,11 +1301,13 @@ static CVReturn danmakuDisplayLinkCallback(CVDisplayLinkRef displayLink, const C
 
 - (void)updateTimePos:(double)seconds {
   if (!isfinite(seconds)) return;
+  BOOL firstTimePos = !_hasTimePos;
   _lastTimePos = seconds;
   _lastClockAnchor = CACurrentMediaTime();
   _hasTimePos = YES;
-  // 暂停或拖动时同步刷新一帧，保证拖进度条时弹幕即时跟手。
-  if (_visible && !self.hidden && _payload && _payload->count > 0 && (_paused || _pausedForCache || _seeking)) {
+  // 首个 time-pos 到达、或暂停/拖动时同步刷新一帧，保证起播/切集/拖进度条时弹幕即时对齐。
+  if (_visible && !self.hidden && _payload && _payload->count > 0 &&
+      (firstTimePos || _paused || _pausedForCache || _seeking)) {
     [self renderFrame];
   }
 }
@@ -1366,6 +1406,10 @@ void nagareDanmakuSessionStarted(void) {
   [gDanmakuView sessionStarted];
 }
 
+void nagareDanmakuOnStartFile(void) {
+  [gDanmakuView onStartFile];
+}
+
 void nagareDanmakuVideoShown(void) {
   [gDanmakuView videoShown];
 }
@@ -1409,40 +1453,46 @@ void nagareDanmakuOcclusionChanged(void) {
 }
 
 void nagare_desktop_danmaku_set(const char *json, uint64_t generation) {
-  NSData *data = json ? [NSData dataWithBytes:json length:strlen(json)] : nil;
-  nagareOnMain(^{
-    if (!nagare_danmaku_fence_accept(&gDanmakuFence, generation)) return;
-    if (gDanmakuView) {
-      [gDanmakuView applyPayloadJSONData:data];
-    } else {
-      gPendingDanmakuJSON = data;
-      gHasPendingVisible = NO;
-    }
-  });
+  @autoreleasepool {
+    NSData *data = json ? [[NSData alloc] initWithBytes:json length:strlen(json)] : nil;
+    nagareOnMain(^{
+      if (!nagare_danmaku_fence_accept(&gDanmakuFence, generation)) return;
+      if (gDanmakuView) {
+        [gDanmakuView applyPayloadJSONData:data];
+      } else {
+        gPendingDanmakuJSON = data;
+        gHasPendingVisible = NO;
+      }
+    });
+  }
 }
 
 void nagare_desktop_danmaku_set_visible(int visible, uint64_t generation) {
-  BOOL vis = visible != 0;
-  nagareOnMain(^{
-    if (!nagare_danmaku_fence_accept(&gDanmakuFence, generation)) return;
-    if (gDanmakuView) {
-      [gDanmakuView applyVisible:vis];
-    } else {
-      gHasPendingVisible = YES;
-      gPendingVisible = vis;
-    }
-  });
+  @autoreleasepool {
+    BOOL vis = visible != 0;
+    nagareOnMain(^{
+      if (!nagare_danmaku_fence_accept(&gDanmakuFence, generation)) return;
+      if (gDanmakuView) {
+        [gDanmakuView applyVisible:vis];
+      } else {
+        gHasPendingVisible = YES;
+        gPendingVisible = vis;
+      }
+    });
+  }
 }
 
 void nagare_desktop_danmaku_clear(uint64_t generation) {
-  nagareOnMain(^{
-    if (!nagare_danmaku_fence_accept(&gDanmakuFence, generation)) return;
-    gPendingDanmakuJSON = nil;
-    gHasPendingVisible = NO;
-    if (gDanmakuView) {
-      [gDanmakuView clearDanmaku];
-    }
-  });
+  @autoreleasepool {
+    nagareOnMain(^{
+      if (!nagare_danmaku_fence_accept(&gDanmakuFence, generation)) return;
+      gPendingDanmakuJSON = nil;
+      gHasPendingVisible = NO;
+      if (gDanmakuView) {
+        [gDanmakuView clearDanmaku];
+      }
+    });
+  }
 }
 
 // ───────────────────────── 单测桥接辅助函数 ─────────────────────────

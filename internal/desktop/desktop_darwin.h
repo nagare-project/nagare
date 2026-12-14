@@ -113,6 +113,12 @@ size_t nagare_danmaku_select_active(const nagare_danmaku_event_meta *events, con
 // 对 end <= start 或非有限输入做防除零保护，非法时返回 0，合法时写 *out_x 并返回 1。
 int nagare_danmaku_scroll_x(double t, double start, double end, double canvas_w, double item_w, double *out_x);
 
+// 将逻辑画布（play_res_x x play_res_y）等比居中映射到视口（view_w x view_h），计算缩放比与居中偏移
+// （例如 16:10 屏幕上的上下黑边偏移 offset_y，确保弹幕落在 16:9 画面区内而非黑边中）。合法时返回 1。
+int nagare_danmaku_canvas_rect(double view_w, double view_h, double play_res_x, double play_res_y, double *out_scale,
+                               double *out_offset_x, double *out_offset_y, double *out_canvas_w,
+                               double *out_canvas_h);
+
 // 256 项有界 O(1) LRU 缓存（生产缓存 CGImageRef，单测可注入自定义释放回调验证淘汰与无泄漏）。
 typedef void (*nagare_danmaku_lru_release_fn)(void *value, void *ctx);
 typedef struct nagare_danmaku_lru nagare_danmaku_lru;

@@ -68,6 +68,7 @@ void nagareSpotlightDismissActive(void);
 NSView *nagareMakeDanmakuView(NSRect frame);
 // 播放会话生命周期同步（只在主线程调）。
 void nagareDanmakuSessionStarted(void);
+void nagareDanmakuOnStartFile(void);
 void nagareDanmakuVideoShown(void);
 void nagareDanmakuResetSession(void);
 // mpv 播放时钟与状态同步（由 window_darwin.m 的 handleProperty 转发，只在主线程调）。

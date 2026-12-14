@@ -267,6 +267,9 @@ static void drainEvents(mpv_handle *h) {
     switch (ev->event_id) {
       case MPV_EVENT_NONE:
         return;
+      case MPV_EVENT_START_FILE:
+        nagareDanmakuOnStartFile();
+        break;
       case MPV_EVENT_PROPERTY_CHANGE:
         handleProperty(ev->data);
         break;
