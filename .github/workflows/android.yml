@@ -1,0 +1,73 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - android/**
+      - internal/mobile/**
+      - internal/danmaku/**
+      - design/tokens.json
+      - scripts/android/**
+      - .github/workflows/android.yml
+  pull_request:
+    paths:
+      - android/**
+      - internal/mobile/**
+      - internal/danmaku/**
+      - design/tokens.json
+      - scripts/android/**
+      - .github/workflows/android.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  android:
+    name: Android Core, Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Check internal/api dependency isolation
+        run: scripts/ci/check-api-deps.sh
+
+      - name: Build embedded Go core (arm64-v8a & x86_64)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME || env.ANDROID_NDK_LATEST_HOME }}
+        run: scripts/android/build-go-core.sh arm64-v8a x86_64
+
+      - name: Run Android JVM unit tests
+        working-directory: android
+        run: gradle :app:testDebugUnitTest
+
+      - name: Assemble debug APK
+        working-directory: android
+        run: gradle :app:assembleDebug
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tomoru-android-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+          if-no-files-found: error
