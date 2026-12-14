@@ -67,7 +67,7 @@ func (m *Manager) dandanClient() (dandanClient, bool) {
 // defaultDanmakuFont 返回当前系统对应的默认中文字体，与 design/tokens.json 及 tokens.lua 保持一致。
 func defaultDanmakuFont(goos string) string {
 	switch goos {
-	case "darwin":
+	case "darwin", "ios":
 		return "PingFang SC"
 	case "windows":
 		return "Microsoft YaHei UI"
@@ -401,7 +401,7 @@ func (m *Manager) buildUIDanmaku(sess *session, cfg store.PlayerConfig) *uiDanma
 	_, style := danmakuOptionsFromConfig(cfg)
 
 	sess.mu.Lock()
-	hasTrack := sess.assPath != "" && sess.danmaku.State == "ok"
+	hasTrack := sess.danmaku.State == "ok" && (m.nativeDanmaku() || sess.assPath != "")
 	loading := sess.dmLoading || sess.danmaku.State == "loading"
 	epLabel := sess.dmEpisodeLabel
 	count := sess.danmaku.Count
@@ -424,6 +424,8 @@ func (m *Manager) buildUIDanmaku(sess *session, cfg store.PlayerConfig) *uiDanma
 
 	return &uiDanmaku{
 		HasTrack:      hasTrack,
+		NativeRender:  m.nativeDanmaku(),
+		Visible:       !cfg.DanmakuHidden,
 		Loading:       loading,
 		EpLabel:       epLabel,
 		Count:         count,
@@ -520,9 +522,88 @@ func findDanmakuTrack(pl *mpv.Player) (danmakuID int, dialogueSubs int, err erro
 	return danmakuID, dialogueSubs, nil
 }
 
+func cloneComments(cs []danmaku.Comment) []danmaku.Comment {
+	if len(cs) == 0 {
+		return nil
+	}
+	out := make([]danmaku.Comment, len(cs))
+	copy(out, cs)
+	return out
+}
+
+// clearSessionDanmaku 标记本集弹幕已结束并清空原生渲染层，避免切集或关窗后残留旧弹幕。
+func (m *Manager) clearSessionDanmaku(sess *session) {
+	m.dmRenderMu.Lock()
+	defer m.dmRenderMu.Unlock()
+	if sess != nil {
+		sess.dmEnded = true
+	}
+	if m.opts.DanmakuRenderer != nil {
+		m.opts.DanmakuRenderer.Clear()
+	}
+}
+
+func (m *Manager) setNativeDanmakuVisible(sess *session, visible bool) {
+	if !m.nativeDanmaku() {
+		return
+	}
+	m.dmRenderMu.Lock()
+	defer m.dmRenderMu.Unlock()
+	if sess != nil && sess.dmEnded {
+		return
+	}
+	m.opts.DanmakuRenderer.SetVisible(visible)
+}
+
+func (m *Manager) renderNativeDanmaku(sess *session, expectedSeq uint64, forceVisible bool) {
+	m.renderNativeDanmakuWithConfig(sess, m.playerConfig(), expectedSeq, forceVisible, true)
+}
+
+func (m *Manager) renderNativeDanmakuWithConfig(sess *session, cfg store.PlayerConfig, expectedSeq uint64, forceVisible bool, clearIfEmpty bool) {
+	if !m.nativeDanmaku() || sess == nil {
+		return
+	}
+	opts, _ := danmakuOptionsFromConfig(cfg)
+	visible := forceVisible || !cfg.DanmakuHidden
+
+	m.dmRenderMu.Lock()
+	defer m.dmRenderMu.Unlock()
+	if sess.dmEnded {
+		return
+	}
+	sess.mu.Lock()
+	if expectedSeq > 0 && sess.dmSeq != expectedSeq {
+		sess.mu.Unlock()
+		return
+	}
+	comments := cloneComments(sess.comments)
+	okState := sess.danmaku.State == "ok"
+	sess.mu.Unlock()
+
+	if !okState || len(comments) == 0 {
+		if clearIfEmpty {
+			m.opts.DanmakuRenderer.Clear()
+		}
+		return
+	}
+	payload, _ := danmaku.BuildRenderPayload(comments, opts, visible)
+	if len(payload.Events) == 0 {
+		m.opts.DanmakuRenderer.Clear()
+		return
+	}
+	m.opts.DanmakuRenderer.SetDanmaku(payload)
+}
+
 // reloadDanmakuTrack 通过移除并重挂 nagare-danmaku 轨道实现热重载（不动对白字幕轨，保住轨道标题）。
 func (m *Manager) reloadDanmakuTrack(sess *session) error {
-	if sess == nil || sess.player == nil {
+	if sess == nil {
+		return nil
+	}
+	if m.nativeDanmaku() {
+		m.renderNativeDanmaku(sess, 0, false)
+		return nil
+	}
+	if sess.player == nil {
 		return nil
 	}
 	sess.trackMu.Lock()
@@ -530,14 +611,24 @@ func (m *Manager) reloadDanmakuTrack(sess *session) error {
 	return m.arrangeTracksLocked(sess, true, false)
 }
 
-// mountOrReloadDanmakuTrack 切换弹幕源后把新 ASS 挂上去或单轨替换重载，并确保弹幕可见打开。
-func (m *Manager) mountOrReloadDanmakuTrack(sess *session) {
+// mountOrReloadDanmakuSource 切换弹幕源后把新弹幕推给原生渲染层或挂载/重载 ASS 轨，并确保弹幕可见打开。
+func (m *Manager) mountOrReloadDanmakuSource(sess *session, seq uint64) {
 	if m.opts.Store != nil && m.opts.Store.PlayerConfig().DanmakuHidden {
 		if _, err := m.opts.Store.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = false }); err != nil {
 			log.Printf("player: 恢复弹幕可见设置失败：%v", err)
 		}
 	}
-	if sess == nil || sess.player == nil {
+	if sess == nil {
+		return
+	}
+	if m.nativeDanmaku() {
+		sess.trackMu.Lock()
+		defer sess.trackMu.Unlock()
+		sess.trackMounted = true
+		m.renderNativeDanmaku(sess, seq, true)
+		return
+	}
+	if sess.player == nil {
 		return
 	}
 	sess.trackMu.Lock()
@@ -558,6 +649,10 @@ func setDanmakuVisibility(pl *mpv.Player, dialogueSubs int, visible bool) {
 }
 
 func (m *Manager) rerenderDanmakuLocal(sess *session, cfg store.PlayerConfig) error {
+	if m.nativeDanmaku() {
+		m.renderNativeDanmakuWithConfig(sess, cfg, 0, false, false)
+		return nil
+	}
 	comments := sess.commentsSnapshot()
 	if len(comments) == 0 || sess.assTarget == "" {
 		return nil
@@ -697,29 +792,35 @@ func (m *Manager) switchDanmakuEpisode(sess *session, episodeID int64) {
 			return
 		}
 
-		opts, _ := danmakuOptionsFromConfig(m.opts.Store.PlayerConfig())
-		sess.assWriteMu.Lock()
-		if !sess.isDanmakuSeq(seq) || baseCtx.Err() != nil {
-			sess.assWriteMu.Unlock()
-			return
-		}
-		stats, writeErr := danmaku.WriteFile(sess.assTarget, comments, opts)
-		sess.assWriteMu.Unlock()
-		if writeErr != nil {
-			stale := false
-			sess.mu.Lock()
-			if sess.dmSeq != seq {
-				stale = true
-			} else {
-				sess.dmLoading = false
-			}
-			sess.mu.Unlock()
-			if stale || baseCtx.Err() != nil {
+		opts, _ := danmakuOptionsFromConfig(m.playerConfig())
+		var stats danmaku.Stats
+		if m.nativeDanmaku() {
+			_, stats = danmaku.Layout(comments, opts)
+		} else {
+			sess.assWriteMu.Lock()
+			if !sess.isDanmakuSeq(seq) || baseCtx.Err() != nil {
+				sess.assWriteMu.Unlock()
 				return
 			}
-			m.pushUIState(sess)
-			m.uiToast(sess, "切换弹幕失败", writeErr.Error())
-			return
+			var writeErr error
+			stats, writeErr = danmaku.WriteFile(sess.assTarget, comments, opts)
+			sess.assWriteMu.Unlock()
+			if writeErr != nil {
+				stale := false
+				sess.mu.Lock()
+				if sess.dmSeq != seq {
+					stale = true
+				} else {
+					sess.dmLoading = false
+				}
+				sess.mu.Unlock()
+				if stale || baseCtx.Err() != nil {
+					return
+				}
+				m.pushUIState(sess)
+				m.uiToast(sess, "切换弹幕失败", writeErr.Error())
+				return
+			}
 		}
 
 		dur := 0.0
@@ -766,7 +867,9 @@ func (m *Manager) switchDanmakuEpisode(sess *session, episodeID int64) {
 		sess.comments = comments
 		sess.heatmap = hm
 		sess.heatmapWithDuration = hmWithDur
-		sess.assPath = sess.assTarget
+		if !m.nativeDanmaku() {
+			sess.assPath = sess.assTarget
+		}
 		sess.danmaku = DanmakuInfo{State: "ok", Count: stats.Converted}
 		sess.dmLoading = false
 		if lbl, t := episodeInfoFromList(sess.dmEpisodes, episodeID); lbl != "" {
@@ -795,7 +898,7 @@ func (m *Manager) switchDanmakuEpisode(sess *session, episodeID int64) {
 		if sess.item.FileID != "" && m.opts.Store != nil {
 			m.saveBinding(sess.item.FileID, updatedBinding)
 		}
-		m.mountOrReloadDanmakuTrack(sess)
+		m.mountOrReloadDanmakuSource(sess, seq)
 		m.pushUIState(sess)
 		toastTitle := "已切换弹幕"
 		if epLabel != "" {

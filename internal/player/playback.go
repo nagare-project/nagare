@@ -80,12 +80,16 @@ func (m *Manager) newSession(pb *playback, src MediaSource, item library.Item, t
 		cancelResolve()
 		cancelUI()
 	}
+	assTarget := ""
+	if !m.nativeDanmaku() {
+		assTarget = filepath.Join(m.opts.RuntimeDir, "danmaku-"+random.Hex(8)+".ass")
+	}
 	return &session{
 		src:          src,
 		item:         item,
 		player:       pb.player,
 		danmakuReady: make(chan struct{}),
-		assTarget:    filepath.Join(m.opts.RuntimeDir, "danmaku-"+random.Hex(8)+".ass"),
+		assTarget:    assTarget,
 		ctx:          ctx,
 		cancel:       cancel,
 		uiCtx:        uiCtx,
@@ -402,6 +406,7 @@ func (m *Manager) endWindow(w *windowLoop) {
 // 换集那边在这之后再调 sess.cancel()。
 func (m *Manager) endEpisode(pb *playback, sess *session, st mpv.State, endedByEOF bool) {
 	sess.endOnce.Do(func() {
+		m.clearSessionDanmaku(sess)
 		m.flushProgressAt(sess, st, endedByEOF)
 		// 后台解析可能在此之后才落盘（关窗时它照样做完），残留由启动时的 SweepRuntimeDir 兜底清掉。
 		if sess.assTarget != "" {

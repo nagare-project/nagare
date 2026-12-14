@@ -56,6 +56,8 @@ type session struct {
 	// trackMu 串行化对 mpv 弹幕轨的挂载与热重载，避免初始编排与手动换源并发重复 sub-add。
 	trackMu      sync.Mutex
 	trackMounted bool
+	// dmEnded 由 Manager.dmRenderMu 保护：本集收尾或切走后置 true，阻止滞后任务再向原生渲染器写入。
+	dmEnded bool
 	// endOnce：收尾（最后一次进度、删弹幕文件、回写账号）每集恰好一次。
 	endOnce sync.Once
 	// syncOnce：「看完」回写每集至多发一次。
@@ -253,7 +255,20 @@ type mpvTrack struct {
 //
 // 任何一步失败都只降级弹幕，绝不影响播放本身。
 func (m *Manager) arrangeTracks(sess *session) {
-	if sess == nil || sess.player == nil {
+	if sess == nil {
+		return
+	}
+	if m.nativeDanmaku() {
+		sess.trackMu.Lock()
+		defer sess.trackMu.Unlock()
+		if sess.trackMounted || sess.hasManualDanmaku() {
+			return
+		}
+		sess.trackMounted = true
+		m.renderNativeDanmaku(sess, 0, false)
+		return
+	}
+	if sess.player == nil {
 		return
 	}
 	sess.trackMu.Lock()
@@ -268,6 +283,9 @@ func (m *Manager) arrangeTracks(sess *session) {
 // mpv 0.41 的 sub-reload <id> 会把自定义 title 抹成文件名并抢占主轨 sid（取消对白字幕），
 // 用 sub-remove + sub-add 才能在不碰主轨对白字幕的前提下保住 nagare-danmaku 标题并支持连续热重载。
 func (m *Manager) arrangeTracksLocked(sess *session, replace bool, forceVisible bool) error {
+	if m.nativeDanmaku() {
+		return nil
+	}
 	assPath := sess.assPathSnapshot()
 	if assPath == "" {
 		return nil

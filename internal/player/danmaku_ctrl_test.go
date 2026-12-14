@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/nagare-project/nagare/internal/animego"
 	"github.com/nagare-project/nagare/internal/danmaku"
+	"github.com/nagare-project/nagare/internal/library"
 	"github.com/nagare-project/nagare/internal/mpv/mpvtest"
 	"github.com/nagare-project/nagare/internal/store"
 )
@@ -897,14 +900,36 @@ func TestDanmakuSearchFiltersMissingIDsAndPickAnimeInvalidToasts(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
+func TestDefaultDanmakuFont(t *testing.T) {
+	cases := []struct {
+		goos string
+		want string
+	}{
+		{goos: "darwin", want: "PingFang SC"},
+		{goos: "ios", want: "PingFang SC"},
+		{goos: "windows", want: "Microsoft YaHei UI"},
+		{goos: "linux", want: "Noto Sans CJK SC"},
+		{goos: "android", want: "Noto Sans CJK SC"},
+		{goos: "freebsd", want: "Noto Sans CJK SC"},
+		{goos: "", want: "Noto Sans CJK SC"},
+	}
+	for _, tc := range cases {
+		t.Run("os="+tc.goos, func(t *testing.T) {
+			assert.Equal(t, tc.want, defaultDanmakuFont(tc.goos))
+		})
+	}
+}
+
 func TestDefaultDanmakuFontAndOptions(t *testing.T) {
 	cases := []struct {
 		goos string
 		want string
 	}{
 		{goos: "darwin", want: "PingFang SC"},
+		{goos: "ios", want: "PingFang SC"},
 		{goos: "windows", want: "Microsoft YaHei UI"},
 		{goos: "linux", want: "Noto Sans CJK SC"},
+		{goos: "android", want: "Noto Sans CJK SC"},
 		{goos: "freebsd", want: "Noto Sans CJK SC"},
 		{goos: "", want: "Noto Sans CJK SC"},
 	}
@@ -1012,4 +1037,479 @@ func TestEpisodesFromDandanListPrefersRawCode(t *testing.T) {
 	assert.Equal(t, "C2", got[3].Num)
 	assert.Equal(t, "C3", got[4].Num)
 	assert.Equal(t, "02", got[5].Num)
+}
+
+type fakeDanmakuOp struct {
+	kind    string // "set" / "visible" / "clear"
+	payload danmaku.RenderPayload
+	visible bool
+}
+
+type fakeDanmakuRenderer struct {
+	mu       sync.Mutex
+	ops      []fakeDanmakuOp
+	payloads []danmaku.RenderPayload
+	visibles []bool
+	clears   int
+}
+
+func (r *fakeDanmakuRenderer) SetDanmaku(payload danmaku.RenderPayload) {
+	cp := payload
+	if payload.Events != nil {
+		cp.Events = make([]danmaku.Event, len(payload.Events))
+		copy(cp.Events, payload.Events)
+	}
+	r.mu.Lock()
+	r.payloads = append(r.payloads, cp)
+	r.ops = append(r.ops, fakeDanmakuOp{kind: "set", payload: cp})
+	r.mu.Unlock()
+}
+
+func (r *fakeDanmakuRenderer) SetVisible(visible bool) {
+	r.mu.Lock()
+	r.visibles = append(r.visibles, visible)
+	r.ops = append(r.ops, fakeDanmakuOp{kind: "visible", visible: visible})
+	r.mu.Unlock()
+}
+
+func (r *fakeDanmakuRenderer) Clear() {
+	r.mu.Lock()
+	r.clears++
+	r.ops = append(r.ops, fakeDanmakuOp{kind: "clear"})
+	r.mu.Unlock()
+}
+
+func (r *fakeDanmakuRenderer) snapshot() (payloads []danmaku.RenderPayload, visibles []bool, clears int, ops []fakeDanmakuOp) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	payloads = append([]danmaku.RenderPayload(nil), r.payloads...)
+	visibles = append([]bool(nil), r.visibles...)
+	clears = r.clears
+	ops = append([]fakeDanmakuOp(nil), r.ops...)
+	return payloads, visibles, clears, ops
+}
+
+func latestUIStateRaw(t *testing.T, f *mpvtest.Fake) (string, uiState, bool) {
+	t.Helper()
+	cmds := f.CommandsWith("script-message-to", "nagare", "state")
+	if len(cmds) == 0 {
+		return "", uiState{}, false
+	}
+	last := cmds[len(cmds)-1]
+	if len(last) < 4 {
+		return "", uiState{}, false
+	}
+	raw, ok := last[3].(string)
+	if !ok {
+		return "", uiState{}, false
+	}
+	var st uiState
+	require.NoError(t, json.Unmarshal([]byte(raw), &st))
+	return raw, st, true
+}
+
+func assertNoASSFilesInDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		name := e.Name()
+		assert.False(t, strings.HasSuffix(name, ".ass") || strings.Contains(name, ".ass."),
+			"原生弹幕模式绝不能在 RuntimeDir 写入任何 ASS 文件，但发现了 %s", name)
+	}
+}
+
+func TestDanmakuNativeRendererDualMode(t *testing.T) {
+	t.Run("NativeMode", func(t *testing.T) {
+		ep6Started := make(chan struct{})
+		ep6Release := make(chan struct{})
+		var ep6Once sync.Once
+
+		client := &dandanFakeClient{
+			matchRes: animego.MatchResult{
+				Matched:       true,
+				AnilistID:     154587,
+				DandanAnimeID: 18430,
+				BgmID:         400602,
+				TitleChinese:  "葬送的芙莉莲",
+				EpisodeMap: map[int]animego.EpisodeRef{
+					3: {DandanEpisodeID: 184300003, Title: "第3话"},
+					4: {DandanEpisodeID: 184300004, Title: "第4话"},
+					5: {DandanEpisodeID: 184300005, Title: "第5话 空弹幕"},
+					6: {DandanEpisodeID: 184300006, Title: "第6话"},
+				},
+			},
+			commentsFn: func(_ context.Context, epID int64) ([]danmaku.Comment, error) {
+				switch epID {
+				case 184300003:
+					return sampleComments("ep3"), nil
+				case 184300004:
+					return []danmaku.Comment{
+						{CID: 41, P: "12.5,1,16777215", Text: "ep4-danmaku-1"},
+						{CID: 42, P: "45.0,5,16711680", Text: "ep4-danmaku-2"},
+					}, nil
+				case 184300005:
+					return nil, nil
+				case 184300006:
+					ep6Once.Do(func() { close(ep6Started) })
+					<-ep6Release
+					return sampleComments("ep6"), nil
+				default:
+					return sampleComments("other"), nil
+				}
+			},
+		}
+
+		renderer := &fakeDanmakuRenderer{}
+		h := newWindowHarness(t, client)
+		h.m.opts.DanmakuRenderer = renderer
+
+		ep3Item := h.item
+		ep6Num := 6
+		ep6Title := "测试番剧"
+		ep6Path := filepath.Join(h.m.opts.RuntimeDir, "ep6.mkv")
+		require.NoError(t, os.WriteFile(ep6Path, []byte("fake video ep6"), 0o644))
+		ep6Item := library.Item{
+			FileID:      "ep6.mkv|14|6",
+			FileName:    "ep6.mkv",
+			AbsPath:     ep6Path,
+			Size:        14,
+			Episode:     &ep6Num,
+			ParsedTitle: &ep6Title,
+			ParsedKind:  "main",
+		}
+		var ep6ReleaseOnce sync.Once
+		releaseEp6 := func() { ep6ReleaseOnce.Do(func() { close(ep6Release) }) }
+		t.Cleanup(releaseEp6)
+		nav := &fakeNav{eps: []library.Item{ep3Item, ep6Item}}
+		h.m.opts.Navigator = nav
+
+		// 1. 初始起播加载：零 ASS 落盘、零 sub-add/sub-remove，向渲染层推送 RenderPayload v1。
+		_, pb := h.playSource(t, NewLocalSource(ep3Item))
+		h.fake.PushProperty(t, "duration", 1440.0)
+		h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			return len(payloads) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+
+		payloads, _, _, _ := renderer.snapshot()
+		p0 := payloads[0]
+		assert.Equal(t, danmaku.RenderPayloadVersion, p0.Version)
+		assert.Equal(t, danmaku.PlayResX, p0.PlayResX)
+		assert.Equal(t, danmaku.PlayResY, p0.PlayResY)
+		assert.Equal(t, defaultDanmakuFont(runtime.GOOS), p0.Style.FontName)
+		assert.Equal(t, danmakuDefaultFontSize, p0.Style.FontSize)
+		assert.InDelta(t, float64(danmakuDefaultOpacity)/100.0, p0.Style.Opacity, 1e-6)
+		assert.InDelta(t, danmakuDefaultArea, p0.Style.DisplayRatio, 1e-6)
+		assert.InDelta(t, danmakuDefaultScrollDur, p0.Style.ScrollDuration, 1e-6)
+		assert.True(t, p0.Visible)
+		require.Len(t, p0.Events, 3)
+		assert.Equal(t, "ep3-a", p0.Events[0].Text)
+		assert.Empty(t, pb.episode().assTarget)
+		assert.Empty(t, pb.episode().assPathSnapshot())
+		assert.Empty(t, h.launch.SubPath)
+		assertNoASSFilesInDir(t, h.m.opts.RuntimeDir)
+		assert.Empty(t, h.fake.CommandsWith("sub-add"))
+		assert.Empty(t, h.fake.CommandsWith("sub-remove"))
+		assert.Empty(t, h.fake.CommandsWith("set_property", "secondary-sid"))
+
+		require.Eventually(t, func() bool {
+			raw, st, ok := latestUIStateRaw(t, h.fake)
+			return ok && st.Danmaku != nil && st.Danmaku.NativeRender && st.Danmaku.Visible &&
+				st.Danmaku.HasTrack && st.Danmaku.Count == 3 && strings.Contains(raw, `"nativeRender":true`)
+		}, 3*time.Second, 10*time.Millisecond)
+
+		// 2. 四滑块样式微调与恢复默认：零网络、零 ASS 落盘、向渲染层推送更新后的 RenderPayload。
+		pushUIEvent(t, h.fake, "danmaku-style", "50", "0.5", "64", "8.5")
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			return len(payloads) == 2
+		}, 3*time.Second, 10*time.Millisecond)
+		payloads, _, _, _ = renderer.snapshot()
+		pStyled := payloads[1]
+		assert.Equal(t, danmaku.RenderPayloadVersion, pStyled.Version)
+		assert.Equal(t, 64, pStyled.Style.FontSize)
+		assert.InDelta(t, 0.5, pStyled.Style.Opacity, 1e-6)
+		assert.InDelta(t, 0.5, pStyled.Style.DisplayRatio, 1e-6)
+		assert.InDelta(t, 8.5, pStyled.Style.ScrollDuration, 1e-6)
+		assert.True(t, pStyled.Visible)
+		assert.Len(t, pStyled.Events, 3)
+		assert.Equal(t, int32(1), client.commentsCalls.Load(), "样式微调必须零网络请求")
+		assertNoASSFilesInDir(t, h.m.opts.RuntimeDir)
+		assert.Empty(t, h.fake.CommandsWith("sub-add"))
+		assert.Empty(t, h.fake.CommandsWith("sub-remove"))
+
+		pushUIEvent(t, h.fake, "danmaku-reset")
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			return len(payloads) == 3
+		}, 3*time.Second, 10*time.Millisecond)
+		payloads, _, _, _ = renderer.snapshot()
+		assert.Equal(t, danmakuDefaultFontSize, payloads[2].Style.FontSize)
+		assert.InDelta(t, danmakuDefaultScrollDur, payloads[2].Style.ScrollDuration, 1e-6)
+
+		// 3. Lua 发送 danmaku hidden / shown：更新 Store、调用 SetVisible 并推送最新 UI state。
+		pushUIEvent(t, h.fake, "danmaku", "hidden")
+		require.Eventually(t, func() bool {
+			_, visibles, _, _ := renderer.snapshot()
+			raw, st, ok := latestUIStateRaw(t, h.fake)
+			return len(visibles) == 1 && !visibles[0] &&
+				ok && st.Danmaku != nil && st.Danmaku.NativeRender && !st.Danmaku.Visible &&
+				strings.Contains(raw, `"visible":false`)
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.True(t, h.st.PlayerConfig().DanmakuHidden)
+
+		pushUIEvent(t, h.fake, "danmaku", "shown")
+		require.Eventually(t, func() bool {
+			_, visibles, _, _ := renderer.snapshot()
+			raw, st, ok := latestUIStateRaw(t, h.fake)
+			return len(visibles) == 2 && visibles[1] &&
+				ok && st.Danmaku != nil && st.Danmaku.NativeRender && st.Danmaku.Visible &&
+				strings.Contains(raw, `"visible":true`)
+		}, 3*time.Second, 10*time.Millisecond)
+		assert.False(t, h.st.PlayerConfig().DanmakuHidden)
+
+		// 先隐藏，验证切换弹幕源会自动恢复可见。
+		pushUIEvent(t, h.fake, "danmaku", "hidden")
+		require.Eventually(t, func() bool {
+			_, visibles, _, _ := renderer.snapshot()
+			return len(visibles) == 3 && !visibles[2]
+		}, 3*time.Second, 10*time.Millisecond)
+
+		// 4. 切换弹幕源（ep4）：更新 RenderPayload、恢复 visible=true、保留本地文件 Episode 绑定。
+		pushUIEvent(t, h.fake, "danmaku-source", "184300004")
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			st, ok := latestUIState(t, h.fake)
+			return len(payloads) == 4 && ok && st.Danmaku != nil &&
+				!st.Danmaku.Loading && st.Danmaku.EpisodeID == 184300004 && st.Danmaku.Visible && st.Danmaku.Count == 2
+		}, 3*time.Second, 10*time.Millisecond)
+		payloads, _, _, _ = renderer.snapshot()
+		pSwitch := payloads[3]
+		assert.True(t, pSwitch.Visible)
+		require.Len(t, pSwitch.Events, 2)
+		assert.Equal(t, "ep4-danmaku-1", pSwitch.Events[0].Text)
+		assert.False(t, h.st.PlayerConfig().DanmakuHidden)
+		assert.Equal(t, 3, pb.episode().bindingSnapshot().Episode)
+
+		// 5. 切到空弹幕源（ep5）：必须调用 Clear() 清空残留弹幕，且不推送空 SetDanmaku。
+		_, _, clearsBeforeEmpty, _ := renderer.snapshot()
+		pushUIEvent(t, h.fake, "danmaku-source", "184300005")
+		require.Eventually(t, func() bool {
+			_, _, clears, _ := renderer.snapshot()
+			st, ok := latestUIState(t, h.fake)
+			return clears == clearsBeforeEmpty+1 &&
+				ok && st.Danmaku != nil && !st.Danmaku.Loading &&
+				st.Danmaku.EpisodeID == 184300005 && st.Danmaku.Count == 0
+		}, 3*time.Second, 10*time.Millisecond)
+		payloads, _, _, _ = renderer.snapshot()
+		assert.Len(t, payloads, 4, "空弹幕源应走 Clear()，不应再调用 SetDanmaku")
+
+		// 先切回 ep4 让渲染层有弹幕，再测试同窗切集（ep3 -> ep6）。
+		pushUIEvent(t, h.fake, "danmaku-source", "184300004")
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			return len(payloads) == 5
+		}, 3*time.Second, 10*time.Millisecond)
+
+		// 6. 窗口内切到下一集（ep6）：新集弹幕还在拉取前必须先调用 Clear()，绝不跨集残留。
+		_, _, clearsBeforeSwitch, _ := renderer.snapshot()
+		pushUIEvent(t, h.fake, "next")
+		select {
+		case <-ep6Started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("切集后下一集弹幕拉取未启动")
+		}
+		_, _, clearsDuringSwitch, _ := renderer.snapshot()
+		assert.Equal(t, clearsBeforeSwitch+1, clearsDuringSwitch, "切集后必须在下一集弹幕拉完之前先 Clear()")
+
+		releaseEp6()
+		h.fake.Push(t, map[string]any{"event": "file-loaded"})
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			return len(payloads) == 6
+		}, 3*time.Second, 10*time.Millisecond)
+		payloads, _, _, _ = renderer.snapshot()
+		require.Len(t, payloads[5].Events, 3)
+		assert.Equal(t, "ep6-a", payloads[5].Events[0].Text)
+
+		// 7. 会话停止（Stop）：必须调用 Clear() 清场，全程零 ASS、零 sub-add/sub-remove。
+		_, _, clearsBeforeStop, _ := renderer.snapshot()
+		h.m.Stop()
+		_, _, clearsAfterStop, ops := renderer.snapshot()
+		assert.Equal(t, clearsBeforeStop+1, clearsAfterStop, "Stop 必须调用 Clear()")
+		require.NotEmpty(t, ops)
+		assert.Equal(t, "clear", ops[len(ops)-1].kind)
+		assertNoASSFilesInDir(t, h.m.opts.RuntimeDir)
+		assert.Empty(t, h.fake.CommandsWith("sub-add"))
+		assert.Empty(t, h.fake.CommandsWith("sub-remove"))
+	})
+
+	t.Run("NativeModeFetchFailureClears", func(t *testing.T) {
+		client := &dandanFakeClient{
+			matchRes: animego.MatchResult{
+				Matched:       true,
+				AnilistID:     154587,
+				DandanAnimeID: 18430,
+				TitleChinese:  "拉取失败测试",
+				EpisodeMap:    map[int]animego.EpisodeRef{3: {DandanEpisodeID: 184300003}},
+			},
+			commentsFn: func(context.Context, int64) ([]danmaku.Comment, error) {
+				return nil, errors.New("network down")
+			},
+		}
+		renderer := &fakeDanmakuRenderer{}
+		h := newWindowHarness(t, client)
+		h.m.opts.DanmakuRenderer = renderer
+
+		h.play(t)
+		h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+		require.Eventually(t, func() bool {
+			_, _, clears, _ := renderer.snapshot()
+			return clears >= 1
+		}, 3*time.Second, 10*time.Millisecond)
+
+		payloads, _, _, _ := renderer.snapshot()
+		assert.Empty(t, payloads)
+		assertNoASSFilesInDir(t, h.m.opts.RuntimeDir)
+		assert.Empty(t, h.fake.CommandsWith("sub-add"))
+		assert.Empty(t, h.fake.CommandsWith("sub-remove"))
+	})
+
+	t.Run("ASSFallbackMode", func(t *testing.T) {
+		client := &dandanFakeClient{
+			matchRes: animego.MatchResult{
+				Matched:       true,
+				AnilistID:     154587,
+				DandanAnimeID: 18430,
+				TitleChinese:  "ASS 回退测试",
+				EpisodeMap:    map[int]animego.EpisodeRef{3: {DandanEpisodeID: 184300003, Title: "第3话"}},
+			},
+			commentsFn: func(_ context.Context, _ int64) ([]danmaku.Comment, error) {
+				return sampleComments("ass"), nil
+			},
+		}
+		h := newWindowHarness(t, client)
+		require.Nil(t, h.m.opts.DanmakuRenderer)
+		h.fake.SetProp("track-list", []map[string]any{
+			{"id": 1, "type": "sub", "title": "简体中文", "external": false},
+			{"id": 2, "type": "sub", "title": danmakuTrackTitle, "external": true},
+		})
+
+		_, pb := h.play(t)
+		h.fake.PushProperty(t, "duration", 1440.0)
+		h.fake.Push(t, map[string]any{"event": "file-loaded"})
+
+		require.Eventually(t, func() bool {
+			return len(h.fake.CommandsWith("set_property", "secondary-sid", 2)) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+
+		raw, st, ok := latestUIStateRaw(t, h.fake)
+		require.True(t, ok)
+		require.NotNil(t, st.Danmaku)
+		assert.False(t, st.Danmaku.NativeRender)
+		assert.True(t, st.Danmaku.Visible)
+		assert.NotContains(t, raw, `"nativeRender":true`)
+		assert.Contains(t, raw, `"visible":true`)
+
+		sess := pb.episode()
+		assData, err := os.ReadFile(sess.assTarget)
+		require.NoError(t, err)
+		assert.Contains(t, string(assData), "ass-a")
+		assert.NotEmpty(t, h.fake.CommandsWith("sub-add", sess.assTarget, "auto", danmakuTrackTitle))
+
+		pushUIEvent(t, h.fake, "danmaku-style", "55", "0.5", "60", "9.0")
+		require.Eventually(t, func() bool {
+			return len(h.fake.CommandsWith("sub-remove", 2)) == 1 &&
+				len(h.fake.CommandsWith("set_property", "secondary-sid", 2)) == 2
+		}, 3*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("ConcurrentRaceStress", func(t *testing.T) {
+		client := &dandanFakeClient{
+			matchRes: animego.MatchResult{
+				Matched:       true,
+				AnilistID:     154587,
+				DandanAnimeID: 18430,
+				TitleChinese:  "并发压力测试",
+				EpisodeMap: map[int]animego.EpisodeRef{
+					3: {DandanEpisodeID: 184300003, Title: "第3话"},
+					4: {DandanEpisodeID: 184300004, Title: "第4话"},
+					5: {DandanEpisodeID: 184300005, Title: "第5话"},
+				},
+			},
+			commentsFn: func(_ context.Context, epID int64) ([]danmaku.Comment, error) {
+				switch epID {
+				case 184300004:
+					return sampleComments("ep4"), nil
+				case 184300005:
+					return nil, nil
+				default:
+					return sampleComments("ep3"), nil
+				}
+			},
+		}
+
+		renderer := &fakeDanmakuRenderer{}
+		h := newWindowHarness(t, client)
+		h.m.opts.DanmakuRenderer = renderer
+
+		_, pb := h.play(t)
+		h.fake.PushProperty(t, "duration", 1440.0)
+		h.fake.Push(t, map[string]any{"event": "file-loaded"})
+		require.Eventually(t, func() bool {
+			payloads, _, _, _ := renderer.snapshot()
+			return len(payloads) >= 1
+		}, 3*time.Second, 10*time.Millisecond)
+
+		sess := pb.episode()
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				op := fmt.Sprintf("%d", 30+(i%60))
+				h.m.handleUIMessage(sess, []string{"danmaku-style", op, "0.5", "56", "9.5"})
+				if i%7 == 0 {
+					h.m.handleUIMessage(sess, []string{"danmaku-reset"})
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				if i%2 == 0 {
+					h.m.handleUIMessage(sess, []string{"danmaku", "hidden"})
+				} else {
+					h.m.handleUIMessage(sess, []string{"danmaku", "shown"})
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ids := []string{"184300003", "184300004", "184300005"}
+			for i := 0; i < 15; i++ {
+				h.m.handleUIMessage(sess, []string{"danmaku-source", ids[i%len(ids)]})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(15 * time.Millisecond)
+			h.m.Stop()
+		}()
+
+		wg.Wait()
+		require.True(t, waitTimeout(&h.m.resolving, 5*time.Second))
+
+		_, _, clears, ops := renderer.snapshot()
+		assert.GreaterOrEqual(t, clears, 1, "Stop 必须至少触发一次 Clear()")
+		require.NotEmpty(t, ops)
+		assert.Equal(t, "clear", ops[len(ops)-1].kind, "Stop 之后的滞后并发调用不得再向渲染层写入弹幕或可见性")
+		assertNoASSFilesInDir(t, h.m.opts.RuntimeDir)
+		assert.Empty(t, h.fake.CommandsWith("sub-add"))
+		assert.Empty(t, h.fake.CommandsWith("sub-remove"))
+	})
 }

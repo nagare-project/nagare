@@ -56,6 +56,8 @@ type uiDanmakuSearchItem struct {
 // uiDanmaku 是弹幕浮层与进度条热力图的全部状态。
 type uiDanmaku struct {
 	HasTrack      bool                  `json:"hasTrack"`
+	NativeRender  bool                  `json:"nativeRender,omitempty"`
+	Visible       bool                  `json:"visible"`
 	Loading       bool                  `json:"loading"`
 	EpLabel       string                `json:"epLabel"`
 	Count         int                   `json:"count"`
@@ -209,8 +211,14 @@ func (m *Manager) handleUIMessage(sess *session, args []string) {
 			return
 		}
 		hidden := args[1] == "hidden"
-		if _, err := m.opts.Store.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = hidden }); err != nil {
-			log.Printf("player: 保存弹幕开关失败：%v", err)
+		if m.opts.Store != nil {
+			if _, err := m.opts.Store.UpdatePlayerConfig(func(c *store.PlayerConfig) { c.DanmakuHidden = hidden }); err != nil {
+				log.Printf("player: 保存弹幕开关失败：%v", err)
+			}
+		}
+		if m.nativeDanmaku() {
+			m.setNativeDanmakuVisible(sess, !hidden)
+			m.pushUIState(sess)
 		}
 	case "danmaku-style":
 		m.handleDanmakuStyle(sess, args)
