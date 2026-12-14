@@ -5,20 +5,24 @@ on:
     branches: [main]
     paths:
       - android/**
-      - internal/mobile/**
-      - internal/danmaku/**
+      - internal/**
       - tools/gentokens/**
       - design/tokens.json
       - scripts/android/**
+      - scripts/ci/check-api-deps.sh
+      - go.mod
+      - go.sum
       - .github/workflows/android.yml
   pull_request:
     paths:
       - android/**
-      - internal/mobile/**
-      - internal/danmaku/**
+      - internal/**
       - tools/gentokens/**
       - design/tokens.json
       - scripts/android/**
+      - scripts/ci/check-api-deps.sh
+      - go.mod
+      - go.sum
       - .github/workflows/android.yml
   workflow_dispatch:
 
@@ -52,6 +56,11 @@ jobs:
 
       - name: Check internal/api dependency isolation
         run: scripts/ci/check-api-deps.sh
+
+      - name: Run Go mobile & token generator checks
+        run: |
+          go vet ./internal/mobile/... ./tools/gentokens/...
+          CGO_ENABLED=0 go test -v ./internal/mobile/... ./tools/gentokens/...
 
       - name: Build embedded Go core (arm64-v8a & x86_64)
         run: scripts/android/build-go-core.sh arm64-v8a x86_64

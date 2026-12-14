@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -392,6 +393,8 @@ private fun PillSliderRow(
     var dragging by remember { mutableStateOf(false) }
     var dragPosX by remember { mutableFloatStateOf(0f) }
 
+    val currentOnFractionChange by rememberUpdatedState(onFractionChange)
+    val currentOnDragStateChange by rememberUpdatedState(onDragStateChange)
     val shape = RoundedCornerShape(9.dp)
     Box(
         modifier = Modifier
@@ -407,7 +410,7 @@ private fun PillSliderRow(
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
                     val f = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
-                    onFractionChange(f)
+                    currentOnFractionChange(f)
                 }
             }
             .pointerInput(Unit) {
@@ -415,23 +418,23 @@ private fun PillSliderRow(
                     onDragStart = { offset ->
                         dragging = true
                         dragPosX = offset.x
-                        onDragStateChange(true)
+                        currentOnDragStateChange(true)
                         val f = (dragPosX / trackWidthPx.toFloat()).coerceIn(0f, 1f)
-                        onFractionChange(f)
+                        currentOnFractionChange(f)
                     },
                     onDragEnd = {
                         dragging = false
-                        onDragStateChange(false)
+                        currentOnDragStateChange(false)
                     },
                     onDragCancel = {
                         dragging = false
-                        onDragStateChange(false)
+                        currentOnDragStateChange(false)
                     },
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
                         dragPosX = (dragPosX + dragAmount).coerceIn(0f, trackWidthPx.toFloat())
                         val f = (dragPosX / trackWidthPx.toFloat()).coerceIn(0f, 1f)
-                        onFractionChange(f)
+                        currentOnFractionChange(f)
                     },
                 )
             }

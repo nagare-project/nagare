@@ -18,11 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -49,20 +45,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             NagareTheme {
                 val coreState by app.coreManager.state.collectAsStateWithLifecycle()
-                var hasStartedOnce by rememberSaveable { mutableStateOf(false) }
-
-                LaunchedEffect(coreState) {
-                    if (coreState is CoreState.Running) {
-                        hasStartedOnce = true
-                    }
-                }
+                // Process-scoped started check: survives foreground/background suspend,
+                // but waits for core startup after OS process death.
+                val canKeepNavMounted = app.coreManager.hasStartedOnce && coreState !is CoreState.Error
 
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(NagareColor.bg),
                 ) {
-                    if (hasStartedOnce && coreState !is CoreState.Error) {
+                    if (canKeepNavMounted) {
                         NagareNavHost(apiClient = app.apiClient)
                     } else {
                         when (val state = coreState) {

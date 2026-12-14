@@ -1,11 +1,15 @@
 package com.nagare.app.ui.library
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,10 +49,12 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +62,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.launch
 import com.nagare.app.data.NagareApiClient
 import com.nagare.app.data.WorkCluster
 import com.nagare.app.ui.components.BadgeTone
@@ -89,10 +99,48 @@ fun LibraryScreen(
     val vm: LibraryViewModel = viewModel(factory = LibraryViewModel.factory(apiClient))
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val uiScope = rememberCoroutineScope()
 
     var showPathDialog by remember { mutableStateOf(false) }
     var pathInput by remember { mutableStateOf("/storage/emulated/0/Movies") }
+    var pendingAfterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val requiredStoragePermission = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val action = pendingAfterPermission
+        pendingAfterPermission = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("需要视频存储读取权限才能扫描本地番剧目录")
+            }
+        }
+    }
+
+    fun runWithStoragePermission(action: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            requiredStoragePermission,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            action()
+        } else {
+            pendingAfterPermission = action
+            permissionLauncher.launch(requiredStoragePermission)
+        }
+    }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -106,12 +154,29 @@ fun LibraryScreen(
             }
             val resolved = resolveDocumentTreePath(treeUri)
             if (!resolved.isNullOrBlank()) {
-                vm.addFolder(resolved)
+                runWithStoragePermission { vm.addFolder(resolved) }
             } else {
-                pathInput = treeUri.path.orEmpty()
                 showPathDialog = true
+                uiScope.launch {
+                    snackbarHostState.showSnackbar("该目录提供者暂不支持直接路径映射，请手动输入本机存储路径")
+                }
             }
         }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        var firstResume = true
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (firstResume) {
+                    firstResume = false
+                } else {
+                    vm.refresh()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(uiState.toastMessage) {
@@ -512,8 +577,11 @@ fun LibraryScreen(
                     text = if (uiState.addingFolder) "添加中…" else "添加",
                     enabled = !uiState.addingFolder && pathInput.isNotBlank(),
                     onClick = {
-                        vm.addFolder(pathInput)
+                        val trimmed = pathInput.trim()
                         showPathDialog = false
+                        if (trimmed.isNotBlank()) {
+                            runWithStoragePermission { vm.addFolder(trimmed) }
+                        }
                     },
                 )
             },

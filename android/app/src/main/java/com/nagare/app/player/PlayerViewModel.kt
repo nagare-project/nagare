@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.nagare.app.core.CoreState
+import com.nagare.app.core.NagareCoreManager
 import com.nagare.app.data.MobileDanmakuResponse
 import com.nagare.app.data.MobileNavTarget
 import com.nagare.app.data.NagareApiClient
@@ -17,9 +19,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class PlayerUiState(
     val fileId: String = "",
@@ -75,7 +81,13 @@ class PlayerViewModel(
     private var styleDebounceJob: Job? = null
     private var periodicSaveJob: Job? = null
     private var countdownJob: Job? = null
+    private var openEpisodeJob: Job? = null
+    private var lastSavedFileId: String = ""
     private var lastSavedPosSec: Double = -1.0
+    private var activeBaseUrl: String? = null
+    private var countdownDismissedForFileId: String? = null
+    private var endedSavedForFileId: String? = null
+    private val progressSaveMutex = Mutex()
 
     init {
         val defaultSpeed = prefs.getFloat(ProfileViewModel.KEY_DEFAULT_SPEED, 1.0f)
@@ -88,6 +100,7 @@ class PlayerViewModel(
         )
         startPeriodicProgressSaver()
         observeEndForCountdown()
+        observeCoreEndpointRebind()
     }
 
     fun openEpisode(
@@ -105,6 +118,8 @@ class PlayerViewModel(
         }
 
         lastSavedPosSec = -1.0
+        countdownDismissedForFileId = null
+        endedSavedForFileId = null
         pickedDandanAnimeId = 0L
         pickedBgmId = 0
         pickedAnimeTitle = ""
@@ -124,16 +139,24 @@ class PlayerViewModel(
             )
         }
 
-        val streamUri = Uri.parse(apiClient.mediaStreamUrl(fileId))
-        engine.open(
-            uri = streamUri,
-            headers = apiClient.authHeaders(),
-            startPositionMs = (startPosSec.coerceAtLeast(0.0) * 1000.0).toLong(),
-            autoPlay = true,
-        )
-
-        loadEpisodeNav(fileId)
-        loadDanmaku(fileId)
+        openEpisodeJob?.cancel()
+        openEpisodeJob = viewModelScope.launch {
+            val running = NagareCoreManager.shared.state
+                .filterIsInstance<CoreState.Running>()
+                .first()
+            if (_uiState.value.fileId != fileId) return@launch
+            activeBaseUrl = running.endpoint.baseUrl
+            val streamUri = runCatching { Uri.parse(apiClient.mediaStreamUrl(fileId)) }.getOrNull()
+                ?: return@launch
+            engine.open(
+                uri = streamUri,
+                headers = apiClient.authHeaders(),
+                startPositionMs = (startPosSec.coerceAtLeast(0.0) * 1000.0).toLong(),
+                autoPlay = true,
+            )
+            loadEpisodeNav(fileId)
+            loadDanmaku(fileId)
+        }
     }
 
     fun playPrevEpisode() {
@@ -159,6 +182,10 @@ class PlayerViewModel(
     fun cancelCountdown() {
         countdownJob?.cancel()
         countdownJob = null
+        val fid = _uiState.value.fileId
+        if (fid.isNotBlank()) {
+            countdownDismissedForFileId = fid
+        }
         _uiState.update { it.copy(nextCountdownSec = null) }
     }
 
@@ -463,13 +490,40 @@ class PlayerViewModel(
         }
     }
 
+    private fun observeCoreEndpointRebind() {
+        viewModelScope.launch {
+            NagareCoreManager.shared.state.collect { coreState ->
+                if (coreState !is CoreState.Running) return@collect
+                val newBase = coreState.endpoint.baseUrl
+                val prevBase = activeBaseUrl
+                if (prevBase == null || prevBase == newBase) return@collect
+                activeBaseUrl = newBase
+                val fileId = _uiState.value.fileId
+                if (fileId.isBlank()) return@collect
+                val resumePosMs = playbackSnapshot.value.positionMs.coerceAtLeast(0L)
+                val streamUri = runCatching { Uri.parse(apiClient.mediaStreamUrl(fileId)) }.getOrNull()
+                    ?: return@collect
+                engine.open(
+                    uri = streamUri,
+                    headers = apiClient.authHeaders(),
+                    startPositionMs = resumePosMs,
+                    autoPlay = false,
+                )
+            }
+        }
+    }
+
     private fun observeEndForCountdown() {
         viewModelScope.launch {
             playbackSnapshot.collect { snap ->
-                if (snap.isEnded) {
-                    saveProgressNow(force = true)
+                val curFileId = _uiState.value.fileId
+                if (snap.isEnded && curFileId.isNotBlank()) {
+                    if (endedSavedForFileId != curFileId) {
+                        endedSavedForFileId = curFileId
+                        saveProgressNow(force = true)
+                    }
                     val next = _uiState.value.nextEpisode
-                    if (next != null && countdownJob == null) {
+                    if (next != null && countdownJob == null && countdownDismissedForFileId != curFileId) {
                         countdownJob = viewModelScope.launch {
                             for (sec in 5 downTo 1) {
                                 _uiState.update { it.copy(nextCountdownSec = sec) }
@@ -480,7 +534,9 @@ class PlayerViewModel(
                         }
                     }
                 } else if (countdownJob != null) {
-                    cancelCountdown()
+                    countdownJob?.cancel()
+                    countdownJob = null
+                    _uiState.update { it.copy(nextCountdownSec = null) }
                 }
             }
         }
@@ -492,16 +548,20 @@ class PlayerViewModel(
         val posSec = snap.positionMs / 1000.0
         val durSec = snap.durationMs / 1000.0
         if (fileId.isBlank() || durSec <= 0.0) return
-        if (!force && kotlin.math.abs(posSec - lastSavedPosSec) < 1.0) return
+        if (!force && fileId == lastSavedFileId && kotlin.math.abs(posSec - lastSavedPosSec) < 1.0) return
+        if (force && fileId == lastSavedFileId && kotlin.math.abs(posSec - lastSavedPosSec) < 0.05) return
+        lastSavedFileId = fileId
         lastSavedPosSec = posSec
 
         persistScope.launch {
-            runCatching {
-                apiClient.reportProgress(
-                    fileId = fileId,
-                    positionSec = posSec,
-                    durationSec = durSec,
-                )
+            progressSaveMutex.withLock {
+                runCatching {
+                    apiClient.reportProgress(
+                        fileId = fileId,
+                        positionSec = posSec,
+                        durationSec = durSec,
+                    )
+                }
             }
         }
     }

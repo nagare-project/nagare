@@ -41,7 +41,7 @@ class ExoPlayerEngine(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val httpFactory = DefaultHttpDataSource.Factory()
-        .setAllowCrossProtocolRedirects(true)
+        .setAllowCrossProtocolRedirects(false)
     private val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
 
     private val exoPlayer: ExoPlayer = ExoPlayer.Builder(appContext)
@@ -103,7 +103,9 @@ class ExoPlayerEngine(
         startPositionMs: Long,
         autoPlay: Boolean,
     ) {
-        httpFactory.setDefaultRequestProperties(headers)
+        val isLoopback = uri.scheme.equals("http", ignoreCase = true) &&
+            (uri.host == "127.0.0.1" || uri.host == "localhost")
+        httpFactory.setDefaultRequestProperties(if (isLoopback) headers else emptyMap())
         val item = MediaItem.fromUri(uri)
         _snapshot.value = _snapshot.value.copy(
             isEnded = false,
@@ -202,9 +204,10 @@ class ExoPlayerEngine(
     }
 
     override fun createVideoView(context: Context): View {
+        attachedView?.player = null
         val view = PlayerView(context).apply {
             useController = false
-            keepScreenOn = true
+            keepScreenOn = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             player = exoPlayer
         }

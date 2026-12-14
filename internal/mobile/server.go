@@ -205,6 +205,12 @@ func (c *Core) handleMobileMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lst, err := os.Lstat(item.AbsPath)
+	if err != nil || lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+
 	f, err := os.Open(item.AbsPath)
 	if err != nil {
 		http.NotFound(w, r)
@@ -213,13 +219,15 @@ func (c *Core) handleMobileMedia(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 
 	st, err := f.Stat()
-	if err != nil || st.IsDir() {
+	if err != nil || !st.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
 
 	if ct, known := mobileMediaContentTypes[strings.ToLower(filepath.Ext(item.AbsPath))]; known {
 		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")

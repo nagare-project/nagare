@@ -40,9 +40,13 @@ class NagareCoreManager(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val transitionMutex = Mutex()
     private val lifecycleAttached = AtomicBoolean(false)
+    private val desiredForeground = AtomicBoolean(true)
 
     @Volatile
     private var started = false
+
+    val hasStartedOnce: Boolean
+        get() = started
 
     @Volatile
     private var lastConfig: CoreStartConfig? = null
@@ -55,15 +59,13 @@ class NagareCoreManager(
 
     private val processObserver = object : DefaultLifecycleObserver {
         override fun onStart(owner: LifecycleOwner) {
-            if (started && _state.value is CoreState.Suspended) {
-                resumeCore()
-            }
+            desiredForeground.set(true)
+            reconcileLifecycle()
         }
 
         override fun onStop(owner: LifecycleOwner) {
-            if (started) {
-                suspendCore()
-            }
+            desiredForeground.set(false)
+            reconcileLifecycle()
         }
     }
 
@@ -119,6 +121,7 @@ class NagareCoreManager(
      * Suspends the embedded HTTP listener while the app is in the background.
      */
     fun suspendCore() {
+        desiredForeground.set(false)
         scope.launch {
             suspendBlocking()
         }
@@ -128,8 +131,15 @@ class NagareCoreManager(
      * Resumes the embedded HTTP listener when the app returns to the foreground.
      */
     fun resumeCore() {
+        desiredForeground.set(true)
         scope.launch {
             resumeBlocking()
+        }
+    }
+
+    private fun reconcileLifecycle() {
+        scope.launch {
+            reconcileBlocking()
         }
     }
 
@@ -159,15 +169,45 @@ class NagareCoreManager(
             if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
                 started = true
                 _state.value = CoreState.Running(endpoint)
+                if (!desiredForeground.get()) {
+                    val suspResp = parseResponse(bridge.suspend())
+                    if (suspResp.ok) {
+                        _state.value = CoreState.Suspended
+                    }
+                }
             } else {
                 _state.value = CoreState.Error(resp.error ?: "embedded core failed to start")
             }
         }
     }
 
-    internal suspend fun suspendBlocking() {
+    internal suspend fun reconcileBlocking() {
         transitionMutex.withLock {
             if (!started) return
+            val wantForeground = desiredForeground.get()
+            val cur = _state.value
+            if (wantForeground && cur is CoreState.Suspended) {
+                val resp = parseResponse(bridge.resume())
+                val endpoint = resp.endpoint
+                if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
+                    _state.value = CoreState.Running(endpoint)
+                } else {
+                    _state.value = CoreState.Error(resp.error ?: "embedded core failed to resume")
+                }
+            } else if (!wantForeground && cur is CoreState.Running) {
+                val resp = parseResponse(bridge.suspend())
+                if (resp.ok) {
+                    _state.value = CoreState.Suspended
+                } else {
+                    _state.value = CoreState.Error(resp.error ?: "embedded core failed to suspend")
+                }
+            }
+        }
+    }
+
+    internal suspend fun suspendBlocking() {
+        transitionMutex.withLock {
+            if (!started || desiredForeground.get()) return
             val resp = parseResponse(bridge.suspend())
             if (resp.ok) {
                 _state.value = CoreState.Suspended
@@ -179,7 +219,7 @@ class NagareCoreManager(
 
     internal suspend fun resumeBlocking() {
         transitionMutex.withLock {
-            if (!started) return
+            if (!started || !desiredForeground.get()) return
             val resp = parseResponse(bridge.resume())
             val endpoint = resp.endpoint
             if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {

@@ -35,15 +35,14 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private val clock = DanmakuClock()
     private val activeIndices = IntArray(DanmakuDefaults.MAX_ACTIVE_PER_FRAME)
     private val glyphCanvas = Canvas()
-    private val deferredRecycles = ArrayList<Bitmap>(16)
 
-    private var isDrawing = false
-
+    // minSdk = 26 uses NativeAllocationRegistry to reclaim Bitmap memory safely on GC
+    // after RenderThread DisplayLists drop references; never call Bitmap.recycle() synchronously.
     private val bitmapCache = DanmakuLruCache<Bitmap>(
         maxEntries = DanmakuDefaults.CACHE_MAX_ENTRIES,
         maxBytes = DanmakuDefaults.CACHE_MAX_BYTES,
         byteSizeOf = { bmp -> bmp.allocationByteCount.toLong() },
-        onEvict = { bmp -> recycleOrDefer(bmp) },
+        onEvict = {},
     )
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -193,7 +192,6 @@ class DanmakuOverlayView @JvmOverloads constructor(
         isWindowVisible = false
         stopChoreographer()
         bitmapCache.clear()
-        drainDeferredRecycles()
         super.onDetachedFromWindow()
     }
 
@@ -284,65 +282,47 @@ class DanmakuOverlayView @JvmOverloads constructor(
 
         bitmapPaint.alpha = (p.style.opacity.coerceIn(0.0, 1.0) * 255.0).roundToInt().coerceIn(0, 255)
 
-        isDrawing = true
-        try {
-            for (i in 0 until activeCount) {
-                val ev = p.events[activeIndices[i]]
-                val cacheKey = buildDanmakuGlyphKey(
-                    color = ev.color,
-                    fontSizePx = scaledFontSizePx,
-                    outlinePx = outlinePx,
-                    fontName = p.style.fontName,
-                    text = ev.text,
-                )
+        for (i in 0 until activeCount) {
+            val ev = p.events[activeIndices[i]]
+            val cacheKey = buildDanmakuGlyphKey(
+                color = ev.color,
+                fontSizePx = scaledFontSizePx,
+                outlinePx = outlinePx,
+                fontName = p.style.fontName,
+                text = ev.text,
+            )
 
-                var ownsUncachedBitmap = false
-                var bmp = bitmapCache.get(cacheKey)
-                if (bmp == null || bmp.isRecycled) {
-                    bmp = rasterizeGlyph(ev.text, ev.color, outlinePx) ?: continue
-                    if (!bitmapCache.put(cacheKey, bmp)) {
-                        ownsUncachedBitmap = true
-                    }
+            var bmp = bitmapCache.get(cacheKey)
+            if (bmp == null || bmp.isRecycled) {
+                bmp = rasterizeGlyph(ev.text, ev.color, outlinePx) ?: continue
+                bitmapCache.put(cacheKey, bmp)
+            }
+
+            val drawX: Float
+            val drawY: Float
+            when (ev.mode) {
+                DanmakuMode.TOP -> {
+                    drawX = (rect.offsetX + (rect.width - bmp.width) * 0.5).toFloat()
+                    drawY = (rect.offsetY + ev.y * rect.scale).toFloat()
                 }
-
-                val drawX: Float
-                val drawY: Float
-                when (ev.mode) {
-                    DanmakuMode.TOP -> {
-                        drawX = (rect.offsetX + (rect.width - bmp.width) * 0.5).toFloat()
-                        drawY = (rect.offsetY + ev.y * rect.scale).toFloat()
-                    }
-                    DanmakuMode.BOTTOM -> {
-                        drawX = (rect.offsetX + (rect.width - bmp.width) * 0.5).toFloat()
-                        drawY = (rect.offsetY + ev.y * rect.scale - bmp.height).toFloat()
-                    }
-                    else -> {
-                        val x = DanmakuActiveSelector.computeScrollX(
-                            t = t,
-                            start = ev.start,
-                            end = ev.end,
-                            canvasW = viewW,
-                            itemW = bmp.width.toDouble(),
-                        )
-                        if (x == null) {
-                            if (ownsUncachedBitmap) {
-                                deferredRecycles.add(bmp)
-                            }
-                            continue
-                        }
-                        drawX = x.toFloat()
-                        drawY = (rect.offsetY + ev.y * rect.scale).toFloat()
-                    }
+                DanmakuMode.BOTTOM -> {
+                    drawX = (rect.offsetX + (rect.width - bmp.width) * 0.5).toFloat()
+                    drawY = (rect.offsetY + ev.y * rect.scale - bmp.height).toFloat()
                 }
-
-                canvas.drawBitmap(bmp, drawX, drawY, bitmapPaint)
-                if (ownsUncachedBitmap) {
-                    deferredRecycles.add(bmp)
+                else -> {
+                    val x = DanmakuActiveSelector.computeScrollX(
+                        t = t,
+                        start = ev.start,
+                        end = ev.end,
+                        canvasW = viewW,
+                        itemW = bmp.width.toDouble(),
+                    ) ?: continue
+                    drawX = x.toFloat()
+                    drawY = (rect.offsetY + ev.y * rect.scale).toFloat()
                 }
             }
-        } finally {
-            isDrawing = false
-            drainDeferredRecycles()
+
+            canvas.drawBitmap(bmp, drawX, drawY, bitmapPaint)
         }
     }
 
@@ -434,25 +414,6 @@ class DanmakuOverlayView @JvmOverloads constructor(
         if (!isFrameCallbackPosted) return
         isFrameCallbackPosted = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
-    }
-
-    private fun recycleOrDefer(bitmap: Bitmap) {
-        if (isDrawing) {
-            deferredRecycles.add(bitmap)
-        } else if (!bitmap.isRecycled) {
-            bitmap.recycle()
-        }
-    }
-
-    private fun drainDeferredRecycles() {
-        if (deferredRecycles.isEmpty()) return
-        for (i in 0 until deferredRecycles.size) {
-            val bmp = deferredRecycles[i]
-            if (!bmp.isRecycled) {
-                bmp.recycle()
-            }
-        }
-        deferredRecycles.clear()
     }
 
     // Matches Choreographer.FrameCallback frameTimeNanos (System.nanoTime monotonic clock domain).

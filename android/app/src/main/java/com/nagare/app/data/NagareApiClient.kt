@@ -329,7 +329,7 @@ class NagareApiClient(
      */
     fun createAuthImageLoader(context: Context): ImageLoader {
         val imageClient = httpClient.newBuilder()
-            .addInterceptor { chain ->
+            .addNetworkInterceptor { chain ->
                 val original = chain.request()
                 val host = original.url.host
                 val token = endpointProvider()?.token.orEmpty()
@@ -339,7 +339,10 @@ class NagareApiClient(
                         .header(HEADER_NAGARE_TOKEN, token)
                         .build()
                 } else {
-                    original
+                    original.newBuilder()
+                        .removeHeader(HEADER_AUTHORIZATION)
+                        .removeHeader(HEADER_NAGARE_TOKEN)
+                        .build()
                 }
                 chain.proceed(req)
             }
@@ -502,7 +505,7 @@ class NagareApiClient(
 
     private fun extractFallbackError(rawBody: String, statusCode: Int): String {
         val parsed = runCatching {
-            json.decodeFromString(ApiEnvelope.serializer(String.serializer()), rawBody)
+            json.decodeFromString(ApiEnvelope.serializer(JsonElement.serializer()), rawBody)
         }.getOrNull()
         return parsed?.error?.message ?: "HTTP $statusCode"
     }

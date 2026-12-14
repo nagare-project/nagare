@@ -89,6 +89,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.ui.PlayerView
 import com.nagare.app.danmaku.DanmakuOverlayView
 import com.nagare.app.data.NagareApiClient
 import com.nagare.app.ui.components.Formatters
@@ -346,6 +347,13 @@ fun PlayerScreen(
         // 1. Video surface (Media3 PlayerView with built-in controllers disabled)
         AndroidView(
             factory = { ctx -> vm.engine.createVideoView(ctx) },
+            update = { view ->
+                view.keepScreenOn = snap.isPlaying
+            },
+            onRelease = { view ->
+                view.keepScreenOn = false
+                (view as? PlayerView)?.player = null
+            },
             modifier = Modifier.fillMaxSize(),
         )
 

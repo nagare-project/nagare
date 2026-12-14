@@ -199,7 +199,7 @@ fun NagareNavHost(
                     ),
                 ) { backStackEntry ->
                     val anilistId = backStackEntry.arguments?.getInt("anilistId") ?: 0
-                    val clusterKey = Uri.decode(backStackEntry.arguments?.getString("clusterKey").orEmpty())
+                    val clusterKey = backStackEntry.arguments?.getString("clusterKey").orEmpty()
                     DetailScreen(
                         apiClient = apiClient,
                         anilistId = anilistId,
@@ -230,8 +230,8 @@ fun NagareNavHost(
                         },
                     ),
                 ) { backStackEntry ->
-                    val fileId = Uri.decode(backStackEntry.arguments?.getString("fileId").orEmpty())
-                    val title = Uri.decode(backStackEntry.arguments?.getString("title").orEmpty())
+                    val fileId = backStackEntry.arguments?.getString("fileId").orEmpty()
+                    val title = backStackEntry.arguments?.getString("title").orEmpty()
                     val episode = backStackEntry.arguments?.getInt("episode") ?: 0
                     val startPosSec = backStackEntry.arguments?.getString("startPosSec")?.toDoubleOrNull() ?: 0.0
                     PlayerScreen(

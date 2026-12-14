@@ -159,6 +159,9 @@ static jstring consume_go_string(JNIEnv *env, char *raw) {
     jstring result = (*env)->NewStringUTF(env, raw);
     g_core.free_string(raw);
     if (result == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            return NULL;
+        }
         return make_error_jstring(env, "failed to allocate JVM string");
     }
     return result;
@@ -198,6 +201,9 @@ Java_com_nagare_app_core_NativeCoreBridge_nativeStart(
     if (config_json != NULL) {
         utf = (*env)->GetStringUTFChars(env, config_json, NULL);
         if (utf == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                return NULL;
+            }
             return make_error_jstring(env, "failed to read config JSON string");
         }
         cfg = utf;

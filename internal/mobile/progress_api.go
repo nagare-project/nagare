@@ -50,32 +50,34 @@ func (c *Core) handleMobileProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prev, hadPrev := c.store.Progress(fileID)
-	completed := req.DurationSec > 0 && req.PositionSec/req.DurationSec >= mobileCompletionRatio
-	if hadPrev && prev.Completed {
-		completed = true
-	}
+	next, err := c.store.UpdateProgress(fileID, func(p *store.Progress, hadPrev bool) bool {
+		completed := req.DurationSec > 0 && req.PositionSec/req.DurationSec >= mobileCompletionRatio
+		if hadPrev && p.Completed {
+			completed = true
+		}
 
-	next := store.Progress{
-		PositionSec: req.PositionSec,
-		DurationSec: req.DurationSec,
-		UpdatedAt:   time.Now().UnixMilli(),
-		Completed:   completed,
-		Synced:      hadPrev && prev.Synced,
-	}
-	if hadPrev && prev.Synced {
-		next.SyncedEpisode = prev.SyncedEpisode
-	}
-	if hadPrev && !prev.Synced {
-		next.SyncHold = prev.SyncHold
-	}
-
-	if err := c.store.SetProgress(fileID, next); err != nil {
+		updated := store.Progress{
+			PositionSec: req.PositionSec,
+			DurationSec: req.DurationSec,
+			UpdatedAt:   time.Now().UnixMilli(),
+			Completed:   completed,
+			Synced:      hadPrev && p.Synced,
+		}
+		if hadPrev && p.Synced {
+			updated.SyncedEpisode = p.SyncedEpisode
+		}
+		if hadPrev && !p.Synced {
+			updated.SyncHold = p.SyncHold
+		}
+		*p = updated
+		return true
+	})
+	if err != nil {
 		api.WriteErr(w, err)
 		return
 	}
 
-	if completed && !next.Synced && c.player != nil {
+	if next.Completed && !next.Synced && c.player != nil {
 		if b, ok := c.store.Binding(fileID); ok && b.AnilistID > 0 && b.Episode > 0 {
 			c.player.KickPendingSyncs()
 		}
@@ -83,6 +85,6 @@ func (c *Core) handleMobileProgress(w http.ResponseWriter, r *http.Request) {
 
 	httpserver.WriteJSON(w, http.StatusOK, MobileProgressResponse{
 		Saved:     true,
-		Completed: completed,
+		Completed: next.Completed,
 	})
 }

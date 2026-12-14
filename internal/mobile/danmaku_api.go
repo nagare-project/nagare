@@ -260,21 +260,20 @@ func (s *mobileDanmakuService) handleStyle(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, cur := mobileDanmakuOptions(s.store.PlayerConfig())
-	if req.Opacity != nil {
-		cur.Opacity = clampInt(*req.Opacity, danmakuMinOpacity, danmakuMaxOpacity)
-	}
-	if req.Area != nil {
-		cur.Area = clampFloat(*req.Area, danmakuMinArea, danmakuMaxArea)
-	}
-	if req.FontSize != nil {
-		cur.FontSize = clampInt(*req.FontSize, danmakuMinFontSize, danmakuMaxFontSize)
-	}
-	if req.ScrollDur != nil {
-		cur.ScrollDur = clampFloat(*req.ScrollDur, danmakuMinScrollDur, danmakuMaxScrollDur)
-	}
-
 	if _, err := s.store.UpdatePlayerConfig(func(c *store.PlayerConfig) {
+		_, cur := mobileDanmakuOptions(*c)
+		if req.Opacity != nil {
+			cur.Opacity = clampInt(*req.Opacity, danmakuMinOpacity, danmakuMaxOpacity)
+		}
+		if req.Area != nil {
+			cur.Area = clampFloat(*req.Area, danmakuMinArea, danmakuMaxArea)
+		}
+		if req.FontSize != nil {
+			cur.FontSize = clampInt(*req.FontSize, danmakuMinFontSize, danmakuMaxFontSize)
+		}
+		if req.ScrollDur != nil {
+			cur.ScrollDur = clampFloat(*req.ScrollDur, danmakuMinScrollDur, danmakuMaxScrollDur)
+		}
 		op, ar, fs, sd := cur.Opacity, cur.Area, cur.FontSize, cur.ScrollDur
 		c.Danmaku = &store.DanmakuConfig{
 			Opacity:      &op,
@@ -370,29 +369,41 @@ func (s *mobileDanmakuService) handleSource(w http.ResponseWriter, r *http.Reque
 
 	var binding store.Binding
 	if fileID != "" {
-		if existing, ok := s.store.Binding(fileID); ok {
-			binding = existing
-		}
-		// Only update danmaku source fields; NEVER mutate AnilistID or Episode
-		// so watch-progress sync integrity is preserved.
-		binding.DandanEpisodeID = req.EpisodeID
-		if req.DandanAnimeID > 0 || req.BgmID > 0 {
-			binding.DandanAnimeID = req.DandanAnimeID
-			binding.BgmID = req.BgmID
-		}
-		if binding.Title == "" && animeTitle != "" {
-			binding.Title = animeTitle
-		}
-		if eps, _ := s.cachedEpisodesFor(binding, fileID); len(eps) > 0 {
-			if _, epTitle := episodeInfoFromList(eps, req.EpisodeID); epTitle != "" {
-				binding.EpisodeTitle = epTitle
+		assoc, hasAssoc := s.lib.AssociationFor(fileID)
+		updated, err := s.store.UpdateBinding(fileID, func(b *store.Binding, _ bool) bool {
+			// Only update danmaku source fields; NEVER overwrite existing AnilistID or Episode
+			// so watch-progress sync integrity is preserved.
+			b.DandanEpisodeID = req.EpisodeID
+			if req.DandanAnimeID > 0 || req.BgmID > 0 {
+				b.DandanAnimeID = req.DandanAnimeID
+				b.BgmID = req.BgmID
 			}
-		}
-		binding.MatchedAt = time.Now().UnixMilli()
-		if err := s.store.SetBinding(fileID, binding); err != nil {
+			// Backfill manual work association if no prior binding existed.
+			if b.AnilistID == 0 && hasAssoc && assoc.Mode == store.AssociationManual && assoc.AnilistID > 0 {
+				if ep := episodeNumber(item); ep > 0 {
+					b.AnilistID = assoc.AnilistID
+					b.Episode = ep
+					if b.Title == "" && strings.TrimSpace(assoc.Title) != "" {
+						b.Title = strings.TrimSpace(assoc.Title)
+					}
+				}
+			}
+			if b.Title == "" && animeTitle != "" {
+				b.Title = animeTitle
+			}
+			if eps, _ := s.cachedEpisodesFor(*b, fileID); len(eps) > 0 {
+				if _, epTitle := episodeInfoFromList(eps, req.EpisodeID); epTitle != "" {
+					b.EpisodeTitle = epTitle
+				}
+			}
+			b.MatchedAt = time.Now().UnixMilli()
+			return true
+		})
+		if err != nil {
 			api.WriteErr(w, err)
 			return
 		}
+		binding = updated
 		s.putFileMeta(fileID, fileDanmakuMeta{
 			episodeID:     req.EpisodeID,
 			dandanAnimeID: firstPositive64(req.DandanAnimeID, binding.DandanAnimeID),
@@ -515,6 +526,9 @@ func (s *mobileDanmakuService) rerenderCached(fileID string) MobileDanmakuSnapsh
 	var binding store.Binding
 	if fileID != "" {
 		item, _ = s.lib.Item(fileID)
+		if assoc, hasAssoc := s.lib.AssociationFor(fileID); hasAssoc && assoc.Mode == store.AssociationNone {
+			return s.buildSnapshot(fileID, item, store.Binding{}, nil, false, 0)
+		}
 		binding, _ = s.store.Binding(fileID)
 	}
 	epID := binding.DandanEpisodeID
@@ -666,6 +680,15 @@ func (s *mobileDanmakuService) matchFile(ctx context.Context, item library.Item,
 		if !ok || ref.DandanEpisodeID <= 0 {
 			return store.Binding{}, false, nil
 		}
+		// Re-check association after network match to avoid writing stale binding over concurrent changes.
+		if curAssoc, hasCur := s.lib.AssociationFor(item.FileID); hasCur {
+			if curAssoc.Mode == store.AssociationNone {
+				return store.Binding{}, false, nil
+			}
+			if curAssoc.Mode == store.AssociationManual && curAssoc.AnilistID > 0 && anilistID > 0 && curAssoc.AnilistID != anilistID {
+				return store.Binding{}, false, nil
+			}
+		}
 		b := store.Binding{
 			AnilistID:       anilistID,
 			DandanAnimeID:   res.DandanAnimeID,
@@ -677,10 +700,18 @@ func (s *mobileDanmakuService) matchFile(ctx context.Context, item library.Item,
 			CoverURL:        res.CoverImageURL,
 			MatchedAt:       time.Now().UnixMilli(),
 		}
-		if err := s.store.SetBinding(item.FileID, b); err != nil {
+		saved, err := s.store.UpdateBinding(item.FileID, func(cur *store.Binding, exists bool) bool {
+			if exists && cur.DandanEpisodeID > 0 {
+				return false
+			}
+			*cur = b
+			return true
+		})
+		if err != nil {
 			log.Printf("mobile: persist binding failed: %v", err)
+			return b, true, nil
 		}
-		return b, true, nil
+		return saved, true, nil
 	}
 	return store.Binding{}, false, nil
 }
