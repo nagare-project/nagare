@@ -9,15 +9,19 @@ import (
 // 弹幕模式（p 串第 2 段）。dandanplay 约定 4=底部固定、5=顶部固定，
 // 其余一切取值（含 2、3、6 等历史值）都按 1（右→左滚动）处理。
 const (
-	modeScroll = 1
-	modeBottom = 4
-	modeTop    = 5
+	ModeScroll = 1
+	ModeBottom = 4
+	ModeTop    = 5
+
+	modeScroll = ModeScroll
+	modeBottom = ModeBottom
+	modeTop    = ModeTop
 )
 
 // parsed 是一条通过校验、完成清洗、等待排轨的弹幕。
 type parsed struct {
 	start float64 // 出现时间（秒），已保证非负且有限
-	mode  int     // modeScroll / modeBottom / modeTop 之一
+	mode  int     // ModeScroll / ModeBottom / ModeTop 之一
 	color int     // 0xRRGGBB
 	text  string  // 清洗后的正文，非空
 }

@@ -2,15 +2,16 @@ package danmaku
 
 import "math"
 
-// event 是一条完成排轨、可直接渲染成 Dialogue 行的弹幕事件。
-type event struct {
-	start float64 // 出现时间（秒）
-	end   float64 // 消失时间（秒）
-	mode  int     // modeScroll / modeBottom / modeTop
-	color int     // 0xRRGGBB
-	text  string  // 已清洗正文
-	width int     // 估算像素宽，滚动模式的 \move 终点用
-	y     int     // 纵坐标：滚动/顶部为文本上缘（\an7、\an8），底部为文本下缘（\an2）
+// Event 是一条完成排轨、可直接渲染的弹幕事件（ASS 与跨平台原生渲染共用）。
+type Event struct {
+	Start      float64 `json:"start"`                // 出现时间（秒）
+	End        float64 `json:"end"`                  // 消失时间（秒）
+	Mode       int     `json:"mode"`                 // ModeScroll / ModeBottom / ModeTop
+	Color      int     `json:"color"`                // 0xRRGGBB
+	Text       string  `json:"text"`                 // 已清洗正文
+	Width      int     `json:"width"`                // 估算像素宽，滚动模式的 \move 终点与原生速度计算用
+	Y          int     `json:"y"`                    // 纵坐标：滚动/顶部为文本上缘（\an7、\an8），底部为文本下缘（\an2）
+	Overlapped bool    `json:"overlapped,omitempty"` // 无空闲轨道被强制重叠放置
 }
 
 // geometry 集中存放排轨需要的几何参数，全部由 Options 推导。
@@ -29,7 +30,7 @@ func newGeometry(o Options) geometry {
 	if lh < 1 {
 		lh = 1
 	}
-	avail := int(float64(playResY) * o.DisplayRatio)
+	avail := int(float64(PlayResY) * o.DisplayRatio)
 	n := avail / lh
 	if n < 1 {
 		n = 1
@@ -38,38 +39,39 @@ func newGeometry(o Options) geometry {
 }
 
 // layout 对已按（时间升序、同刻按输入序）排好的弹幕逐条排轨，
-// 返回同顺序的事件列表和强制放置（允许重叠）的条数。
+// 返回同顺序的非 nil 事件列表和强制放置（允许重叠）的条数。
 // 滚动、顶部、底部三类各用独立的轨道池，互不挤占。
-func layout(items []parsed, o Options) ([]event, int) {
+func layout(items []parsed, o Options) ([]Event, int) {
 	geo := newGeometry(o)
 	scroll := newScrollTracks(geo.trackCount)
 	top := newStillTracks(geo.trackCount)
 	bottom := newStillTracks(geo.trackCount)
 
-	events := make([]event, 0, len(items))
+	events := make([]Event, 0, len(items))
 	overlapped := 0
 	for _, it := range items {
 		w := textWidth(it.text, o.FontSize)
-		ev := event{start: it.start, mode: it.mode, color: it.color, text: it.text, width: w}
+		ev := Event{Start: it.start, Mode: it.mode, Color: it.color, Text: it.text, Width: w}
 		var track int
 		var forced bool
 		switch it.mode {
-		case modeTop:
+		case ModeTop:
 			track, forced = top.place(it.start, o.StillDuration)
 			// \an8 锚点在文本上缘：顶部第 i 条轨道的上缘 = i × 行高（自上而下排）。
-			ev.y = track * geo.lineHeight
-			ev.end = it.start + o.StillDuration
-		case modeBottom:
+			ev.Y = track * geo.lineHeight
+			ev.End = it.start + o.StillDuration
+		case ModeBottom:
 			track, forced = bottom.place(it.start, o.StillDuration)
 			// \an2 锚点在文本下缘：底部 0 号轨道的下缘贴住可用区域底边 availableH
 			//（再往下是内嵌字幕保留区），自下而上每轨抬高一个行高。
-			ev.y = geo.availableH - track*geo.lineHeight
-			ev.end = it.start + o.StillDuration
+			ev.Y = geo.availableH - track*geo.lineHeight
+			ev.End = it.start + o.StillDuration
 		default:
 			track, forced = scroll.place(it.start, w, o.ScrollDuration)
-			ev.y = track * geo.lineHeight
-			ev.end = it.start + o.ScrollDuration
+			ev.Y = track * geo.lineHeight
+			ev.End = it.start + o.ScrollDuration
 		}
+		ev.Overlapped = forced
 		if forced {
 			overlapped++
 		}
@@ -95,7 +97,7 @@ func newScrollTracks(n int) *scrollTracks {
 
 // place 为出现于 tB、宽 widthB 的滚动弹幕选轨，返回（轨道号, 是否强制放置）。
 //
-// 记屏宽 W=playResX、跨屏历时 D。弹幕 X 的左端从 x=W 匀速移到 x=-LX，
+// 记屏宽 W=PlayResX、跨屏历时 D。弹幕 X 的左端从 x=W 匀速移到 x=-LX，
 // 速度 vX = (W+LX)/D。新弹幕 B 要安全接在轨道最后一条 A 之后，
 // 须同时满足两个条件（danmaku2ass 同款判据）：
 //
@@ -115,8 +117,8 @@ func (s *scrollTracks) place(tB float64, widthB int, d float64) (int, bool) {
 			s.slots[i] = scrollSlot{used: true, start: tB, width: widthB}
 			return i, false
 		}
-		entry := d * float64(slot.width) / float64(playResX+slot.width) // 条件 1：前车完整入屏
-		exit := d * float64(widthB) / float64(playResX+widthB)          // 条件 2：后车不先到左缘
+		entry := d * float64(slot.width) / float64(PlayResX+slot.width) // 条件 1：前车完整入屏
+		exit := d * float64(widthB) / float64(PlayResX+widthB)          // 条件 2：后车不先到左缘
 		freeAt := slot.start + math.Max(entry, exit)
 		if tB >= freeAt {
 			s.slots[i] = scrollSlot{used: true, start: tB, width: widthB}

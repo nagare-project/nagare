@@ -69,6 +69,29 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// RenderPayloadVersion 是跨平台原生弹幕渲染载荷的协议版本号。
+const RenderPayloadVersion = 1
+
+// RenderStyle 描述原生渲染层使用的规范化弹幕样式（均已按 Options.withDefaults 填默认值）。
+type RenderStyle struct {
+	FontName       string  `json:"fontName"`
+	FontSize       int     `json:"fontSize"`
+	Opacity        float64 `json:"opacity"`
+	DisplayRatio   float64 `json:"displayRatio"`
+	ScrollDuration float64 `json:"scrollDuration"`
+	StillDuration  float64 `json:"stillDuration"`
+}
+
+// RenderPayload 是跨平台原生弹幕渲染协议（v1）的完整载荷，供桌面端与移动端直接消费。
+type RenderPayload struct {
+	Version  int         `json:"version"`
+	PlayResX int         `json:"playResX"`
+	PlayResY int         `json:"playResY"`
+	Style    RenderStyle `json:"style"`
+	Visible  bool        `json:"visible"`
+	Events   []Event     `json:"events"`
+}
+
 // Stats 汇总一次转换的处理结果。恒有 Total = Converted + Skipped。
 type Stats struct {
 	Total      int // 输入评论总数
@@ -77,10 +100,10 @@ type Stats struct {
 	Overlapped int // 无空闲轨道被强制放置（允许视觉重叠）的条数，含于 Converted
 }
 
-// Convert 把评论列表转成完整 ASS 文本。
-// 坏评论逐条跳过并计入 Stats.Skipped，不让整体失败；Stats 如实反映每条去向。
-// 事件按出现时间升序输出，同一时刻保持输入顺序——输出是确定性的。
-func Convert(comments []Comment, opts Options) (string, Stats) {
+// Layout 把评论列表解析、按时间稳定排序并完成防碰撞排轨，返回已排轨的事件切片与统计。
+// 坏评论逐条跳过并计入 Stats.Skipped，不让整体失败；空输入时返回非 nil 空切片（[]Event{}），
+// 以保证 JSON 序列化为 "events": [] 而非 null。
+func Layout(comments []Comment, opts Options) ([]Event, Stats) {
 	o := opts.withDefaults()
 	stats := Stats{Total: len(comments)}
 
@@ -100,6 +123,37 @@ func Convert(comments []Comment, opts Options) (string, Stats) {
 	events, overlapped := layout(items, o)
 	stats.Converted = len(events)
 	stats.Overlapped = overlapped
+	return events, stats
+}
+
+// BuildRenderPayload 构建跨平台原生渲染层使用的 RenderPayload v1 载荷。
+// 与 Convert 共用 Layout 排轨核心，保证原生渲染与 ASS 渲染坐标与时间完全一致。
+func BuildRenderPayload(comments []Comment, opts Options, visible bool) (RenderPayload, Stats) {
+	o := opts.withDefaults()
+	events, stats := Layout(comments, o)
+	return RenderPayload{
+		Version:  RenderPayloadVersion,
+		PlayResX: PlayResX,
+		PlayResY: PlayResY,
+		Style: RenderStyle{
+			FontName:       o.FontName,
+			FontSize:       o.FontSize,
+			Opacity:        o.Opacity,
+			DisplayRatio:   o.DisplayRatio,
+			ScrollDuration: o.ScrollDuration,
+			StillDuration:  o.StillDuration,
+		},
+		Visible: visible,
+		Events:  events,
+	}, stats
+}
+
+// Convert 把评论列表转成完整 ASS 文本。
+// 坏评论逐条跳过并计入 Stats.Skipped，不让整体失败；Stats 如实反映每条去向。
+// 事件按出现时间升序输出，同一时刻保持输入顺序——输出是确定性的。
+func Convert(comments []Comment, opts Options) (string, Stats) {
+	o := opts.withDefaults()
+	events, stats := Layout(comments, o)
 
 	var b strings.Builder
 	writeHeader(&b, o)

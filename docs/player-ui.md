@@ -236,6 +236,81 @@ Windows 的宿主也在 `internal/desktop`（默认构建就有，纯 Go）：�
 - 停在最后一帧自动接下一集却没打开时，nagare 发 `phase: error`：卡片换成出错卡片，不倒数、一直留着。小标题是 `title`（「下一集没能打开」，警示色 `warning`），下面是第几集和 `reason`（原因与恢复办法）；`reason` 按卡片宽度折行，最多 5 行，窗口矮时更少（卡片不压到进度条），再长以「…」结尾。按钮是「重试」（`upnext-retry`）与「关闭窗口」（`upnext-close`）；Enter 是重试，Esc 发 `upnext-cancel`：nagare 收起卡片，窗口停在最后一帧（暂停）不关。失败时如果已经没有下一集了，窗口照最后一集的规矩关掉。
 - 卡片放在右下角、进度条上方，右边与进度条对齐，窄窗口时收窄；卡片显示期间控制条一直露着。卡片上只有两个按钮接管左键，点卡片别处照旧能拖窗口。卡片显示时接管 Esc（取消）与 Enter（倒计时是立即播放，出错是重试；准备中不接管 Enter，Enter 照旧是全屏），右键菜单开着时让给菜单。
 
+## 跨平台原生弹幕渲染协议（RenderPayload v1）
+
+除 ASS 外挂字幕轨外，`internal/danmaku` 通过 `Layout` 与 `BuildRenderPayload` 导出纯标准库、跨平台一致的 `RenderPayload`（v1）载荷，供各平台原生合成层直接绘制弹幕。`Convert`（ASS 输出）与 `BuildRenderPayload` 共用同一套解析、稳定排序与防碰撞排轨核心，两边的坐标与时间区间不会分叉。
+
+### JSON 结构
+
+```json
+{
+  "version": 1,
+  "playResX": 1920,
+  "playResY": 1080,
+  "style": {
+    "fontName": "PingFang SC",
+    "fontSize": 48,
+    "opacity": 0.75,
+    "displayRatio": 0.72,
+    "scrollDuration": 12,
+    "stillDuration": 5
+  },
+  "visible": true,
+  "events": [
+    {
+      "start": 0,
+      "end": 12,
+      "mode": 1,
+      "color": 16777215,
+      "text": "前方高能预警！",
+      "width": 336,
+      "y": 0
+    }
+  ]
+}
+```
+
+- `version`：协议版本，当前固定为 `1`（`danmaku.RenderPayloadVersion`）。
+- `playResX` / `playResY`：逻辑画布分辨率，固定 `1920` × `1080`（`danmaku.PlayResX` / `PlayResY`）。
+- `style`：已填充默认值的呈现参数（`Options.withDefaults` 保持与操作系统无关，默认字体为 `PingFang SC`，确保各平台测试与载荷输出确定）。
+- `visible`：弹幕当前是否可见。
+- `events`：按 `start` 升序排列的事件数组；空输入恒序列化为 `[]` 而非 `null`。单条字段含义：
+  - `start` / `end`：出现与消失时间（秒）。
+  - `mode`：`1` 右→左滚动（`ModeScroll`）、`4` 底部固定（`ModeBottom`）、`5` 顶部固定（`ModeTop`）。
+  - `color`：24 位 RGB 整数（`0xRRGGBB`）。
+  - `text`：已清洗的单行文本。
+  - `width`：基于逻辑画布与字号估算的像素宽度。
+  - `y`：逻辑纵坐标；滚动与顶部模式为文本上缘，底部模式为文本下缘（贴可用区底边自下而上排轨，底部留白给内嵌字幕）。
+  - `overlapped`：可选布尔（`omitempty`），仅在所有轨道均满、被迫重叠放置时输出 `true`。
+
+### 坐标映射与无状态位置公式
+
+- **逻辑画布到视口**：原生层将 1920×1080 逻辑画布映射到实际视口 `(viewW, viewH)`——等比缩放或按视口高度映射到纵轴（字号与描边按同一缩放因子计算，不拉伸字形）；顶部与底部模式水平居中于视口中轴。光栅化字形时乘以所在显示器的像素缩放比（如 `backingScaleFactor` / DPI scale），按物理像素绘制以保证高分屏清晰度。
+- **无状态位置计算**：渲染层不累加帧间位移，而是每帧用当前播放时钟 `t` 直接求坐标，天然兼容暂停、拖动跳转与倍速变化。对 `mode = 1`（滚动）弹幕，在 `start <= t < end` 且 `end > start`（必须做 `end <= start` 防除零保护，非法区间直接跳过）时：
+
+  ```
+  x(t) = W - (W + width) * ((t - start) / (end - start))
+  ```
+
+  其中 `W = playResX`（映射到视口后对应视口宽度与缩放后文本宽度）。`mode = 4` / `5` 在 `start <= t < end` 内水平居中固定显示。
+
+### 有界渲染约束
+
+- **同屏上限**：单帧最多绘制 120 条活跃弹幕；超出上限时优先丢弃 `overlapped: true` 的强制重叠弹幕，再按顺序截断，避免高密度弹幕拖垮帧率。
+- **字形/位图缓存**：单条弹幕的文本光栅化结果放入上限 256 项的 LRU 缓存复用；Android 端在此基础上额外设置显式字节上限，限制位图内存峰值。
+- **活跃窗口检索**：`events` 按 `start` 单调不减排序，每帧用二分查找定位当前时刻的活跃窗口，时间复杂度 `O(log N + K)`（`K` 为当前活跃条数），不逐帧全量扫描。
+- **空闲停 VSync**：处于暂停（`pause`）、缓冲等待（`paused-for-cache`）、弹幕隐藏（`visible == false`）、事件列表为空，或窗口/视图被遮挡与最小化时，立即停止 VSync 回调循环，待状态恢复后再重启。
+
+### 各平台时钟与 VSync 映射
+
+| 平台 | 渲染与 VSync 驱动 | 说明 |
+|---|---|---|
+| macOS | `CVDisplayLink` | 跟随显示器刷新率（含 ProMotion）驱动原生合成层与时钟插值 |
+| Windows | DirectComposition + `hostIPC` | 宿主经 `hostIPC` 同步载荷与播放时钟，在 DirectComposition 叠层绘制 |
+| iOS | `CADisplayLink` + `preferredFrameRateRange` | 适配可变刷新率屏幕，空闲时暂停 display link |
+| Android | `Choreographer` | 通过帧回调驱动绘制，位图缓存受条数与显式字节双上限约束 |
+| Linux / 命令行 mpv | ASS 外挂字幕轨回落 | 继续由 `danmaku.Convert` / `danmaku.WriteFile` 生成 ASS 交 mpv 渲染 |
+
 ## 快捷键
 
 | 操作 | 键 |
