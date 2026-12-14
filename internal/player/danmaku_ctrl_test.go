@@ -184,7 +184,7 @@ func TestDanmakuStyleLocalHotReloadAndReset(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, string(beforeASS), string(styledASS), "ASS 文件应按新样式重新生成")
 	assert.Contains(t, string(styledASS), "YCbCr Matrix: None")
-	assert.Contains(t, string(styledASS), "Style: Danmaku,"+defaultDanmakuFont(runtime.GOOS)+",64,")
+	assert.Contains(t, string(styledASS), fmt.Sprintf("Style: Danmaku,%s,%d,", defaultDanmakuFont(runtime.GOOS), danmakuFontSizeToCanvasPx(64)))
 	assert.Contains(t, string(styledASS), ",-1,0,0,0,100,100,0,0,1,1.8,0,7,0,0,0,1")
 
 	// 恢复默认：清空 Danmaku 配置、零网络重渲染并推回默认状态 + toast。
@@ -1200,7 +1200,7 @@ func TestDanmakuNativeRendererDualMode(t *testing.T) {
 		assert.Equal(t, danmaku.PlayResX, p0.PlayResX)
 		assert.Equal(t, danmaku.PlayResY, p0.PlayResY)
 		assert.Equal(t, defaultDanmakuFont(runtime.GOOS), p0.Style.FontName)
-		assert.Equal(t, danmakuDefaultFontSize, p0.Style.FontSize)
+		assert.Equal(t, danmakuFontSizeToCanvasPx(danmakuDefaultFontSize), p0.Style.FontSize)
 		assert.InDelta(t, float64(danmakuDefaultOpacity)/100.0, p0.Style.Opacity, 1e-6)
 		assert.InDelta(t, danmakuDefaultArea, p0.Style.DisplayRatio, 1e-6)
 		assert.InDelta(t, danmakuDefaultScrollDur, p0.Style.ScrollDuration, 1e-6)
@@ -1230,7 +1230,7 @@ func TestDanmakuNativeRendererDualMode(t *testing.T) {
 		payloads, _, _, _ = renderer.snapshot()
 		pStyled := payloads[1]
 		assert.Equal(t, danmaku.RenderPayloadVersion, pStyled.Version)
-		assert.Equal(t, 64, pStyled.Style.FontSize)
+		assert.Equal(t, danmakuFontSizeToCanvasPx(64), pStyled.Style.FontSize)
 		assert.InDelta(t, 0.5, pStyled.Style.Opacity, 1e-6)
 		assert.InDelta(t, 0.5, pStyled.Style.DisplayRatio, 1e-6)
 		assert.InDelta(t, 8.5, pStyled.Style.ScrollDuration, 1e-6)
@@ -1247,7 +1247,7 @@ func TestDanmakuNativeRendererDualMode(t *testing.T) {
 			return len(payloads) == 3
 		}, 3*time.Second, 10*time.Millisecond)
 		payloads, _, _, _ = renderer.snapshot()
-		assert.Equal(t, danmakuDefaultFontSize, payloads[2].Style.FontSize)
+		assert.Equal(t, danmakuFontSizeToCanvasPx(danmakuDefaultFontSize), payloads[2].Style.FontSize)
 		assert.InDelta(t, danmakuDefaultScrollDur, payloads[2].Style.ScrollDuration, 1e-6)
 
 		// 3. Lua 发送 danmaku hidden / shown：更新 Store、调用 SetVisible 并推送最新 UI state。

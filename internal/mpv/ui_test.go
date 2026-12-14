@@ -1040,7 +1040,7 @@ evs = nagare_events()
 assert_eq(#evs, 1, "area release emits danmaku-style")
 assert_eq(evs[1][3], "0.25", "area updated to 0.25")
 
--- 拖动弹幕字号滑块：10..100 按步长 10 吸附
+-- 拖动弹幕字号滑块：1..100 按步长 1 连续调节
 local fs_el = core.find_element("dm_slider_fontSize")
 assert(fs_el ~= nil, "fontSize slider element exists")
 local fs_y = (fs_el.y1 + fs_el.y2) / 2
@@ -1051,16 +1051,16 @@ mouse_down()
 mouse_up()
 evs = nagare_events()
 assert_eq(#evs, 1, "fontSize min emits danmaku-style")
-assert_eq(evs[1][4], "10", "fontSize snaps to min 10")
+assert_eq(evs[1][4], "1", "fontSize min is 1")
 
 clear_commands()
-emit_prop("mouse-pos", { x = fs_el.x1 + (fs_el.x2 - fs_el.x1) * (2 / 9), y = fs_y, hover = true })
+emit_prop("mouse-pos", { x = fs_el.x1 + (fs_el.x2 - fs_el.x1) * (36 / 99), y = fs_y, hover = true })
 advance(0.04)
 mouse_down()
 mouse_up()
 evs = nagare_events()
-assert_eq(#evs, 1, "fontSize step emits danmaku-style")
-assert_eq(evs[1][4], "30", "fontSize snaps by step 10 to 30")
+assert_eq(#evs, 1, "fontSize step-1 emits danmaku-style")
+assert_eq(evs[1][4], "37", "fontSize adjusts by step 1 to 37")
 
 clear_commands()
 emit_prop("mouse-pos", { x = fs_el.x2, y = fs_y, hover = true })
@@ -1069,7 +1069,7 @@ mouse_down()
 mouse_up()
 evs = nagare_events()
 assert_eq(#evs, 1, "fontSize max emits danmaku-style")
-assert_eq(evs[1][4], "100", "fontSize snaps to max 100")
+assert_eq(evs[1][4], "100", "fontSize max is 100")
 
 -- 点击「恢复默认」：发 danmaku-reset 并重置显示
 clear_commands()

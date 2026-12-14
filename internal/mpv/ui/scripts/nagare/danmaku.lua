@@ -60,7 +60,7 @@ local SPEED_STOPS = {
 local SLIDERS = {
 	{ key = "opacity", id = "dm_slider_opacity", label = "不透明度", min = 10, max = 100, suffix = "%" },
 	{ key = "area", id = "dm_slider_area", label = "显示区域", stops = AREA_STOPS },
-	{ key = "fontSize", id = "dm_slider_fontSize", label = "弹幕字号", min = 10, max = 100, step = 10 },
+	{ key = "fontSize", id = "dm_slider_fontSize", label = "弹幕字号", min = 1, max = 100 },
 	{ key = "scrollDur", id = "dm_slider_scrollDur", label = "滚动速度", stops = SPEED_STOPS },
 }
 
@@ -192,10 +192,6 @@ local function apply_slider_x(sl, mx)
 	if sl.stops then
 		local idx = clamp(math.floor(t * (#sl.stops - 1) + 0.5) + 1, 1, #sl.stops)
 		next_val = sl.stops[idx].val
-	elseif sl.step then
-		local steps = math.floor((sl.max - sl.min) / sl.step + 0.5)
-		local idx = clamp(math.floor(t * steps + 0.5), 0, steps)
-		next_val = clamp(sl.min + idx * sl.step, sl.min, sl.max)
 	else
 		next_val = math.floor(sl.min + t * (sl.max - sl.min) + 0.5)
 	end
@@ -316,7 +312,7 @@ function M.on_state_update()
 			vals.area = AREA_STOPS[nearest_stop_index(AREA_STOPS, dm.area)].val
 		end
 		if tonumber(dm.fontSize) then
-			vals.fontSize = clamp(math.floor(tonumber(dm.fontSize) + 0.5), 10, 100)
+			vals.fontSize = clamp(math.floor(tonumber(dm.fontSize) + 0.5), 1, 100)
 		end
 		if tonumber(dm.scrollDur) then
 			vals.scrollDur = SPEED_STOPS[nearest_stop_index(SPEED_STOPS, dm.scrollDur)].val

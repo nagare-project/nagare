@@ -28,8 +28,10 @@ const (
 	danmakuMinArea          = 0.25
 	danmakuMaxArea          = 1.0
 	danmakuDefaultFontSize  = 50
-	danmakuMinFontSize      = 10
+	danmakuMinFontSize      = 1
 	danmakuMaxFontSize      = 100
+	danmakuMinRenderFontPx  = 10
+	danmakuMaxRenderFontPx  = 50
 	danmakuDefaultScrollDur = 11.0
 	danmakuMinScrollDur     = 4.0
 	danmakuMaxScrollDur     = 24.0
@@ -76,6 +78,14 @@ func defaultDanmakuFont(goos string) string {
 	}
 }
 
+// danmakuFontSizeToCanvasPx 把用户侧 1..100 字号档位线性映射到 1920×1080 画布像素（10..50px）。
+func danmakuFontSizeToCanvasPx(scale int) int {
+	scale = clampInt(scale, danmakuMinFontSize, danmakuMaxFontSize)
+	pxSpan := float64(danmakuMaxRenderFontPx - danmakuMinRenderFontPx)
+	scaleSpan := float64(danmakuMaxFontSize - danmakuMinFontSize)
+	return danmakuMinRenderFontPx + int(math.Round(float64(scale-danmakuMinFontSize)*pxSpan/scaleSpan))
+}
+
 // danmakuOptionsFromConfig 把持久化的弹幕配置补齐默认值并夹紧，
 // 同时产出给 danmaku.WriteFile 用的 Options 与给界面回显的样式值。
 func danmakuOptionsFromConfig(cfg store.PlayerConfig) (danmaku.Options, uiDanmakuStyle) {
@@ -103,7 +113,7 @@ func danmakuOptionsFromConfig(cfg store.PlayerConfig) (danmaku.Options, uiDanmak
 		FontName:       defaultDanmakuFont(runtime.GOOS),
 		Opacity:        float64(style.Opacity) / 100.0,
 		DisplayRatio:   style.Area,
-		FontSize:       style.FontSize,
+		FontSize:       danmakuFontSizeToCanvasPx(style.FontSize),
 		ScrollDuration: style.ScrollDur,
 	}
 	return opts, style

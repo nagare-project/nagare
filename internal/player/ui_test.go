@@ -162,7 +162,7 @@ func TestDanmakuOptionsDefaultsAndClamping(t *testing.T) {
 	assert.Equal(t, uiDanmakuStyle{Opacity: 75, Area: 0.75, FontSize: 50, ScrollDur: 11.0}, style)
 	assert.InDelta(t, 0.75, opts.Opacity, 1e-6)
 	assert.InDelta(t, 0.75, opts.DisplayRatio, 1e-6)
-	assert.Equal(t, 50, opts.FontSize)
+	assert.Equal(t, 30, opts.FontSize, "默认档位 50 映射到 30px")
 	assert.InDelta(t, 11.0, opts.ScrollDuration, 1e-6)
 
 	loOp, hiFS := 1, 999
@@ -178,15 +178,25 @@ func TestDanmakuOptionsDefaultsAndClamping(t *testing.T) {
 	assert.Equal(t, uiDanmakuStyle{Opacity: 10, Area: 0.25, FontSize: 100, ScrollDur: 24.0}, style)
 	assert.InDelta(t, 0.10, opts.Opacity, 1e-6)
 	assert.InDelta(t, 0.25, opts.DisplayRatio, 1e-6)
-	assert.Equal(t, 100, opts.FontSize)
+	assert.Equal(t, 50, opts.FontSize, "最高档位 100 封顶映射到 50px")
 	assert.InDelta(t, 24.0, opts.ScrollDuration, 1e-6)
 
-	loFS := 1
+	loFS := 0
 	optsLo, styleLo := danmakuOptionsFromConfig(store.PlayerConfig{
 		Danmaku: &store.DanmakuConfig{FontSize: &loFS},
 	})
-	assert.Equal(t, 10, styleLo.FontSize)
-	assert.Equal(t, 10, optsLo.FontSize)
+	assert.Equal(t, 1, styleLo.FontSize)
+	assert.Equal(t, 10, optsLo.FontSize, "最低档位 1 映射到 10px")
+
+	// 验证 1..100 映射严格单调不减且落在 [10, 50]
+	prev := 0
+	for s := 1; s <= 100; s++ {
+		px := danmakuFontSizeToCanvasPx(s)
+		assert.GreaterOrEqual(t, px, prev)
+		assert.GreaterOrEqual(t, px, 10)
+		assert.LessOrEqual(t, px, 50)
+		prev = px
+	}
 }
 
 func TestUIStateForCarriesDanmakuContract(t *testing.T) {
