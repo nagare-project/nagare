@@ -95,15 +95,16 @@ type shadow struct {
 
 // 输出目标
 const (
-	targetCSS   = "css"
-	targetSwift = "swift"
-	targetLua   = "lua"
+	targetCSS    = "css"
+	targetSwift  = "swift"
+	targetKotlin = "kotlin"
+	targetLua    = "lua"
 )
 
-// 带 targets 字段的组（颜色、字号、间距、圆角、时长、布局）省略时三端都输出。
-// 不带的组输出范围固定：字体栈与阴影只进 CSS（iOS 走系统字体与系统做法，播放器的 ASS 绘图画不了阴影），
-// 海报色阶与缓动进 CSS 与 Swift。
-var allTargets = []string{targetCSS, targetSwift, targetLua}
+// 带 targets 字段的组（颜色、字号、间距、圆角、时长、布局）省略时四端都输出。
+// 不带的组输出范围固定：字体栈与阴影只进 CSS（移动端走系统字体与系统做法，播放器的 ASS 绘图画不了阴影），
+// 海报色阶与缓动进 CSS、Swift 与 Kotlin。
+var allTargets = []string{targetCSS, targetSwift, targetKotlin, targetLua}
 
 var (
 	nameRE     = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
@@ -195,6 +196,9 @@ func (v *validator) common(group, name, use, cssName string) {
 	if swiftKeywords[camelCase(name)] {
 		v.fail("%s.%s: 转成 Swift 标识符 %q 是关键字", group, name, camelCase(name))
 	}
+	if kotlinKeywords[camelCase(name)] {
+		v.fail("%s.%s: 转成 Kotlin 标识符 %q 是关键字", group, name, camelCase(name))
+	}
 	if luaKeywords[snakeCase(name)] {
 		v.fail("%s.%s: 转成 Lua 标识符 %q 是关键字", group, name, snakeCase(name))
 	}
@@ -202,8 +206,8 @@ func (v *validator) common(group, name, use, cssName string) {
 
 func (v *validator) targets(group, name string, ts []string) {
 	for _, t := range ts {
-		if t != targetCSS && t != targetSwift && t != targetLua {
-			v.fail("%s.%s: 不认识的输出目标 %q（只有 css / swift / lua）", group, name, t)
+		if t != targetCSS && t != targetSwift && t != targetKotlin && t != targetLua {
+			v.fail("%s.%s: 不认识的输出目标 %q（只有 css / swift / kotlin / lua）", group, name, t)
 		}
 	}
 }
@@ -359,6 +363,10 @@ var swiftKeywords = setOf("as", "break", "case", "catch", "class", "continue", "
 	"init", "inout", "internal", "is", "let", "nil", "operator", "private", "protocol", "public",
 	"repeat", "return", "self", "static", "struct", "subscript", "super", "switch", "throw", "throws",
 	"true", "try", "typealias", "var", "where", "while")
+
+var kotlinKeywords = setOf("as", "break", "class", "continue", "do", "else", "false", "for",
+	"fun", "if", "in", "interface", "is", "null", "object", "package", "return", "super",
+	"this", "throw", "true", "try", "typealias", "typeof", "val", "var", "when", "while")
 
 var luaKeywords = setOf("and", "break", "do", "else", "elseif", "end", "false", "for", "function",
 	"goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while")

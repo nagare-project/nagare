@@ -18,7 +18,7 @@ var update = flag.Bool("update", false, "重写 testdata/golden 里的黄金文�
 
 const repoRoot = "../.."
 
-// 黄金测试：小样本 tokens.json + 样本文档 → 四份生成物逐字节对得上。
+// 黄金测试：小样本 tokens.json + 样本文档 → 五份生成物逐字节对得上。
 func TestGolden(t *testing.T) {
 	tokens := readFile(t, "testdata/tokens.json")
 	design := readFile(t, "testdata/design.md")
@@ -165,9 +165,83 @@ func TestParseColor(t *testing.T) {
 
 func TestHasTarget(t *testing.T) {
 	assert.True(t, hasTarget(nil, allTargets, targetLua), "省略 = 该组默认")
+	assert.True(t, hasTarget(nil, allTargets, targetKotlin), "省略 = 该组默认")
 	assert.False(t, hasTarget([]string{}, allTargets, targetCSS), "空数组 = 只进文档")
 	assert.True(t, hasTarget([]string{targetCSS}, allTargets, targetCSS))
 	assert.False(t, hasTarget([]string{targetCSS}, allTargets, targetSwift))
+
+	assert.True(t, hasKotlinTarget(nil), "省略时输出到 Kotlin")
+	assert.False(t, hasKotlinTarget([]string{}), "空数组不输出到 Kotlin")
+	assert.False(t, hasKotlinTarget([]string{targetCSS}), "仅 css 不输出到 Kotlin")
+	assert.False(t, hasKotlinTarget([]string{targetLua}), "仅 lua 不输出到 Kotlin")
+	assert.True(t, hasKotlinTarget([]string{targetSwift}), "swift 移动端项输出到 Kotlin")
+	assert.True(t, hasKotlinTarget([]string{targetKotlin}), "显式 kotlin 输出到 Kotlin")
+	assert.True(t, hasKotlinTarget([]string{targetCSS, targetSwift}), "css+swift 项输出到 Kotlin")
+}
+
+func TestKotlinFormatting(t *testing.T) {
+	assert.Equal(t, "Color(0xFF000000L)", kotlinColorLiteral(rgba{R: 0, G: 0, B: 0, A: 1}))
+	assert.Equal(t, "Color(0xFF0A84FFL)", kotlinColorLiteral(rgba{R: 0x0a, G: 0x84, B: 0xff, A: 1}))
+	assert.Equal(t, "Color(0x99EBEBF5L)", kotlinColorLiteral(rgba{R: 235, G: 235, B: 245, A: 0.6}))
+	assert.Equal(t, "Color(0x0BFFFFFFL)", kotlinColorLiteral(rgba{R: 255, G: 255, B: 255, A: 0.045}))
+	assert.Equal(t, "Color(0x00000000L)", kotlinColorLiteral(rgba{R: 0, G: 0, B: 0, A: 0}))
+
+	assert.Equal(t, "0f", kotlinFloat(0))
+	assert.Equal(t, "48f", kotlinFloat(48))
+	assert.Equal(t, "-0.03f", kotlinFloat(-0.03))
+	assert.Equal(t, "0.58f", kotlinFloat(0.58))
+}
+
+func TestKotlinRepoExports(t *testing.T) {
+	f, err := decodeTokens(readFile(t, filepath.Join(repoRoot, tokensPath)))
+	require.NoError(t, err)
+	kt := string(renderKotlin(f))
+
+	for _, want := range []string{
+		"package com.nagare.app.ui.theme",
+		"import androidx.compose.ui.graphics.Color",
+		"import androidx.compose.ui.unit.Dp",
+		"import androidx.compose.ui.unit.dp",
+		"object NagareColor {",
+		"val bg: Color = Color(0xFF000000L)",
+		"val accent: Color = Color(0xFF0A84FFL)",
+		"object NagarePosterTone {",
+		"val posterTone: Color = Color(0xFFB1B1B1L)",
+		"val posterOnTone: Color = Color(0xFF0B0B0BL)",
+		"data class NagareTextToken(",
+		"object NagareType {",
+		"val display: NagareTextToken = NagareTextToken(sizeSp = 48f, weight = 800, trackingEm = -0.03f)",
+		"val bodySm: NagareTextToken = NagareTextToken(sizeSp = 15f, weight = 400, trackingEm = 0f)",
+		"val romaji: NagareTextToken = NagareTextToken(sizeSp = 12f, weight = 500, trackingEm = 0.1f)",
+		"object NagareSpacing {",
+		"val xs: Dp = 4.dp",
+		"val xxxl: Dp = 64.dp",
+		"object NagareRadius {",
+		"val full: Dp = 9999.dp",
+		"object NagareLayout {",
+		"val touchMin: Dp = 44.dp",
+		"val edgeGesture: Dp = 20.dp",
+		"object NagareDuration {",
+		"const val micro: Int = 100",
+		"const val banner: Int = 8000",
+		"data class CubicBezier(",
+		"object NagareEasing {",
+		"val standard: CubicBezier = CubicBezier(0.4f, 0f, 0.2f, 1f)",
+		"val emphasized: CubicBezier = CubicBezier(0.16f, 1f, 0.3f, 1f)",
+	} {
+		assert.Contains(t, kt, want)
+	}
+
+	for _, forbidden := range []string{
+		"accentLine",
+		"playerScrimTop",
+		"val spin",
+		"const val spin",
+		"navH",
+		"bpSm",
+	} {
+		assert.NotContains(t, kt, forbidden)
+	}
 }
 
 func TestNameConversion(t *testing.T) {
@@ -210,6 +284,7 @@ func TestValidation(t *testing.T) {
 		{"CSS 变量重名", `"name": "text"`, `"name": "sp-sm"`, "重名"},
 		{"Lua 关键字", `"name": "sm"`, `"name": "end"`, "Lua 标识符"},
 		{"Swift 关键字", `"name": "sm"`, `"name": "default"`, "Swift 标识符"},
+		{"Kotlin 关键字", `"name": "sm"`, `"name": "object"`, "Kotlin 标识符"},
 		{"输出目标", `"value": 8,`, `"value": 8, "targets": ["web"],`, "输出目标"},
 		{"缺 iOS 文字样式", `, "iosTextStyle": "body"`, ``, "iosTextStyle"},
 		{"不认识的文字样式", `"iosTextStyle": "body"`, `"iosTextStyle": "huge"`, "文字样式"},

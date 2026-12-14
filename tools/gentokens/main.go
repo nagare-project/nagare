@@ -1,8 +1,9 @@
-// gentokens 从 design/tokens.json 生成三端的设计 token 与 DESIGN.md 里的数值表：
+// gentokens 从 design/tokens.json 生成各端的设计 token 与 DESIGN.md 里的数值表：
 //
-//   - frontend/src/styles/tokens.css           桌面网页（CSS 自定义属性）
-//   - ios/Tokens/Tokens.swift                  iOS（系统语义色引用 + 固定值）
-//   - internal/mpv/ui/scripts/nagare/tokens.lua 播放器界面（mpv Lua）
+//   - frontend/src/styles/tokens.css                            桌面网页（CSS 自定义属性）
+//   - ios/Tokens/Tokens.swift                                   iOS（系统语义色引用 + 固定值）
+//   - android/app/src/main/java/com/nagare/app/ui/theme/NagareTokens.kt Android（Jetpack Compose）
+//   - internal/mpv/ui/scripts/nagare/tokens.lua                 播放器界面（mpv Lua）
 //   - DESIGN.md 里 <!-- gentokens:begin … --> 标记之间的表格
 //
 // 由仓库根目录 generate.go 里的 go:generate 调用：在根目录运行 go generate ./...。
@@ -24,11 +25,12 @@ const (
 	designPath = "DESIGN.md"
 	cssPath    = "frontend/src/styles/tokens.css"
 	swiftPath  = "ios/Tokens/Tokens.swift"
+	kotlinPath = "android/app/src/main/java/com/nagare/app/ui/theme/NagareTokens.kt"
 	luaPath    = "internal/mpv/ui/scripts/nagare/tokens.lua"
 )
 
 // outputPaths 是生成器写的全部文件（DESIGN.md 只改标记之间的部分）。
-var outputPaths = []string{cssPath, swiftPath, luaPath, designPath}
+var outputPaths = []string{cssPath, swiftPath, kotlinPath, luaPath, designPath}
 
 func main() {
 	root := flag.String("root", ".", "仓库根目录")
@@ -74,6 +76,7 @@ func render(tokens, design []byte) (map[string][]byte, error) {
 	return map[string][]byte{
 		cssPath:    renderCSS(f),
 		swiftPath:  renderSwift(f),
+		kotlinPath: renderKotlin(f),
 		luaPath:    renderLua(f),
 		designPath: doc,
 	}, nil
