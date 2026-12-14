@@ -352,6 +352,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	if window && desktop.SupportsDanmakuSpotlight() {
 		danmakuSpotlight = pickDanmakuSpotlight
 	}
+	danmakuRenderer := nativeDanmakuRenderer(window)
 	uiPreparer := mpv.NewUIConfigPreparer(runtimeDir)
 	mgr := player.New(player.Options{
 		Launch:        launch,
@@ -379,6 +380,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 		UIConfigDir:      uiPreparer.Prepare,
 		ScreenshotDir:    screenshotDir(),
 		DanmakuSpotlight: danmakuSpotlight,
+		DanmakuRenderer:  danmakuRenderer,
 		// 桌面窗口：在窗口里放（播放从哪个网页发起都一样）；进程内 libmpv 时不要 mpv 可执行文件
 		EmbeddedMPV: inProcess,
 		// 用户直接关掉 mpv 窗口时没有任何 API 请求发生，没有这个回调，
@@ -787,6 +789,15 @@ func listenAndBuild(
 		ShowWindow:  showWindow,
 		ArtOrigin:   artOrigin,
 	}), ln, port, nil
+}
+
+// nativeDanmakuRenderer 只在桌面窗口启用时注入原生高帧率弹幕渲染层；
+// 浏览器模式 / --no-window 走外部独立 mpv，必须保持 nil 以回落到 ASS 字幕轨。
+func nativeDanmakuRenderer(window bool) player.DanmakuRenderer {
+	if !window {
+		return nil
+	}
+	return desktop.NativeDanmaku()
 }
 
 // pickDanmakuSpotlight 把 player 的 Spotlight 请求适配给 desktop 原生毛玻璃选番卡片。

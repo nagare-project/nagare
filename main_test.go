@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/nagare-project/nagare/internal/desktop"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,4 +22,11 @@ func TestBaseURLCarriesNoToken(t *testing.T) {
 // 「关于」直接落到设置页的 about 分区，token 在 query、分区在 hash。
 func TestAboutURL(t *testing.T) {
 	require.Equal(t, "http://127.0.0.1:8590/settings?token=deadbeef#about", aboutURL(8590, "deadbeef"))
+}
+
+// 浏览器模式 / --no-window（window=false）走外部独立 mpv，原生弹幕渲染层必须为 nil 以回落 ASS 字幕轨；
+// 启用桌面窗口（window=true）时与 desktop.NativeDanmaku() 一致。
+func TestNativeDanmakuRendererGuard(t *testing.T) {
+	require.Nil(t, nativeDanmakuRenderer(false))
+	require.Equal(t, desktop.NativeDanmaku(), nativeDanmakuRenderer(true))
 }
