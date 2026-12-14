@@ -267,7 +267,8 @@ class NagareApiClientTest {
         val fileId = "[Sub] Frieren - 01 [1080p].mkv|3145728|1788249600000"
         val streamUrl = client.mediaStreamUrl(fileId)
         assertTrue(streamUrl.contains("/api/mobile/media?"))
-        assertTrue(streamUrl.contains("token=$testToken"))
+        assertTrue(streamUrl.contains("fileId="))
+        assertFalse(streamUrl.contains("token="))
         assertFalse(streamUrl.contains(" "))
         assertFalse(streamUrl.contains("|"))
 

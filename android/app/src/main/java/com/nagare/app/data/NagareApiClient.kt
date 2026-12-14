@@ -293,15 +293,11 @@ class NagareApiClient(
 
     /**
      * Builds the loopback streaming URL for a library [fileId].
-     * Includes the query token for players that open URIs directly without custom HTTP headers.
+     * Callers must attach [authHeaders] on the HTTP player data source rather than passing tokens in query strings.
      */
     fun mediaStreamUrl(fileId: String): String {
         val ep = requireEndpoint()
-        val urlBuilder = buildUrl(ep.baseUrl, "/api/mobile/media", mapOf("fileId" to fileId)).newBuilder()
-        if (ep.token.isNotBlank()) {
-            urlBuilder.addQueryParameter("token", ep.token)
-        }
-        return urlBuilder.build().toString()
+        return buildUrl(ep.baseUrl, "/api/mobile/media", mapOf("fileId" to fileId)).toString()
     }
 
     /**

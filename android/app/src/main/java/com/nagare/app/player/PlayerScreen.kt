@@ -64,6 +64,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -381,26 +382,30 @@ fun PlayerScreen(
         )
 
         // 3. Touch gesture capture surface (strictly ignoring 20dp screen edges)
+        // Use rememberUpdatedState so 100ms playback ticks never cancel active drags or long-presses.
+        val currentLocked by rememberUpdatedState(screenLocked)
+        val currentSnap by rememberUpdatedState(snap)
+        val currentHandleAction by rememberUpdatedState(handleGestureAction)
         var dragTotalX by remember { mutableFloatStateOf(0f) }
         var dragTotalY by remember { mutableFloatStateOf(0f) }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(screenLocked, snap.speed) {
+                .pointerInput(Unit) {
                     detectTapGestures(
                         onTap = { pos ->
-                            gestureController.isLocked = screenLocked
-                            handleGestureAction(gestureController.onSingleTap(pos.x, pos.y))
+                            gestureController.isLocked = currentLocked
+                            currentHandleAction(gestureController.onSingleTap(pos.x, pos.y))
                         },
                         onDoubleTap = { pos ->
-                            gestureController.isLocked = screenLocked
-                            handleGestureAction(gestureController.onDoubleTap(pos.x, pos.y))
+                            gestureController.isLocked = currentLocked
+                            currentHandleAction(gestureController.onDoubleTap(pos.x, pos.y))
                         },
                         onLongPress = { pos ->
-                            gestureController.isLocked = screenLocked
-                            handleGestureAction(
-                                gestureController.onLongPressStart(pos.x, pos.y, snap.speed),
+                            gestureController.isLocked = currentLocked
+                            currentHandleAction(
+                                gestureController.onLongPressStart(pos.x, pos.y, currentSnap.speed),
                             )
                         },
                     )
@@ -413,22 +418,22 @@ fun PlayerScreen(
                             val event = awaitPointerEvent()
                         } while (event.changes.any { it.pressed })
                         if (gestureController.longPressActive) {
-                            handleGestureAction(gestureController.onLongPressEnd())
+                            currentHandleAction(gestureController.onLongPressEnd())
                         }
                     }
                 }
-                .pointerInput(screenLocked, snap.positionMs, snap.durationMs) {
+                .pointerInput(Unit) {
                     detectDragGestures(
                         onDragStart = { startPos ->
                             dragTotalX = 0f
                             dragTotalY = 0f
-                            gestureController.isLocked = screenLocked
-                            handleGestureAction(
+                            gestureController.isLocked = currentLocked
+                            currentHandleAction(
                                 gestureController.onDragStart(
                                     x = startPos.x,
                                     y = startPos.y,
-                                    currentPositionSec = snap.positionMs / 1000.0,
-                                    durationSec = snap.durationMs / 1000.0,
+                                    currentPositionSec = currentSnap.positionMs / 1000.0,
+                                    durationSec = currentSnap.durationMs / 1000.0,
                                     currentBrightness = readCurrentBrightness(),
                                     currentVolume = readCurrentVolume(),
                                 ),
@@ -440,14 +445,14 @@ fun PlayerScreen(
                             val act = gestureController.onDragMove(dragTotalX, dragTotalY)
                             if (act != PlayerGestureAction.None && act != PlayerGestureAction.IgnoredEdge) {
                                 change.consume()
-                                handleGestureAction(act)
+                                currentHandleAction(act)
                             }
                         },
                         onDragEnd = {
-                            handleGestureAction(gestureController.onDragEnd())
+                            currentHandleAction(gestureController.onDragEnd())
                         },
                         onDragCancel = {
-                            handleGestureAction(gestureController.onDragCancel())
+                            currentHandleAction(gestureController.onDragCancel())
                         },
                     )
                 },

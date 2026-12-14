@@ -18,7 +18,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -45,40 +49,51 @@ class MainActivity : ComponentActivity() {
         setContent {
             NagareTheme {
                 val coreState by app.coreManager.state.collectAsStateWithLifecycle()
+                var hasStartedOnce by rememberSaveable { mutableStateOf(false) }
+
+                LaunchedEffect(coreState) {
+                    if (coreState is CoreState.Running) {
+                        hasStartedOnce = true
+                    }
+                }
 
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(NagareColor.bg),
                 ) {
-                    when (val state = coreState) {
-                        is CoreState.Running -> {
-                            NagareNavHost(apiClient = app.apiClient)
-                        }
+                    if (hasStartedOnce && coreState !is CoreState.Error) {
+                        NagareNavHost(apiClient = app.apiClient)
+                    } else {
+                        when (val state = coreState) {
+                            is CoreState.Running -> {
+                                NagareNavHost(apiClient = app.apiClient)
+                            }
 
-                        CoreState.Starting,
-                        CoreState.Suspended,
-                        -> {
-                            CoreStartingSplash(
-                                message = if (state is CoreState.Suspended) {
-                                    "正在恢复本地服务…"
-                                } else {
-                                    "正在启动 tomoru…"
-                                },
-                            )
-                        }
-
-                        is CoreState.Error -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(NagareSpacing.lg),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                NagareErrorState(
-                                    message = "本地核心启动失败：${state.message}",
-                                    onRetry = { app.coreManager.retryStart() },
+                            CoreState.Starting,
+                            CoreState.Suspended,
+                            -> {
+                                CoreStartingSplash(
+                                    message = if (state is CoreState.Suspended) {
+                                        "正在恢复本地服务…"
+                                    } else {
+                                        "正在启动 tomoru…"
+                                    },
                                 )
+                            }
+
+                            is CoreState.Error -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(NagareSpacing.lg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    NagareErrorState(
+                                        message = "本地核心启动失败：${state.message}",
+                                        onRetry = { app.coreManager.retryStart() },
+                                    )
+                                }
                             }
                         }
                     }

@@ -7,6 +7,7 @@ on:
       - android/**
       - internal/mobile/**
       - internal/danmaku/**
+      - tools/gentokens/**
       - design/tokens.json
       - scripts/android/**
       - .github/workflows/android.yml
@@ -15,6 +16,7 @@ on:
       - android/**
       - internal/mobile/**
       - internal/danmaku/**
+      - tools/gentokens/**
       - design/tokens.json
       - scripts/android/**
       - .github/workflows/android.yml
@@ -52,8 +54,6 @@ jobs:
         run: scripts/ci/check-api-deps.sh
 
       - name: Build embedded Go core (arm64-v8a & x86_64)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME || env.ANDROID_NDK_LATEST_HOME }}
         run: scripts/android/build-go-core.sh arm64-v8a x86_64
 
       - name: Run Android JVM unit tests
