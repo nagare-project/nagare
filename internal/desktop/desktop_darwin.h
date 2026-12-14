@@ -173,5 +173,7 @@ int nagare_danmaku_parse_json_for_test(const char *json, int *out_event_count, i
 // 给单测用：使用与生产一致的 CoreText 先描边后填充路径光栅化单条弹幕，返回物理像素尺寸（成功返回 1）。
 int nagare_danmaku_rasterize_for_test(const char *text, const char *font_name, double font_size, int color,
                                       double backing_scale, size_t *out_pixel_w, size_t *out_pixel_h);
+// 给单测用：校验 NagareDanmakuView 不会发生双层 geometryFlipped 抵消（轨道 y=0 必须落在视图顶部且文字正向）。
+int nagare_danmaku_view_coords_for_test(int *out_top_origin_ok, int *out_contents_flipped);
 
 #endif

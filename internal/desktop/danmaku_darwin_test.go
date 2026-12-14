@@ -369,6 +369,13 @@ func TestDanmakuCoreTextRasterizeScale1xAnd2x(t *testing.T) {
 	assert.False(t, okEmpty)
 }
 
+func TestDanmakuViewTopOriginNotDoubleFlipped(t *testing.T) {
+	ok, topOK, contentsFlipped := danmakuViewCoordsForTest()
+	require.True(t, ok)
+	assert.True(t, topOK, "danmaku container must not double-flip Y origin back to bottom")
+	assert.True(t, contentsFlipped, "danmaku sublayer must inherit flipped contents orientation")
+}
+
 func TestDanmakuConcurrentLifecycleNoRaceOrDeadlock(t *testing.T) {
 	r := NativeDanmaku()
 	require.NotNil(t, r)

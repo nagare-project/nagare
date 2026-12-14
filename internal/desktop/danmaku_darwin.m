@@ -960,7 +960,9 @@ static NSDictionary<NSString *, id<CAAction>> *disabledLayerActions(void) {
     root.actions = disabledLayerActions();
 
     _animContainer = [CALayer layer];
-    _animContainer.geometryFlipped = YES;
+    // self.layer 已通过 isFlipped/geometryFlipped 设为左上角原点；子容器不得再设 geometryFlipped=YES，
+    // 否则会二次翻转回左下角原点导致弹幕从底边向上排布。
+    _animContainer.geometryFlipped = NO;
     _animContainer.masksToBounds = YES;
     _animContainer.allowsGroupOpacity = NO;
     _animContainer.backgroundColor = NSColor.clearColor.CGColor;
@@ -1736,6 +1738,29 @@ int nagare_danmaku_rasterize_for_test(const char *text, const char *font_name, d
     if (out_pixel_w) *out_pixel_w = pw;
     if (out_pixel_h) *out_pixel_h = ph;
     CGImageRelease(img);
+    return 1;
+  }
+}
+
+int nagare_danmaku_view_coords_for_test(int *out_top_origin_ok, int *out_contents_flipped) {
+  @autoreleasepool {
+    NagareDanmakuView *view = [[NagareDanmakuView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 800)];
+    if (!view || !view.layer || view.layer.sublayers.count == 0) return 0;
+    CALayer *container = view.layer.sublayers[0];
+    CALayer *probe = [CALayer layer];
+    probe.anchorPoint = CGPointZero;
+    probe.bounds = CGRectMake(0, 0, 100, 40);
+    probe.position = CGPointMake(10, 20);
+    [container addSublayer:probe];
+
+    // 将 probe 的局部原点 (0,0) 映射到 view.layer（已 geometryFlipped=YES，y=0 在视图顶部）：
+    // 若未二次翻转，mapped.y 必须等于 20（接近顶部），而非 800 - 20 = 780（底部）！
+    CGPoint mapped = [probe convertPoint:CGPointZero toLayer:view.layer];
+    int topOK = (view.layer.geometryFlipped && !container.geometryFlipped && fabs(mapped.y - 20.0) < 0.01) ? 1 : 0;
+    int flipped = probe.contentsAreFlipped ? 1 : 0;
+    [probe removeFromSuperlayer];
+    if (out_top_origin_ok) *out_top_origin_ok = topOK;
+    if (out_contents_flipped) *out_contents_flipped = flipped;
     return 1;
   }
 }

@@ -743,3 +743,9 @@ func danmakuRasterizeForTest(text, fontName string, fontSize float64, color int,
 	r := C.nagare_danmaku_rasterize_for_test(ct, cf, C.double(fontSize), C.int(color), C.double(backingScale), &pw, &ph)
 	return r != 0, int(pw), int(ph)
 }
+
+func danmakuViewCoordsForTest() (ok bool, topOriginOK bool, contentsFlipped bool) {
+	var topOK, flipped C.int
+	r := C.nagare_danmaku_view_coords_for_test(&topOK, &flipped)
+	return r != 0, topOK != 0, flipped != 0
+}
