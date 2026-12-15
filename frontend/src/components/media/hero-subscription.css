@@ -1,0 +1,194 @@
+/* ============================================================
+   作品详情页 Hero 内联追番控件（对齐 animego SubscriptionButton）：
+   未追番时为单颗玻璃按钮；已追番后原地展开为「状态+进度 / 评分 / 移除」。
+   ============================================================ */
+
+.hero-sub {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.hero-sub-group {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-min);
+  border-radius: 10px;
+  background: #2c2c2e;
+  border: 1px solid #38383a;
+  overflow: hidden;
+}
+
+.hero-sub-select {
+  align-self: stretch;
+  padding: 0 30px 0 16px;
+  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='rgba(235,235,245,0.55)' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 12px center;
+  border: 0;
+  color: #ffffff;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.hero-sub-select:focus-visible {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.hero-sub-sep {
+  width: 1px;
+  height: 16px;
+  flex-shrink: 0;
+  background: rgba(235, 235, 245, 0.16);
+}
+
+.hero-sub-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 14px 0 12px;
+  font-size: 13px;
+  color: rgba(235, 235, 245, 0.6);
+  white-space: nowrap;
+}
+
+.hero-sub-count {
+  color: #ffffff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-sub-denom {
+  color: rgba(235, 235, 245, 0.38);
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-sub-bar {
+  position: relative;
+  width: 44px;
+  height: 3px;
+  margin-left: 2px;
+  border-radius: 99px;
+  background: rgba(235, 235, 245, 0.14);
+  overflow: hidden;
+}
+
+.hero-sub-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--success, #30d158);
+}
+
+.hero-sub-score-wrap {
+  position: relative;
+}
+
+.hero-sub-score-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-min);
+  padding: 0 14px;
+  border-radius: 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  background: #2c2c2e;
+  border: 1px solid #38383a;
+  color: rgba(235, 235, 245, 0.6);
+  transition: background-color var(--dur-short) var(--ease-standard), border-color var(--dur-short) var(--ease-standard), color var(--dur-short) var(--ease-standard);
+}
+
+.hero-sub-score-btn--rated {
+  background: var(--poster-tone-low, rgba(10, 132, 255, 0.12));
+  border-color: var(--poster-tone-mid, rgba(10, 132, 255, 0.4));
+  color: var(--poster-tone, #0a84ff);
+}
+
+.hero-sub-score-btn:is(:disabled, [aria-disabled='true']) {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hero-sub-score-popup {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 100;
+  display: flex;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 10px;
+  background: #2c2c2e;
+  border: 1px solid #38383a;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.hero-sub-score-num {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(120, 120, 128, 0.14);
+  color: rgba(235, 235, 245, 0.72);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.hero-sub-score-num--below {
+  background: var(--poster-tone-low, rgba(120, 120, 128, 0.2));
+  color: var(--poster-tone, #0a84ff);
+}
+
+.hero-sub-score-num--active {
+  background: var(--poster-tone, #0a84ff);
+  color: var(--poster-on-tone, #120a06);
+}
+
+.hero-sub-remove {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-min);
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 69, 58, 0.4);
+  background: rgba(255, 69, 58, 0.08);
+  color: #ff453a;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-short) var(--ease-standard), border-color var(--dur-short) var(--ease-standard);
+}
+
+.hero-sub-remove:hover:not(:disabled, [aria-disabled='true']) {
+  background: rgba(255, 69, 58, 0.16);
+  border-color: rgba(255, 69, 58, 0.6);
+}
+
+.hero-sub-remove:is(:disabled, [aria-disabled='true']) {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hero-sub-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: #ff6961;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-sub-score-btn,
+  .hero-sub-remove {
+    transition: none;
+  }
+}
