@@ -1,12 +1,17 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nagare-project/nagare/internal/animego"
 	"github.com/nagare-project/nagare/internal/store"
 )
 
@@ -134,4 +139,85 @@ func TestContinueWatchingIgnoresShortMisclickAndKeepsEarlierProgress(t *testing.
 	require.Len(t, cw, 1)
 	assert.Equal(t, ids[ep1], cw[0].FileID)
 	assert.InDelta(t, 400, cw[0].PositionSec, 1e-6)
+}
+
+type continueBannerCatalogStub struct {
+	catalogStub
+	detailFn func(context.Context, int) (animego.CatalogMedia, error)
+}
+
+func (s *continueBannerCatalogStub) Detail(ctx context.Context, id int) (animego.CatalogMedia, error) {
+	return s.detailFn(ctx, id)
+}
+
+func TestGetLibraryEnrichesContinueWatchingBannerFromCacheWithoutNetwork(t *testing.T) {
+	ep1 := "[SweetSub] Koori - 01 [1080p].mkv"
+	lib, st, ids := newContinueEnv(t, "Koori/"+ep1)
+	require.NoError(t, st.SetBinding(ids[ep1], store.Binding{
+		AnilistID: 207329, Episode: 1, Title: "测试作品", CoverURL: frierenCover, MatchedAt: 10,
+	}))
+	require.NoError(t, st.SetProgress(ids[ep1], store.Progress{
+		PositionSec: 400, DurationSec: 1420, Completed: false, UpdatedAt: 1000,
+	}))
+
+	detailCalls := 0
+	stub := &continueBannerCatalogStub{detailFn: func(_ context.Context, id int) (animego.CatalogMedia, error) {
+		detailCalls++
+		return animego.CatalogMedia{
+			AnilistID:      id,
+			TitleChinese:   "测试作品",
+			CoverImageURL:  frierenCover,
+			BannerImageURL: "https://s4.anilist.co/file/anilistcdn/media/anime/banner/207329-banner.jpg",
+		}, nil
+	}}
+	cacheDir := t.TempDir()
+	art1 := NewRemoteArt("", 64)
+	art1.SetPrefix("/art/cap/r/")
+	mux := http.NewServeMux()
+	h := New(Deps{Store: st, Lib: lib, Catalog: stub, CatalogCacheDir: cacheDir, RemoteArt: art1})
+	h.Register(mux)
+
+	getContinue := func() ViewContinue {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/library", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var env struct {
+			Data LibraryView `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		require.Len(t, env.Data.ContinueWatching, 1)
+		return env.Data.ContinueWatching[0]
+	}
+
+	// 未命中目录缓存时不发网络请求，banner 留空（前端退回 cover）
+	first := getContinue()
+	assert.Empty(t, first.Banner)
+	assert.Zero(t, detailCalls, "GET /api/library 不应因补横幅发起上游网络请求")
+
+	// 写入详情缓存后，GET /api/library 直接透出注册后的远程横幅路径
+	_, err := h.catalog.Detail(context.Background(), 207329)
+	require.NoError(t, err)
+	assert.Equal(t, 1, detailCalls)
+
+	second := getContinue()
+	assert.NotEmpty(t, second.Banner)
+	assert.Contains(t, second.Banner, "/art/cap/r/")
+	assert.Equal(t, 1, detailCalls, "命中缓存后不重复请求上游")
+
+	// 重启后仅靠磁盘缓存也能命中横幅
+	art2 := NewRemoteArt("", 64)
+	art2.SetPrefix("/art/cap/r/")
+	mux2 := http.NewServeMux()
+	h2 := New(Deps{Store: st, Lib: lib, Catalog: stub, CatalogCacheDir: cacheDir, RemoteArt: art2})
+	h2.Register(mux2)
+	rec := httptest.NewRecorder()
+	mux2.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/library", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var env2 struct {
+		Data LibraryView `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env2))
+	require.Len(t, env2.Data.ContinueWatching, 1)
+	assert.Contains(t, env2.Data.ContinueWatching[0].Banner, "/art/cap/r/")
+	assert.Equal(t, 1, detailCalls)
 }

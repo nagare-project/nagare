@@ -51,7 +51,7 @@ const cluster = exact<LibraryCluster>()(obj(
 ))
 const continueItem = exact<ContinueItem>()(obj(
   { fileId: str, title: str, episode: nullable(int), episodeCount: int, positionSec: num, durationSec: num, updatedAt: int },
-  { episodeTitle: str, cover: str, posterTones: nullable(posterTones) },
+  { episodeTitle: str, cover: str, banner: str, posterTones: nullable(posterTones) },
 ))
 const identify = exact<LibraryIdentify>()(obj({ running: bool, done: int, total: int }, { error: str, waiting: bool }))
 export const libraryData = exact<LibraryData>()(obj(

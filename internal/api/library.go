@@ -99,12 +99,14 @@ type ViewContinue struct {
 	Episode      *int    `json:"episode"`
 	EpisodeCount int     `json:"episodeCount"`
 	Cover        string  `json:"cover,omitempty"`
+	Banner       string  `json:"banner,omitempty"`
 	PositionSec  float64 `json:"positionSec"`
 	DurationSec  float64 `json:"durationSec"`
 	UpdatedAt    int64   `json:"updatedAt"`
 
 	PosterTones *artcache.PosterTones `json:"posterTones"`
 	coverSource string                // 同 ViewCluster.coverSource
+	anilistID   int                   // 仅供 getLibrary 从本地目录缓存补横幅，不对外序列化
 }
 
 // ViewDropGroup 是「本次扫描按同一个原因跳过了哪些东西」的投影。
@@ -699,12 +701,16 @@ func (s *LibraryService) continueWatching(
 		title := b.Title
 		cover := artURL(prefix, target.FileID, b)
 		coverSource := b.CoverURL
+		anilistID := b.AnilistID
 
 		// 顺延推出的下一集尚未播放/匹配时，借用刚看完那一集（或组内任一匹配集）的作品标题与封面。
-		if fallbackItem != nil && (title == "" || cover == "") {
+		if fallbackItem != nil && (title == "" || cover == "" || anilistID == 0) {
 			fb := bindingFor(fallbackItem.FileID)
 			if title == "" {
 				title = fb.Title
+			}
+			if anilistID == 0 {
+				anilistID = fb.AnilistID
 			}
 			if cover == "" {
 				if u := artURL(prefix, fallbackItem.FileID, fb); u != "" {
@@ -716,6 +722,11 @@ func (s *LibraryService) continueWatching(
 			title = assoc.Title
 			cover = associatedCover(prefix, ce.cluster.ClusterKey, assoc, cover)
 			coverSource = associatedCoverSource(assoc, coverSource)
+			if assoc.Mode == store.AssociationManual && assoc.AnilistID > 0 {
+				anilistID = assoc.AnilistID
+			} else {
+				anilistID = 0
+			}
 		}
 		if title == "" {
 			title = clusterTitle(ce.cluster)
@@ -731,6 +742,7 @@ func (s *LibraryService) continueWatching(
 			DurationSec:  durSec,
 			UpdatedAt:    updatedAt,
 			coverSource:  coverSource,
+			anilistID:    anilistID,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })

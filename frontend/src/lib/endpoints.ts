@@ -138,6 +138,7 @@ export interface ContinueItem {
   episode: number | null
   episodeCount: number
   cover?: string
+  banner?: string
   positionSec: number
   durationSec: number
   updatedAt: number

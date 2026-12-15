@@ -11,6 +11,7 @@ import { readSkipFolders, writeSkipFolders } from '../components/library/onboard
 import { NowPlayingBar } from '../components/library/NowPlayingBar'
 import { ScanDrops } from '../components/library/ScanDrops'
 import { SyncAlert } from '../components/library/SyncAlert'
+import { useCollection } from '../components/media/CollectionContext'
 import { useDownloadsOptional } from '../components/torrent/DownloadsContext'
 import { UnauthorizedNotice } from '../components/UnauthorizedNotice'
 import { useLibrary } from '../hooks/useLibrary'
@@ -399,10 +400,45 @@ function LibraryBody({
     return () => registerLibraryPlay(null)
   }, [registerLibraryPlay])
 
+  const collection = useCollection()
+
   const quickPlaySeries = useMemo(() => {
     if (quickPlayKey === null) return null
     return series.find((s) => s.key === quickPlayKey) ?? null
   }, [quickPlayKey, series])
+
+  const continueItems = useMemo(() => {
+    if (state.phase !== 'ready') return []
+    const { clusters: list, continueWatching: raw } = state.data
+    if (raw.length === 0 || collection.entries.length === 0) return raw
+    const bannerByAnilistId = new Map<number, string>()
+    for (const entry of collection.entries) {
+      if (entry.media.banner) bannerByAnilistId.set(entry.anilistId, entry.media.banner)
+    }
+    if (bannerByAnilistId.size === 0) return raw
+    const bannerByFileId = new Map<string, string>()
+    for (const cluster of list) {
+      const anilistId =
+        cluster.association?.mode === 'manual'
+          ? cluster.association.anilistId
+          : cluster.association?.mode === 'none'
+            ? undefined
+            : cluster.matched?.anilistId
+      if (!anilistId) continue
+      const banner = bannerByAnilistId.get(anilistId)
+      if (!banner) continue
+      for (const group of cluster.groups) {
+        for (const item of group.items) {
+          bannerByFileId.set(item.fileId, banner)
+        }
+      }
+    }
+    return raw.map((item) => {
+      if (item.banner) return item
+      const banner = bannerByFileId.get(item.fileId)
+      return banner ? { ...item, banner } : item
+    })
+  }, [state, collection.entries])
 
   function chooseSkip(skip: boolean): void {
     writeSkipFolders(skip)
@@ -433,7 +469,7 @@ function LibraryBody({
 
   // 此处 state.phase 只剩 'ready'（unauthorized 已在页面层拦截）
   if (state.phase !== 'ready') return null
-  const { folders, clusters, continueWatching } = state.data
+  const { folders, clusters } = state.data
 
   if (folders.length === 0) {
     // 设置还在读：不知道 mpv 装没装。选过跳过的人先别闪一整屏引导
@@ -478,7 +514,7 @@ function LibraryBody({
   return (
     <>
       <ContinueSection
-        items={continueWatching}
+        items={continueItems}
         onPlay={(fileId) => void onPlay(fileId)}
         activeFileId={activeFileId}
         pendingFileId={pendingFileId}

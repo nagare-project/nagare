@@ -77,6 +77,11 @@
   transition: transform 360ms var(--ease-emphasized);
 }
 
+.cont-hero > img.cont-art-banner,
+.cont-sub > img.cont-art-banner {
+  object-position: center;
+}
+
 .cont-hero:hover > img {
   transform: scale(1.02);
 }
