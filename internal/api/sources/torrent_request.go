@@ -11,10 +11,10 @@ import (
 // POST /api/torrent/play 的请求形状与校验。
 
 // 作品身份的边界：目录里一部作品带主标题 + 原名 + 英文名，四个留余量；
-// 单个标题再长也不会超过 200 字，挡住把整段文本当标题塞进来。
+// 轻小说改编番的罗马音标题可能超过 200 字，单个标题上限放宽到 512 字，仍挡住把整段文本当标题塞进来。
 const (
 	maxIdentityTitles     = 4
-	maxIdentityTitleRunes = 200
+	maxIdentityTitleRunes = 512
 )
 
 // maxEpisodeNumber 是接受的集号上限（长篇连载过千集，再大就不是集号了）。

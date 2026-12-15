@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -185,7 +186,7 @@ func TestTorrentPlayGuardsMissingSourceAndIgnoresNegativeSuggestion(t *testing.T
 }
 
 func TestTorrentPlayRejectsInvalidIdentityAndEpisode(t *testing.T) {
-	long := strings.Repeat("长", 201)
+	long := strings.Repeat("长", maxIdentityTitleRunes+1)
 	for _, body := range []string{
 		`{"magnet":"magnet:?xt=urn:btih:abc","anilistId":-1}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","anilistId":2147483648}`,
@@ -200,6 +201,17 @@ func TestTorrentPlayRejectsInvalidIdentityAndEpisode(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, rec.Code, body)
 		assert.Empty(t, *env.calls, "校验失败时不能停掉正在播的会话，也不能去准备种子")
 	}
+}
+
+func TestTorrentPlayAcceptsLongRomajiIdentityTitle(t *testing.T) {
+	env := newEnv(t)
+	env.torrent.prepareRes = torrentstream.PrepareResult{Source: &torrentstream.Source{}}
+	romaji := `Tsuihou Sareta Cheat Fuyo Majutsushi wa Kimama na Second Life wo Ouka Suru.: Ore wa Buki Dake ja Naku, Arayuru Mono ni "Kyouka Point" wo Fuyo Dekiru shi, Ore no Ishi de Itsudemo Kouka wo Kaijo Dekiru kedo, Nokotta Hitotachi Daijoubu?`
+	body := `{"magnet":"magnet:?xt=urn:btih:abc","anilistId":207329,"titles":["被放逐的作弊赋予魔术师享受随心所欲的第二人生。",` + strconv.Quote(romaji) + `]}`
+	rec := env.do(t, http.MethodPost, "/api/torrent/play", body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, 207329, env.player.lastAnilist)
+	assert.Equal(t, []string{"被放逐的作弊赋予魔术师享受随心所欲的第二人生。", romaji}, env.player.lastAlts)
 }
 
 func TestTorrentPlayAcceptsPluginTorrentURL(t *testing.T) {
