@@ -18,6 +18,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
+	"golang.org/x/time/rate"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/library"
@@ -33,8 +34,8 @@ import (
 //
 // 没下完的数据落在 <下载目录>/.nagare-incomplete/<infohash>/：库扫描整个跳过这个目录
 // （library.IncompleteDirName），分片完成状态存在同目录的 bbolt 文件里，重启后不用整部重新校验。
-// 下完挪到 <下载目录>/ 下：合集种子保留原有顶层目录，单文件种子以去掉扩展名的文件名新建子目录再把文件放进去
-// （重名加「 (2)」），再通知调用方重扫媒体库。同一块盘里挪只是改名，不复制。
+// 下完挪到 <下载目录>/ 下：合集种子保留原有顶层目录，单文件种子以完整视频文件名（含扩展名）新建子目录再把文件放进去
+// （重名在扩展名前加「 (2)」），与媒体库的单集包目录格式一致，再通知调用方重扫媒体库。同一块盘里挪只是改名，不复制。
 //
 // 下完即停：不继续做种（与「持续做种」开关无关，那个开关管的是边下边播）。
 type Downloader struct {
@@ -120,18 +121,32 @@ const (
 	// 下载器并发与管道参数：
 	//   - 默认 MaxUnverifiedBytes=64MiB 在 16MiB 大分片种子里只能同时拉 4 片，
 	//     慢 peer 拖住其中一片就会堵住整条管道；提到 256MiB 允许并行拉取更多分片。
-	//   - 适度抬高单种连接数、半开连接与并发校验数，加快公网做种方的冷启动与满速。
+	//   - 适度抬高单种连接数、半开连接、拨号速率、tracker 储备 peer 水位与并发校验数：
+	//     默认 DialRateLimiter=10/s 会卡住 40/120 的半开连接池；默认 TorrentPeersLowWater=50
+	//     低于单种 80 连接上限，会导致储备候选低于连接目标前就提前把 tracker NumWant 降为 0。
+	//   - HandshakesTimeout=8s 放宽跨国/高延迟 MSE 握手；StealRequestGrace 保持默认 0，
+	//     因 anacrolix v1.62.0 未启用 updateRequestsTimer，非零宽限期会导致尾部快节点抢块被拒后无人再唤醒。
 	downloadMaxUnverifiedBytes = 256 << 20
 	downloadEstablishedConns   = 80
 	downloadHalfOpenConns      = 40
 	downloadTotalHalfOpenConns = 120
+	downloadPeersLowWater      = 160
+	downloadPeersHighWater     = 1000
+	downloadDialRateLimit      = rate.Limit(30)
+	downloadDialRateBurst      = 60
+	downloadHandshakesTimeout  = 8 * time.Second
 	downloadPieceHashers       = 4
 )
 
 // newDownloadClient 是下载 client 的构造点；做成变量让测试注入不出网的 client。
 var newDownloadClient = newDownloadTorrentClient
 
-func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
+// newDownloadClientConfig 构造下载器专用的 anacrolix 配置。
+//
+// 不安装边下边播专用的 requestPacer：pacer 会把抖动或慢启动 peer 的请求上限压低到 8 块（128KiB），
+// 而 anacrolix 必须整批收完才发下一批（isLowOnRequests），在公网 RTT 下会把单节点吞吐锁死在几十 KB/s。
+// 整部下载没有顺序播放头，不需要牺牲管道深度去防单个播放块阻塞。
+func newDownloadClientConfig(portForwarding bool) *torrent.ClientConfig {
 	tc := torrent.NewDefaultClientConfig()
 	// 每个任务自带存储（见 start），默认存储不会被用到；显式给一个，免得 anacrolix 按 DataDir 在工作目录建文件
 	tc.DefaultStorage = newCompatFileStorage(storage.NewFileClientOpts{
@@ -146,14 +161,21 @@ func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
 	tc.EstablishedConnsPerTorrent = downloadEstablishedConns
 	tc.HalfOpenConnsPerTorrent = downloadHalfOpenConns
 	tc.TotalHalfOpenConns = downloadTotalHalfOpenConns
+	tc.TorrentPeersLowWater = downloadPeersLowWater
+	tc.TorrentPeersHighWater = downloadPeersHighWater
+	tc.DialRateLimiter = rate.NewLimiter(downloadDialRateLimit, downloadDialRateBurst)
+	tc.HandshakesTimeout = downloadHandshakesTimeout
+	tc.StealRequestGrace = 0
 	tc.PieceHashersPerTorrent = downloadPieceHashers
 	tc.DisableWebseeds = true
 	tc.DisableWebtorrent = true
-	// 按每个 peer 的实际速度限制请求队列长度，避免慢节点囤积大量块拖死整片（见 pacer.go）
-	installRequestPacer(tc)
 	// 只保留分片校验失败与分片存储告警（不放行 tracker/peer 地址，遵循 client.go 防凭证落盘约定）
 	tc.Slogger = slog.New(newDownloadLogHandler(log.Printf))
-	client, err := torrent.NewClient(tc)
+	return tc
+}
+
+func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
+	client, err := torrent.NewClient(newDownloadClientConfig(portForwarding))
 	if err != nil {
 		return nil, errs.Wrap(errs.CategoryTorrent, "torrentstream.download-client",
 			"下载引擎启动失败", "稍后重试；反复失败请查看日志", err)
@@ -860,13 +882,29 @@ func writeMetaFile(staging string, mi *metainfo.MetaInfo) error {
 }
 
 // moveCompleted 把暂存目录里下载好的内容挪进 root：
+//   - 跳过暂存元数据、bbolt 进度库以及系统附带噪声文件（macOS AppleDouble ._* / .DS_Store / Thumbs.db / desktop.ini）；
 //   - 标准合集种子（顶层恰有一个目录）：直接把该目录挪进 root，不额外套娃；
-//   - 单文件种子（顶层恰有一个文件）：以去掉扩展名的文件名在 root 下新建子目录，再把文件挪进去；
-//   - 其他多条目散落顶层：优先以首个视频文件去掉扩展名的名称新建子目录，把全部条目挪进去。
+//   - 单文件种子（顶层恰有一个文件）：以完整文件名（保留扩展名）在 root 下新建子目录再把文件挪进去，
+//     与媒体库 scan.go 的单集包目录格式保持一致，便于同番单集自动聚类；
+//   - 其他多条目散落顶层：优先以首个视频文件去掉扩展名的名称新建普通子目录，把全部条目挪进去，
+//     避免目录带视频扩展名被 scan.go 误判为单集包目录而跳过同目录下的外挂字幕或其他文件。
 //
-// 重名不覆盖：加「 (2)」「 (3)」……。任意条目挪动失败时会把已挪动条目回滚回暂存目录。
+// 重名不覆盖：带视频扩展名的单集包目录在扩展名前加「 (2)」，其余在末尾加「 (2)」。任意条目挪动失败时会把已挪动条目回滚回暂存目录。
 func moveCompleted(staging, root string) ([]string, error) {
 	return moveCompletedWithRename(staging, root, os.Rename)
+}
+
+// isStagingNoise 识别暂存目录中不应随下载内容挪进下载目录的内部文件与系统噪声文件。
+// 在 macOS ExFAT 外接盘上，系统会为每个文件自动生成 ._* AppleDouble 隐藏文件；
+// 不过滤会导致单文件用 ._* 建出隐藏目录、或把合集种子误判为多条目散落目录。
+func isStagingNoise(name string) bool {
+	if name == metaFileName || name == boltFileName || strings.HasPrefix(name, boltFileName) {
+		return true
+	}
+	if strings.HasPrefix(name, "._") || strings.EqualFold(name, ".DS_Store") {
+		return true
+	}
+	return strings.EqualFold(name, "Thumbs.db") || strings.EqualFold(name, "desktop.ini")
 }
 
 func moveCompletedWithRename(staging, root string, rename func(oldpath, newpath string) error) ([]string, error) {
@@ -876,8 +914,7 @@ func moveCompletedWithRename(staging, root string, rename func(oldpath, newpath 
 	}
 	payload := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
-		name := entry.Name()
-		if name == metaFileName || name == boltFileName || strings.HasPrefix(name, boltFileName) {
+		if isStagingNoise(entry.Name()) {
 			continue
 		}
 		payload = append(payload, entry)
@@ -895,7 +932,7 @@ func moveCompletedWithRename(staging, root string, rename func(oldpath, newpath 
 		return []string{target}, nil
 	}
 
-	// 单文件种子（或散落的多条目）：以视频名（去掉扩展名）创建独立子目录再挪入。
+	// 单文件种子（或散落的多条目）：以完整视频文件名（保留扩展名）创建独立子目录再挪入。
 	folderName := folderNameForEntries(payload)
 	dirTarget, err := mkdirFree(root, folderName)
 	if err != nil {
@@ -925,27 +962,38 @@ func moveCompletedWithRename(staging, root string, rename func(oldpath, newpath 
 	return paths, nil
 }
 
-// folderNameForEntries 为单文件或散落多条目选择子目录名：优先取首个视频文件去掉扩展名，
-// 避免 README.txt 等靠前文件决定目录名；若首个条目本身是目录则不裁扩展名。
+// folderNameForEntries 为单文件或散落多条目选择子目录名：
+//   - 单文件种子（len == 1）：保留完整文件名（含扩展名），与 scan.go 单集包目录格式一致；
+//   - 散落多条目（len > 1）：优先取首个视频文件去掉扩展名建普通目录，避免被 scan.go 误判为单集包目录而跳过外挂字幕或其他文件；
+//     若无视频且首个条目本身是目录则不裁扩展名。
 func folderNameForEntries(entries []os.DirEntry) string {
+	if len(entries) == 1 {
+		return folderNameForSingleFile(entries[0].Name())
+	}
 	for _, e := range entries {
 		if !e.IsDir() && library.IsVideoFile(e.Name()) {
-			return folderNameForFile(e.Name())
+			return folderNameWithoutExt(e.Name())
 		}
 	}
 	first := entries[0]
 	if first.IsDir() {
-		if trimmed := strings.TrimRight(first.Name(), " ."); trimmed != "" {
-			return trimmed
-		}
-		return first.Name()
+		return folderNameForSingleFile(first.Name())
 	}
-	return folderNameForFile(first.Name())
+	return folderNameWithoutExt(first.Name())
 }
 
-// folderNameForFile 从单文件名派生子目录名：去掉最后一个扩展名，并裁掉末尾空格和点号
-// （避免 "foo .mkv" / "foo..mkv" 在 Windows 上生成非法目录名）；为空时退回原文件名。
-func folderNameForFile(name string) string {
+// folderNameForSingleFile 从单文件名派生单集包目录名：保留扩展名，仅裁掉末尾空格和点号
+// （避免 Windows 上生成非法目录名）；为空时退回原文件名。
+func folderNameForSingleFile(name string) string {
+	trimmed := strings.TrimRight(name, " .")
+	if trimmed == "" {
+		return name
+	}
+	return trimmed
+}
+
+// folderNameWithoutExt 从文件名去掉最后一个扩展名并裁掉末尾空格和点号；为空时退回原文件名。
+func folderNameWithoutExt(name string) string {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	stem = strings.TrimRight(stem, " .")
@@ -986,12 +1034,11 @@ func isDirRenameCollision(err error) bool {
 }
 
 // mkdirFree 在 root 下原子地创建一个不冲突的目录，避免并发完成同名任务时撞到同一个目录。
+// 带视频扩展名的目录名在重名顺延编号时把「 (2)」插在扩展名前（如 movie (2).mkv），
+// 保持媒体库单集包目录识别一致。
 func mkdirFree(root, name string) (string, error) {
 	for i := 1; i < 1000; i++ {
-		candidate := name
-		if i > 1 {
-			candidate = fmt.Sprintf("%s (%d)", name, i)
-		}
+		candidate := numberedDirName(name, i)
 		target := filepath.Join(root, candidate)
 		err := os.Mkdir(target, downloadDirPerm)
 		if err == nil {
@@ -1003,6 +1050,19 @@ func mkdirFree(root, name string) (string, error) {
 		return "", err
 	}
 	return "", fmt.Errorf("下载目录里同名的东西太多：%s", name)
+}
+
+func numberedDirName(name string, index int) string {
+	if index <= 1 {
+		return name
+	}
+	if library.IsVideoFile(name) {
+		ext := filepath.Ext(name)
+		if stem := strings.TrimRight(strings.TrimSuffix(name, ext), " ."); stem != "" {
+			return fmt.Sprintf("%s (%d)%s", stem, index, ext)
+		}
+	}
+	return fmt.Sprintf("%s (%d)", name, index)
 }
 
 func pathsExist(paths []string) bool {
