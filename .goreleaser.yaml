@@ -241,6 +241,7 @@ checksum:
     - glob: dist/*.app.zip
     - glob: dist/*-setup.exe
     - glob: dist/mpv-sources/*
+    - glob: '{{ if index .Env "ANDROID_APK_DIR" }}{{ .Env.ANDROID_APK_DIR }}/*.apk{{ else }}dist/android/*.apk{{ end }}'
 
 # 自更新的信任根：用 minisign 签 checksums.txt。
 #
@@ -301,6 +302,7 @@ release:
     - glob: dist/*.app.zip # 自更新用：ad-hoc 签名的 Nagare.app 整包
     - glob: dist/*-setup.exe
     - glob: dist/mpv-sources/* # GPL 合规：Windows 包内 mpv 的构建脚本快照 + macOS 包内 libmpv 的完整对应源码
+    - glob: '{{ if index .Env "ANDROID_APK_DIR" }}{{ .Env.ANDROID_APK_DIR }}/*.apk{{ else }}dist/android/*.apk{{ end }}' # Android 正式签名 APK
   footer: |
     ---
     安装步骤（macOS「仍要打开」/ Windows「仍要运行」、mpv 依赖、校验方法）见

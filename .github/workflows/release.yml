@@ -33,9 +33,118 @@ jobs:
     permissions:
       contents: read
 
+  # Android 正式版签名 APK（内置 arm64-v8a & x86_64 Go core），与 libmpv 并行构建。
+  android:
+    name: Android 正式版 APK
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: 计算 Android 版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="0.0.0-snapshot"
+          fi
+          base="${ver%%+*}"
+          base="${base%%-*}"
+          if [[ ! "$base" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::无法从版本 '$ver' 解析 semver 主次修订号"
+            exit 1
+          fi
+          maj=$((10#${BASH_REMATCH[1]}))
+          min=$((10#${BASH_REMATCH[2]}))
+          pat=$((10#${BASH_REMATCH[3]}))
+          code=$((maj * 10000 + min * 100 + pat))
+          if [ "$code" -lt 1 ]; then
+            code=1
+          fi
+          if [ "$code" -gt 2147483647 ]; then
+            echo "::error::Android versionCode 溢出：$code"
+            exit 1
+          fi
+          echo "name=$ver" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Android 版本：versionName=$ver versionCode=$code"
+
+      - name: 构建内置 Go core（arm64-v8a & x86_64）
+        run: scripts/android/build-go-core.sh arm64-v8a x86_64
+
+      - name: 运行 Android 单元测试
+        working-directory: android
+        run: gradle :app:testDebugUnitTest
+
+      - name: 准备 Android 签名密钥
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::缺少 Android 签名密钥（ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/android-release.jks"
+
+      - name: 构建正式签名 APK
+        working-directory: android
+        env:
+          NAGARE_VERSION_NAME: ${{ steps.ver.outputs.name }}
+          NAGARE_VERSION_CODE: ${{ steps.ver.outputs.code }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/android-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease
+
+      - name: 校验 APK 签名并重命名产物
+        env:
+          VER_NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk" || { echo "::error::未产出签名 APK：$apk"; exit 1; }
+          apksigner=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner | sort -V | tail -n 1)
+          [ -n "$apksigner" ] || { echo "::error::找不到 apksigner"; exit 1; }
+          "$apksigner" verify --verbose "$apk"
+          mkdir -p "$RUNNER_TEMP/android-out"
+          cp "$apk" "$RUNNER_TEMP/android-out/nagare_${VER_NAME}_Android.apk"
+
+      - name: 清理 Android 签名密钥
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android-release.jks"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-apk
+          path: ${{ runner.temp }}/android-out/*.apk
+          if-no-files-found: error
+
   release:
     name: 构建并发布
-    needs: libmpv
+    needs: [libmpv, android]
     # release: published 事件是给下面的 homebrew job 用的，构建这一条不能跟着跑：
     # 那时没有 dist/，「配了密钥就必须产出签名」会直接把一次正常的发布点成红的。
     if: github.event_name != 'release'
@@ -125,6 +234,16 @@ jobs:
           cat "$RUNNER_TEMP/libmpv.env"
           cat "$RUNNER_TEMP/libmpv.env" >> "$GITHUB_ENV"
 
+      - name: 取回本次构建的 Android 正式版 APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-apk
+          path: .build-cache/android-apk
+      - name: 核对 Android APK 已就位
+        run: |
+          ls -lh .build-cache/android-apk/*.apk
+          echo "ANDROID_APK_DIR=.build-cache/android-apk" >> "$GITHUB_ENV"
+
       - name: 生成图标产物是否入库自检
         run: test -f packaging/icon/nagare.icns && test -f packaging/icon/nagare.ico && test -f packaging/icon/nagare-256.png
 
@@ -183,6 +302,7 @@ jobs:
         run: |
           test -f dist/checksums.txt || { echo "没有 dist/checksums.txt，跳过"; exit 0; }
           scripts/release/check-update-assets.sh dist/checksums.txt
+          grep -qE '_Android\.apk$' dist/checksums.txt || { echo "::error::checksums.txt 中缺少 Android 正式版 APK"; exit 1; }
 
       # GPL：macOS 包里的 libmpv、Windows 包里的 mpv，对应源码都要和二进制挂在同一个 Release 上。
       # 两个源码包在构建阶段就已放进 dist/mpv-sources/（缺了 fetch-mpv.sh / build-app.sh 当场失败，
@@ -234,6 +354,7 @@ jobs:
             dist/*.rpm
             dist/checksums.txt
             dist/mpv-sources/*
+            .build-cache/android-apk/*.apk
           if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
