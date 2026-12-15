@@ -52,7 +52,7 @@
   gap: 6px;
   padding: 0 14px 0 12px;
   font-size: 13px;
-  color: rgba(235, 235, 245, 0.6);
+  color: rgba(235, 235, 245, 0.72);
   white-space: nowrap;
 }
 
@@ -63,7 +63,7 @@
 }
 
 .hero-sub-denom {
-  color: rgba(235, 235, 245, 0.38);
+  color: rgba(235, 235, 245, 0.68);
   font-variant-numeric: tabular-nums;
 }
 
@@ -101,7 +101,7 @@
   cursor: pointer;
   background: #2c2c2e;
   border: 1px solid #38383a;
-  color: rgba(235, 235, 245, 0.6);
+  color: rgba(235, 235, 245, 0.72);
   transition: background-color var(--dur-short) var(--ease-standard), border-color var(--dur-short) var(--ease-standard), color var(--dur-short) var(--ease-standard);
 }
 
