@@ -9,12 +9,28 @@ android {
     namespace = "com.nagare.app"
     compileSdk = 35
 
+    val envVersionName = System.getenv("NAGARE_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+    val rawVersionCode = System.getenv("NAGARE_VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }
+    val envVersionCode = rawVersionCode?.let {
+        it.toIntOrNull()?.takeIf { v -> v > 0 }
+            ?: error("NAGARE_VERSION_CODE must be a positive 32-bit integer, got: $it")
+    }
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotEmpty() }
+    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+    val keyAliasName = System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() }
+    val keyPasswordValue = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+    val signingVars = listOf(keystorePath, keystorePassword, keyAliasName, keyPasswordValue)
+    val hasReleaseSigning = signingVars.all { it != null }
+    if (signingVars.any { it != null } && !hasReleaseSigning) {
+        error("Incomplete Android release signing env vars: set all of ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD")
+    }
+
     defaultConfig {
         applicationId = "com.nagare.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = envVersionCode ?: 1
+        versionName = envVersionName ?: "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -29,6 +45,17 @@ android {
         }
     }
 
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasName
+                keyPassword = keyPasswordValue
+            }
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -38,6 +65,9 @@ android {
 
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
