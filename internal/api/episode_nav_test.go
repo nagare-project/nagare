@@ -226,3 +226,88 @@ func TestEpisodeNavigatorOtherSources(t *testing.T) {
 		})
 	}
 }
+
+// 同一部番因文件名格式不同被分进两个 clusterKey，但手动关联到同一部作品（anilistId）后，
+// 上一集 / 下一集可以跨簇衔接（复现全方括号格式与横线格式混排场景）。
+func TestEpisodeNeighborAcrossClustersWhenManuallyAssociated(t *testing.T) {
+	root := writeVideos(t, t.TempDir(),
+		"[Nekomoe kissaten][Chii Fuyo][06][1080p][JPSC].mp4",
+		"[Nekomoe kissaten&LoliHouse] Chii Fuyo - 07 [WebRip 1080p HEVC-10bit AAC ASSx2].mkv",
+		"[Nekomoe kissaten][Chii Fuyo][08][1080p][JPSC].mp4",
+	)
+	lib := navLibrary(t, root)
+	ep6 := itemByName(t, lib, "[Nekomoe kissaten][Chii Fuyo][06][1080p][JPSC].mp4")
+	ep7 := itemByName(t, lib, "[Nekomoe kissaten&LoliHouse] Chii Fuyo - 07 [WebRip 1080p HEVC-10bit AAC ASSx2].mkv")
+	ep8 := itemByName(t, lib, "[Nekomoe kissaten][Chii Fuyo][08][1080p][JPSC].mp4")
+
+	lib.mu.RLock()
+	k68 := lib.fileCluster[ep6.FileID]
+	k7 := lib.fileCluster[ep7.FileID]
+	lib.mu.RUnlock()
+	require.NotEqual(t, k68, k7, "前提：两种文件名格式落在不同 clusterKey")
+
+	// 未关联时，ep7 孤立在一个簇里没有邻居
+	p, n := lib.EpisodeNeighbors(ep7.FileID)
+	assert.Nil(t, p)
+	assert.Nil(t, n)
+
+	// 手动把两个簇关联到同一部作品后，ep6 ↔ ep7 ↔ ep8 全线贯通
+	_, err := lib.st.ApplyAssociation(k68, &store.Association{
+		Mode: store.AssociationManual, AnilistID: 207329, Title: "Chii Fuyo",
+	}, nil)
+	require.NoError(t, err)
+	_, err = lib.st.ApplyAssociation(k7, &store.Association{
+		Mode: store.AssociationManual, AnilistID: 207329, Title: "Chii Fuyo",
+	}, nil)
+	require.NoError(t, err)
+
+	p, n = lib.EpisodeNeighbors(ep7.FileID)
+	require.NotNil(t, p)
+	require.NotNil(t, n)
+	assert.Equal(t, ep6.FileID, p.FileID)
+	assert.Equal(t, ep8.FileID, n.FileID)
+
+	next, _, ok := lib.EpisodeNeighbor(ep6.FileID, 1)
+	require.True(t, ok)
+	assert.Equal(t, ep7.FileID, next.FileID)
+
+	// 显式解除 ep7 所在簇的关联（AssociationNone）后，退回同簇规则，不再跨簇相连
+	_, err = lib.st.ApplyAssociation(k7, &store.Association{Mode: store.AssociationNone}, nil)
+	require.NoError(t, err)
+	p, n = lib.EpisodeNeighbors(ep7.FileID)
+	assert.Nil(t, p)
+	assert.Nil(t, n)
+	next, _, ok = lib.EpisodeNeighbor(ep6.FileID, 1)
+	require.True(t, ok)
+	assert.Equal(t, ep8.FileID, next.FileID)
+}
+
+// 未手动关联但各自通过自动匹配绑定到同一 anilistId 的不同命名文件也能跨簇切集；
+// 同一混放目录里绑定到不同 anilistId 的两部番仍保持隔离。
+func TestEpisodeNeighborAcrossClustersByAutoBindingAndIsolatesOtherWorks(t *testing.T) {
+	root := t.TempDir()
+	writeVideos(t, filepath.Join(root, "2026-10"),
+		"[SubA] 葬送的芙莉莲 - 01 [1080p].mkv",
+		"[SubB] Sousou no Frieren - 02 [1080p].mkv",
+		"[SubA] Dandadan - 02 [1080p].mkv",
+	)
+	lib := navLibrary(t, root)
+	f1 := itemByName(t, lib, "[SubA] 葬送的芙莉莲 - 01 [1080p].mkv")
+	f2 := itemByName(t, lib, "[SubB] Sousou no Frieren - 02 [1080p].mkv")
+	d2 := itemByName(t, lib, "[SubA] Dandadan - 02 [1080p].mkv")
+
+	require.NoError(t, lib.st.SetBinding(f1.FileID, store.Binding{AnilistID: 154587, Episode: 1, Title: "葬送的芙莉莲"}))
+	require.NoError(t, lib.st.SetBinding(f2.FileID, store.Binding{AnilistID: 154587, Episode: 2, Title: "葬送的芙莉莲"}))
+	require.NoError(t, lib.st.SetBinding(d2.FileID, store.Binding{AnilistID: 171018, Episode: 2, Title: "胆大党"}))
+
+	next, _, ok := lib.EpisodeNeighbor(f1.FileID, 1)
+	require.True(t, ok)
+	assert.Equal(t, f2.FileID, next.FileID, "中英文标题自动匹配到同一 anilistId 后可跨标题切集")
+
+	prev, _, ok := lib.EpisodeNeighbor(f2.FileID, -1)
+	require.True(t, ok)
+	assert.Equal(t, f1.FileID, prev.FileID)
+
+	_, _, ok = lib.EpisodeNeighbor(d2.FileID, -1)
+	assert.False(t, ok, "同目录里绑定到另一部作品的《胆大党》不会切到《芙莉莲》")
+}
