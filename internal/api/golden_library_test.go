@@ -141,6 +141,8 @@ func newGoldenLibrary(t *testing.T) *goldenEnv {
 		all[home] = store.Association{Mode: store.AssociationNone, SetAt: ms(-4 * time.Hour)}
 		return true
 	}))
+	// 预热芙莉莲详情缓存，让 continueWatching 黄金样例同时覆盖有 banner 与无 banner 两条记录。
+	env.call(t, http.StatusOK, http.MethodGet, "/api/anime/154587", "")
 	return env
 }
 

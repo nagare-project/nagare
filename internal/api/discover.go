@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/nagare-project/nagare/internal/animego"
 	"golang.org/x/sync/errgroup"
@@ -113,6 +114,33 @@ func (s *DiscoverService) warmDetail(id int) {
 
 func (s *DiscoverService) detailRawMeta(ctx context.Context, id int) (animego.CatalogMedia, cacheMeta, error) {
 	return cachedReadMeta(ctx, s.cache, fmt.Sprintf("detail:%d", id), 10*time.Minute, s.detailLoader(id))
+}
+
+// CachedBanner 只从本地内存或磁盘目录缓存取作品的横幅图并注册到 RemoteArt；
+// 永不发起上游网络请求，未命中或无横幅时返回空串。
+func (s *DiscoverService) CachedBanner(id int) string {
+	if s == nil || s.cache == nil || s.art == nil || id <= 0 {
+		return ""
+	}
+	key := fmt.Sprintf("detail:%d", id)
+	if value, ok := s.cache.peek(key); ok {
+		if raw, ok := value.(animego.CatalogMedia); ok && raw.BannerImageURL != "" {
+			return s.art.Register(raw.BannerImageURL)
+		}
+		return ""
+	}
+	if s.cache.disk == nil {
+		return ""
+	}
+	rawBytes, _, ok := s.cache.disk.load(key)
+	if !ok {
+		return ""
+	}
+	var raw animego.CatalogMedia
+	if err := json.Unmarshal(rawBytes, &raw); err != nil || raw.BannerImageURL == "" {
+		return ""
+	}
+	return s.art.Register(raw.BannerImageURL)
 }
 
 func (s *DiscoverService) Detail(ctx context.Context, id int) (SummaryMedia, error) {

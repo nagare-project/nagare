@@ -28,16 +28,35 @@ const mainKind = "main"
 //   - 同一集有好几个版本时，依次偏好：与 cur 同一个目录 > 同一个字幕组 > 同一个分辨率 >
 //     文件名自然序（library.CompareFileNames）。
 func Pick(cur library.Item, cands []library.Item, dir int) (int, bool) {
+	return pick(cur, cands, dir, nil)
+}
+
+// PickInWork 在已归入同一部作品的候选集里挑 dir 方向的邻居集（例如媒体库中归属同一 anilistId 的文件）。
+// 当 cur 与候选 c 均满足 confirmed（例如所在分组已手动关联到同一作品，或文件自身已绑定到同一 anilistId）时，
+// 跳过基于文件名的 sameWork 校验，允许不同字幕组或中英文命名之间正常切集；
+// 否则仍执行 sameWork 校验，防止混放目录中尚未识别的文件串番。confirmed 为 nil 时视为全确认。
+func PickInWork(cur library.Item, cands []library.Item, dir int, confirmed func(library.Item) bool) (int, bool) {
+	if confirmed == nil {
+		confirmed = func(library.Item) bool { return true }
+	}
+	return pick(cur, cands, dir, confirmed)
+}
+
+func pick(cur library.Item, cands []library.Item, dir int, confirmed func(library.Item) bool) (int, bool) {
 	curEp, ok := mainEpisode(cur)
 	if !ok || dir == 0 {
 		return -1, false
 	}
+	curConfirmed := confirmed != nil && confirmed(cur)
 	curWork := workKey(cur)
 	best := -1
 	bestEp := 0
 	for i, c := range cands {
 		ep, ok := mainEpisode(c)
-		if !ok || c.FileID == cur.FileID || !beyond(ep, curEp, dir) || !sameWork(cur, curWork, c) {
+		if !ok || c.FileID == cur.FileID || !beyond(ep, curEp, dir) {
+			continue
+		}
+		if !(curConfirmed && confirmed(c)) && !sameWork(cur, curWork, c) {
 			continue
 		}
 		switch {

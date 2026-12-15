@@ -231,7 +231,17 @@ func writeErr(w http.ResponseWriter, err error) {
 func (h *Handler) getLibrary(w http.ResponseWriter, r *http.Request) {
 	// 启动时的首次扫描在后台跑：它没扫完就先等一等，别把「还没扫」当成空库交给界面
 	h.deps.Lib.waitInitialScan(r.Context())
-	httpserver.WriteJSON(w, http.StatusOK, h.deps.Lib.View())
+	view := h.deps.Lib.View()
+	if h.catalog != nil {
+		for i := range view.ContinueWatching {
+			if id := view.ContinueWatching[i].anilistID; id > 0 {
+				if banner := h.catalog.CachedBanner(id); banner != "" {
+					view.ContinueWatching[i].Banner = banner
+				}
+			}
+		}
+	}
+	httpserver.WriteJSON(w, http.StatusOK, view)
 }
 
 func (h *Handler) addFolder(w http.ResponseWriter, r *http.Request) {

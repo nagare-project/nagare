@@ -266,3 +266,36 @@ func TestPickRequiresTheSameSeason(t *testing.T) {
 	_, ok = Pick(cur, []item{unknown}, 1)
 	assert.True(t, ok, "有一边没认出季号：不按季号排除")
 }
+
+// PickInWork 跳过文件名标题与季号校验，允许同一部作品不同字幕组/命名格式之间正常切集，
+// 但仍只认正片且遵守同集版本偏好。
+func TestPickInWorkAllowsDifferentTitlesAcrossSameWork(t *testing.T) {
+	ep6 := ep("ep6", 6, "/lib/[Nekomoe kissaten][Chii Fuyo][06][1080p][JPSC].mp4", str("Nekomoe kissaten"), str("1080p"))
+	ep7 := ep("ep7", 7, "/lib/[Nekomoe kissaten&LoliHouse] Chii Fuyo - 07 [WebRip 1080p].mkv", str("Nekomoe kissaten&LoliHouse"), str("1080p"))
+	ep8 := ep("ep8", 8, "/lib/[Nekomoe kissaten][Chii Fuyo][08][1080p][JPSC].mp4", str("Nekomoe kissaten"), str("1080p"))
+	sp := ep("sp7", 7, "/lib/Chii Fuyo SP 07.mkv", nil, nil)
+	sp.ParsedKind = "sp"
+
+	all := []item{ep6, ep7, ep8, sp}
+
+	// 普通 Pick 因文件名解析出的标题不同不会连到 ep7
+	_, ok := Pick(ep7, all, -1)
+	assert.False(t, ok)
+	_, ok = Pick(ep7, all, 1)
+	assert.False(t, ok)
+
+	// PickInWork 在已确认同作品时可以顺畅切到 ep6 / ep8，且跳过 SP
+	pi, ok := PickInWork(ep7, all, -1, nil)
+	assert.True(t, ok)
+	assert.Equal(t, "ep6", all[pi].FileID)
+	ni, ok := PickInWork(ep7, all, 1, nil)
+	assert.True(t, ok)
+	assert.Equal(t, "ep8", all[ni].FileID)
+	ni, ok = PickInWork(ep6, all, 1, nil)
+	assert.True(t, ok)
+	assert.Equal(t, "ep7", all[ni].FileID)
+
+	// 若候选未显式确认（confirmed=false），则仍遵守 sameWork，不跨不同标题切集
+	_, ok = PickInWork(ep7, all, -1, func(it item) bool { return it.FileID == "ep7" })
+	assert.False(t, ok)
+}

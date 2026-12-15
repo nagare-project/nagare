@@ -201,4 +201,37 @@ describe('ContinueSection', () => {
     expect(getByText(card(container), '流', { hidden: true })).toBeDefined()
     await unmount()
   })
+
+  it('同时有横幅与海报时优先显示横幅，横幅加载失败后自动回退到海报，再失败才显示无图版式', async () => {
+    const withBanner: ContinueItem = { ...ITEM, banner: '/api/remote-art/banner-1' }
+    const subWithBanner: ContinueItem = { ...ITEM_2, banner: '/api/remote-art/banner-2' }
+    const { container, unmount } = await mount(
+      <ContinueSection items={[withBanner, subWithBanner]} onPlay={vi.fn()} activeFileId={null} pendingFileId={null} />,
+    )
+    const heroBtn = card(container, ITEM.title)
+    const subBtn = card(container, ITEM_2.title)
+
+    const heroBanner = heroBtn.querySelector('img')
+    const subBanner = subBtn.querySelector('img')
+    expect(heroBanner?.getAttribute('src')).toBe('/api/remote-art/banner-1')
+    expect(heroBanner?.classList.contains('cont-art-banner')).toBe(true)
+    expect(subBanner?.getAttribute('src')).toBe('/api/remote-art/banner-2')
+    expect(subBanner?.classList.contains('cont-art-banner')).toBe(true)
+
+    // 主卡横幅加载失败 → 回退到竖版海报
+    await act(async () => {
+      heroBanner?.dispatchEvent(new Event('error'))
+    })
+    const heroFallback = heroBtn.querySelector('img')
+    expect(heroFallback?.getAttribute('src')).toBe('/art/cap/f1')
+    expect(heroFallback?.classList.contains('cont-art-banner')).toBe(false)
+
+    // 海报也失败 → 退回无图版式
+    await act(async () => {
+      heroFallback?.dispatchEvent(new Event('error'))
+    })
+    expect(heroBtn.querySelector('img')).toBeNull()
+    expect(getByText(heroBtn, '流', { hidden: true })).toBeDefined()
+    await unmount()
+  })
 })

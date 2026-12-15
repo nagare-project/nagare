@@ -5,7 +5,7 @@ import { MediaPlayButton } from '../components/media/MediaPlayButton'
 import type { LocalPrimary } from '../components/media/MediaPlayButton'
 import { MediaSourceButton } from '../components/media/MediaSourceButton'
 import { MediaTorrentButton } from '../components/media/MediaTorrentButton'
-import { MediaListEditor } from '../components/media/MediaListEditor'
+import { HeroSubscriptionControl } from '../components/media/HeroSubscriptionControl'
 import { TrailerPreview } from '../components/media/MediaPreview'
 import { useMediaDetails } from '../components/media/useMediaDetails'
 import { useEpisodeMetadata } from '../components/media/useEpisodeMetadata'
@@ -134,7 +134,7 @@ function EntryContent({ media }: { media: MediaSummary }) {
                 <Icon name="play" size={16} />{primary.busy ? '正在启动…' : primary.label}
               </button>
             )}
-            <MediaListEditor media={media} labelled />
+            <HeroSubscriptionControl media={media} />
             <MediaTorrentButton media={playbackMedia} drawer />
             {media.trailerId && YOUTUBE_ID.test(media.trailerId) && <TrailerPreview media={media} className="hero-btn hero-btn--light" />}
           </>

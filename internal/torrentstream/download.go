@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/anacrolix/generics"
@@ -32,8 +33,8 @@ import (
 //
 // 没下完的数据落在 <下载目录>/.nagare-incomplete/<infohash>/：库扫描整个跳过这个目录
 // （library.IncompleteDirName），分片完成状态存在同目录的 bbolt 文件里，重启后不用整部重新校验。
-// 下完把种子顶层的每一项挪到 <下载目录>/ 下（重名加「 (2)」），再通知调用方重扫媒体库。
-// 同一块盘里挪只是改名，不复制。
+// 下完挪到 <下载目录>/ 下：合集种子保留原有顶层目录，单文件种子以去掉扩展名的文件名新建子目录再把文件放进去
+// （重名加「 (2)」），再通知调用方重扫媒体库。同一块盘里挪只是改名，不复制。
 //
 // 下完即停：不继续做种（与「持续做种」开关无关，那个开关管的是边下边播）。
 type Downloader struct {
@@ -44,6 +45,7 @@ type Downloader struct {
 	wg     sync.WaitGroup
 
 	mu     sync.Mutex
+	moveMu sync.Mutex // 串行化落盘改名，避免并发完成同名任务时撞名
 	client *torrent.Client
 	tasks  map[string]*downloadTask
 	// adding 是正在 Add 里、还没进 tasks 的 infohash：同一个种子同时点两次下载，第二次直接返回第一次那条
@@ -111,6 +113,9 @@ const (
 	metaFileName = ".meta.torrent"
 	// boltFileName 是 anacrolix bbolt 分片完成记录的文件名（storage.NewBoltPieceCompletion 定的）。
 	boltFileName = ".torrent.bolt.db"
+
+	// downloadDirPerm 是下载完成后在用户下载目录下新建文件夹的权限（受 umask 约束）。
+	downloadDirPerm fs.FileMode = 0o755
 
 	// 下载器并发与管道参数：
 	//   - 默认 MaxUnverifiedBytes=64MiB 在 16MiB 大分片种子里只能同时拉 4 片，
@@ -474,7 +479,9 @@ func (d *Downloader) finish(task *downloadTask) {
 		_ = os.RemoveAll(task.staging)
 		return
 	}
+	d.moveMu.Lock()
 	paths, err := moveCompleted(task.staging, rec.Root)
+	d.moveMu.Unlock()
 	if err != nil {
 		d.markFailed(task.id, errs.Wrap(errs.CategoryStorage, "torrentstream.download",
 			"下载完成，但没能把文件挪进下载目录", "文件还在下载目录下的 .nagare-incomplete 里，可以手动挪出来", err))
@@ -852,48 +859,148 @@ func writeMetaFile(staging string, mi *metainfo.MetaInfo) error {
 	return f.Close()
 }
 
-// moveCompleted 把暂存目录顶层的每一项（单文件种子是那个文件，合集是那个目录）挪进 root。
-// 重名不覆盖：加「 (2)」「 (3)」……。返回挪过去的新路径。
+// moveCompleted 把暂存目录里下载好的内容挪进 root：
+//   - 标准合集种子（顶层恰有一个目录）：直接把该目录挪进 root，不额外套娃；
+//   - 单文件种子（顶层恰有一个文件）：以去掉扩展名的文件名在 root 下新建子目录，再把文件挪进去；
+//   - 其他多条目散落顶层：优先以首个视频文件去掉扩展名的名称新建子目录，把全部条目挪进去。
+//
+// 重名不覆盖：加「 (2)」「 (3)」……。任意条目挪动失败时会把已挪动条目回滚回暂存目录。
 func moveCompleted(staging, root string) ([]string, error) {
+	return moveCompletedWithRename(staging, root, os.Rename)
+}
+
+func moveCompletedWithRename(staging, root string, rename func(oldpath, newpath string) error) ([]string, error) {
 	entries, err := os.ReadDir(staging)
 	if err != nil {
 		return nil, err
 	}
-	var moved []string
+	payload := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		if name == metaFileName || name == boltFileName || strings.HasPrefix(name, boltFileName) {
 			continue
 		}
-		target, err := freeName(root, name)
-		if err != nil {
-			return moved, err
-		}
-		if err := os.Rename(filepath.Join(staging, name), target); err != nil {
-			return moved, err
-		}
-		moved = append(moved, target)
+		payload = append(payload, entry)
 	}
-	if len(moved) == 0 {
+	if len(payload) == 0 {
 		return nil, fmt.Errorf("暂存目录里没有下载好的文件")
 	}
-	return moved, nil
+
+	// 标准合集种子：顶层本身已经是一个目录，直接挪进 root。
+	if len(payload) == 1 && payload[0].IsDir() {
+		target, err := moveDirFree(filepath.Join(staging, payload[0].Name()), root, payload[0].Name(), rename)
+		if err != nil {
+			return nil, err
+		}
+		return []string{target}, nil
+	}
+
+	// 单文件种子（或散落的多条目）：以视频名（去掉扩展名）创建独立子目录再挪入。
+	folderName := folderNameForEntries(payload)
+	dirTarget, err := mkdirFree(root, folderName)
+	if err != nil {
+		return nil, err
+	}
+	type movedItem struct {
+		src string
+		dst string
+	}
+	moved := make([]movedItem, 0, len(payload))
+	paths := make([]string, 0, len(payload))
+	for _, entry := range payload {
+		name := entry.Name()
+		src := filepath.Join(staging, name)
+		dst := filepath.Join(dirTarget, name)
+		if err := rename(src, dst); err != nil {
+			// 回滚已经挪出的条目，保证失败时文件完整留在暂存目录里
+			for i := len(moved) - 1; i >= 0; i-- {
+				_ = rename(moved[i].dst, moved[i].src)
+			}
+			_ = os.Remove(dirTarget)
+			return nil, err
+		}
+		moved = append(moved, movedItem{src: src, dst: dst})
+		paths = append(paths, dst)
+	}
+	return paths, nil
 }
 
-func freeName(root, name string) (string, error) {
+// folderNameForEntries 为单文件或散落多条目选择子目录名：优先取首个视频文件去掉扩展名，
+// 避免 README.txt 等靠前文件决定目录名；若首个条目本身是目录则不裁扩展名。
+func folderNameForEntries(entries []os.DirEntry) string {
+	for _, e := range entries {
+		if !e.IsDir() && library.IsVideoFile(e.Name()) {
+			return folderNameForFile(e.Name())
+		}
+	}
+	first := entries[0]
+	if first.IsDir() {
+		if trimmed := strings.TrimRight(first.Name(), " ."); trimmed != "" {
+			return trimmed
+		}
+		return first.Name()
+	}
+	return folderNameForFile(first.Name())
+}
+
+// folderNameForFile 从单文件名派生子目录名：去掉最后一个扩展名，并裁掉末尾空格和点号
+// （避免 "foo .mkv" / "foo..mkv" 在 Windows 上生成非法目录名）；为空时退回原文件名。
+func folderNameForFile(name string) string {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
+	stem = strings.TrimRight(stem, " .")
+	if stem == "" {
+		return name
+	}
+	return stem
+}
+
+// moveDirFree 把 srcDir 挪到 root 下一个不冲突的目录名（重名在末尾加「 (2)」「 (3)」……，不拆目录名里的点号）。
+// 若 Lstat 到 Rename 之间目标刚好被并发占用，顺延编号重试。
+func moveDirFree(srcDir, root, name string, rename func(oldpath, newpath string) error) (string, error) {
 	for i := 1; i < 1000; i++ {
 		candidate := name
 		if i > 1 {
-			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+			candidate = fmt.Sprintf("%s (%d)", name, i)
 		}
 		target := filepath.Join(root, candidate)
-		if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
-			return target, nil
-		} else if err != nil {
+		if _, err := os.Lstat(target); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
+		err := rename(srcDir, target)
+		if err == nil {
+			return target, nil
+		}
+		if isDirRenameCollision(err) {
+			continue
+		}
+		return "", err
+	}
+	return "", fmt.Errorf("下载目录里同名的东西太多：%s", name)
+}
+
+func isDirRenameCollision(err error) bool {
+	return errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// mkdirFree 在 root 下原子地创建一个不冲突的目录，避免并发完成同名任务时撞到同一个目录。
+func mkdirFree(root, name string) (string, error) {
+	for i := 1; i < 1000; i++ {
+		candidate := name
+		if i > 1 {
+			candidate = fmt.Sprintf("%s (%d)", name, i)
+		}
+		target := filepath.Join(root, candidate)
+		err := os.Mkdir(target, downloadDirPerm)
+		if err == nil {
+			return target, nil
+		}
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return "", err
 	}
 	return "", fmt.Errorf("下载目录里同名的东西太多：%s", name)
 }

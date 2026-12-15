@@ -2,7 +2,9 @@ package torrentstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -183,11 +185,13 @@ func TestDownloadCompletesIntoRootAndLeavesNoStaging(t *testing.T) {
 	assert.Equal(t, int64(3<<20), views[0].BytesDone)
 }
 
-func TestDownloadSingleFileDoesNotOverwriteExisting(t *testing.T) {
+func TestDownloadSingleFileCreatesFolderAndDoesNotOverwriteExisting(t *testing.T) {
 	f := newDownloadFixture(t)
 	seedDir := t.TempDir()
 	magnet, mi, data := buildTestTorrent(t, seedDir, "", testFile{name: "movie.mkv", size: 1 << 20})
-	require.NoError(t, os.WriteFile(filepath.Join(f.root, "movie.mkv"), []byte("用户自己的文件"), 0o600))
+	// 预先放一个同名目录和文件，确认下载不会覆盖已有内容，而是建「movie (2)/movie.mkv」
+	require.NoError(t, os.MkdirAll(filepath.Join(f.root, "movie"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(f.root, "movie", "movie.mkv"), []byte("用户自己的文件"), 0o600))
 	seedTor := startDownloadSeeder(t, seedDir, mi)
 	d := f.downloader()
 	linkDownloadSeeder(t, seedTor, d)
@@ -195,14 +199,170 @@ func TestDownloadSingleFileDoesNotOverwriteExisting(t *testing.T) {
 	view, err := d.Add(context.Background(), DownloadRequest{Magnet: magnet})
 	require.NoError(t, err)
 	rec := f.waitState(view.ID, store.DownloadDone)
-	target := filepath.Join(f.root, "movie (2).mkv")
+	target := filepath.Join(f.root, "movie (2)", "movie.mkv")
 	assert.Equal(t, []string{target}, rec.Paths)
 	got, err := os.ReadFile(target)
 	require.NoError(t, err)
 	assert.Equal(t, data["movie.mkv"], got)
-	mine, err := os.ReadFile(filepath.Join(f.root, "movie.mkv"))
+	mine, err := os.ReadFile(filepath.Join(f.root, "movie", "movie.mkv"))
 	require.NoError(t, err)
 	assert.Equal(t, "用户自己的文件", string(mine))
+}
+
+func TestMoveCompletedSingleFileAndBoundaries(t *testing.T) {
+	t.Run("单文件按视频名建文件夹", func(t *testing.T) {
+		root := t.TempDir()
+		staging := t.TempDir()
+		name := "[ANi] Show.S02 - 01 [1080P].mp4"
+		require.NoError(t, os.WriteFile(filepath.Join(staging, name), []byte("video"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, metaFileName), []byte("meta"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, boltFileName), []byte("bolt"), 0o600))
+
+		paths, err := moveCompleted(staging, root)
+		require.NoError(t, err)
+		want := filepath.Join(root, "[ANi] Show.S02 - 01 [1080P]", name)
+		assert.Equal(t, []string{want}, paths)
+		got, err := os.ReadFile(want)
+		require.NoError(t, err)
+		assert.Equal(t, "video", string(got))
+	})
+
+	t.Run("同名普通文件占用时自动避让", func(t *testing.T) {
+		root := t.TempDir()
+		staging := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "ep01"), []byte("existing"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "ep01.mkv"), []byte("new"), 0o600))
+
+		paths, err := moveCompleted(staging, root)
+		require.NoError(t, err)
+		want := filepath.Join(root, "ep01 (2)", "ep01.mkv")
+		assert.Equal(t, []string{want}, paths)
+		got, err := os.ReadFile(want)
+		require.NoError(t, err)
+		assert.Equal(t, "new", string(got))
+	})
+
+	t.Run("合集目录不套娃且重名不拆点号", func(t *testing.T) {
+		root := t.TempDir()
+		staging := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "Show.1080p"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(staging, "Show.1080p"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "Show.1080p", "01.mkv"), []byte("ep1"), 0o600))
+
+		paths, err := moveCompleted(staging, root)
+		require.NoError(t, err)
+		wantDir := filepath.Join(root, "Show.1080p (2)")
+		assert.Equal(t, []string{wantDir}, paths)
+		got, err := os.ReadFile(filepath.Join(wantDir, "01.mkv"))
+		require.NoError(t, err)
+		assert.Equal(t, "ep1", string(got))
+	})
+
+	t.Run("边界文件名派生目录名", func(t *testing.T) {
+		assert.Equal(t, "movie", folderNameForFile("movie.mkv"))
+		assert.Equal(t, "foo", folderNameForFile("foo .mkv"))
+		assert.Equal(t, "foo", folderNameForFile("foo..mkv"))
+		assert.Equal(t, "episode01", folderNameForFile("episode01"))
+		assert.Equal(t, ".hidden", folderNameForFile(".hidden"))
+	})
+
+	t.Run("并发落盘同名文件各自建目录不覆盖", func(t *testing.T) {
+		root := t.TempDir()
+		const n = 8
+		stagings := make([]string, n)
+		for i := range n {
+			stagings[i] = t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(stagings[i], "ep.mkv"), []byte(fmt.Sprintf("v-%d", i)), 0o600))
+		}
+
+		start := make(chan struct{})
+		results := make([][]string, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				results[i], errs[i] = moveCompleted(stagings[i], root)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		seen := map[string]bool{}
+		for i := range n {
+			require.NoError(t, errs[i])
+			require.Len(t, results[i], 1)
+			p := results[i][0]
+			assert.False(t, seen[p], "并发落盘不能撞到同一路径：%s", p)
+			seen[p] = true
+			got, err := os.ReadFile(p)
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf("v-%d", i), string(got))
+		}
+	})
+
+	t.Run("多条目散落顶层优先按视频名建目录", func(t *testing.T) {
+		root := t.TempDir()
+		staging := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "00-README.txt"), []byte("info"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "[ANi] Show - 01.mkv"), []byte("video"), 0o600))
+
+		paths, err := moveCompleted(staging, root)
+		require.NoError(t, err)
+		wantDir := filepath.Join(root, "[ANi] Show - 01")
+		assert.Equal(t, []string{
+			filepath.Join(wantDir, "00-README.txt"),
+			filepath.Join(wantDir, "[ANi] Show - 01.mkv"),
+		}, paths)
+	})
+
+	t.Run("多条目中途重命名失败时回滚已挪动条目并清理空目录", func(t *testing.T) {
+		root := t.TempDir()
+		staging := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "a.mkv"), []byte("va"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "b.ass"), []byte("sb"), 0o600))
+
+		boom := errors.New("simulated rename failure")
+		paths, err := moveCompletedWithRename(staging, root, func(oldpath, newpath string) error {
+			if filepath.Base(oldpath) == "b.ass" {
+				return boom
+			}
+			return os.Rename(oldpath, newpath)
+		})
+		require.ErrorIs(t, err, boom)
+		assert.Nil(t, paths)
+		assert.NoDirExists(t, filepath.Join(root, "a"), "失败时不应在下载目录留下空目录或半残文件")
+		gotA, err := os.ReadFile(filepath.Join(staging, "a.mkv"))
+		require.NoError(t, err)
+		assert.Equal(t, "va", string(gotA), "已挪出的条目必须回滚回暂存目录")
+		gotB, err := os.ReadFile(filepath.Join(staging, "b.ass"))
+		require.NoError(t, err)
+		assert.Equal(t, "sb", string(gotB))
+	})
+
+	t.Run("合集目录改名遇并发撞名时顺延编号重试", func(t *testing.T) {
+		root := t.TempDir()
+		staging := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(staging, "Show"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(staging, "Show", "01.mkv"), []byte("ep1"), 0o600))
+
+		attempts := 0
+		paths, err := moveCompletedWithRename(staging, root, func(oldpath, newpath string) error {
+			attempts++
+			if attempts == 1 {
+				return fs.ErrExist
+			}
+			return os.Rename(oldpath, newpath)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
+		assert.Equal(t, []string{filepath.Join(root, "Show (2)")}, paths)
+		got, err := os.ReadFile(filepath.Join(root, "Show (2)", "01.mkv"))
+		require.NoError(t, err)
+		assert.Equal(t, "ep1", string(got))
+	})
 }
 
 func TestDownloadRefusesPrivateTorrent(t *testing.T) {
