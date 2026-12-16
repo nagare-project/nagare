@@ -93,7 +93,7 @@ type ScheduleData struct {
 // catalogGet 只读公开元数据，不能带入账号 token。错误和 data:null 都必须显式传回。
 func catalogGet[T any](ctx context.Context, c *Client, path string) (T, error) {
 	var zero T
-	res, err := c.send(ctx, "catalog", http.MethodGet, path, nil, nil)
+	res, err := c.sendIdempotent(ctx, "catalog", http.MethodGet, path, nil, nil)
 	if err != nil {
 		return zero, err
 	}

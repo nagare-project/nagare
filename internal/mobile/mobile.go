@@ -348,6 +348,9 @@ func (c *Core) resetLocked() {
 	c.lifeCtx = nil
 	c.lifeEnd = nil
 	c.store = nil
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
 	c.client = nil
 	c.art = nil
 	c.lib = nil
