@@ -7,7 +7,8 @@
 // 关于限速：animego 全局限速 1 req/s（突发 60），登录端点另有 10 次/15 分钟。
 // M1 的调用量极小（播放前一次 match + 一次弹幕拉取 + 零星进度写），
 // 收藏的逐集撤销现在需要批量调用，由 lists.go 在每次请求前节流。
-// 同理，本包不做自动重试 —— 尤其不能拿登录端点练手。
+// 鉴权与写端点（login / refresh / progress / lists）绝不做自动重试 —— 尤其不能拿登录端点练手；
+// 仅公开只读接口（弹幕、匹配、目录）在瞬态传输错误或 502/503/504 时最多退避重试一次。
 //
 // 所有失败以 *Error 返回，调用方用 errors.As 取 Kind 决定降级策略（决议 CQ3）：
 // 弹幕/匹配拿不到时播放必须照常进行，那是调用方的责任，本包保证错误可分类。
@@ -20,10 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nagare-project/nagare/internal/netproxy"
 )
 
 // DefaultBaseURL 是生产环境地址；开发时用 Options.BaseURL 指向本地实例。
@@ -31,7 +35,22 @@ const DefaultBaseURL = "https://animegoclub.com"
 
 const (
 	// defaultTimeout 是未注入 Options.HTTPClient 时的整请求超时。
-	defaultTimeout = 15 * time.Second
+	// 服务端 /api/dandanplay/match 自身超时 20s，弹幕响应体也较大，30s 可覆盖慢链路与大响应读取；
+	// 需要更短超时的调用方通过 context.WithTimeout 自行收紧。
+	defaultTimeout = 30 * time.Second
+	// defaultDialTimeout / defaultTLSHandshakeTimeout / defaultResponseHeaderTimeout
+	// 为直连海外源站/Cloudflare 时的分阶段超时预算，避免默认 10s TLS 握手过早中断。
+	defaultDialTimeout           = 10 * time.Second
+	defaultTLSHandshakeTimeout   = 15 * time.Second
+	defaultResponseHeaderTimeout = 25 * time.Second
+	defaultIdleConnTimeout       = 90 * time.Second
+	// defaultRetryBackoff 是公开只读接口遇到瞬态错误后重试前的退避时长。
+	defaultRetryBackoff = 300 * time.Millisecond
+	// minRetryBudget 是发起重试所需的最小剩余超时预算：剩余时间不足时直接放弃重试，
+	// 避免拿极短预算发出注定超时的请求并白耗 animego 限速配额。
+	minRetryBudget = time.Second
+	// maxIdempotentAttempts 是公开只读接口的最大尝试次数（首次 + 最多重试 1 次）。
+	maxIdempotentAttempts = 2
 	// defaultUserAgent 是调用方未注入版本号时的兜底 UA。
 	defaultUserAgent = "nagare/dev"
 	// maxResponseBytes 是单个响应体的读取上限，防异常响应炸内存。
@@ -42,6 +61,8 @@ const (
 type Options struct {
 	// ListRequestInterval 控制批量收藏调用间隔；零值一秒，测试可设负数禁用。
 	ListRequestInterval time.Duration
+	// RetryBackoff 控制公开只读接口瞬态失败后的重试退避；零值 300ms，测试可设负数跳过等待。
+	RetryBackoff time.Duration
 	// BaseURL 形如 https://animegoclub.com；空则用 DefaultBaseURL，末尾斜杠会被剥掉。
 	BaseURL string
 	// HTTPClient 可注入自定义客户端（测试/代理）；空则用 defaultTimeout 的默认值。
@@ -69,8 +90,10 @@ type Client struct {
 	listRateMu          sync.Mutex
 	nextListRequest     time.Time
 	listRequestInterval time.Duration
+	retryBackoff        time.Duration
 	baseURL             string
 	hc                  *http.Client
+	ownedTransport      *http.Transport
 	ua                  string
 
 	// sessionMu 保护 session 的读写（短持有，不跨网络请求）。
@@ -94,11 +117,14 @@ func New(opts Options) *Client {
 		base = DefaultBaseURL
 	}
 	hc := opts.HTTPClient
+	var ownedTransport *http.Transport
 	if hc == nil {
-		// 不跟随重定向：这三个端点都不该重定向；一旦跟随，Bearer/refresh cookie
+		ownedTransport = defaultTransport()
+		// 不跟随重定向：这些端点都不该重定向；一旦跟随，Bearer/refresh cookie
 		// 有跟着跑到别的主机的风险。让 3xx 原样返回、按普通响应分类，fail closed。
 		hc = &http.Client{
 			Timeout:       defaultTimeout,
+			Transport:     ownedTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
@@ -110,12 +136,44 @@ func New(opts Options) *Client {
 	if interval == 0 {
 		interval = time.Second
 	}
+	retryBackoff := opts.RetryBackoff
+	if retryBackoff == 0 {
+		retryBackoff = defaultRetryBackoff
+	} else if retryBackoff < 0 {
+		retryBackoff = 0
+	}
 	return &Client{
 		listRequestInterval: interval,
+		retryBackoff:        retryBackoff,
 		baseURL:             strings.TrimRight(base, "/"),
 		hc:                  hc,
+		ownedTransport:      ownedTransport,
 		ua:                  ua,
 		onSessionChange:     opts.OnSessionChange,
+	}
+}
+
+// CloseIdleConnections 关闭客户端内部自建 Transport 的空闲连接。
+// 若调用方注入了自定义 HTTPClient，则不干预其连接池生命周期。
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.ownedTransport != nil {
+		c.ownedTransport.CloseIdleConnections()
+	}
+}
+
+func defaultTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: netproxy.ProxyForRequest,
+		DialContext: (&net.Dialer{
+			Timeout:   defaultDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       defaultIdleConnTimeout,
+		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 	}
 }
 
@@ -130,13 +188,18 @@ type httpResult struct {
 // 网络层失败归为 ErrUnavailable；body 传字节而非 io.Reader，
 // 是为了 401 刷新后能原样重放同一份请求体。
 func (c *Client) send(ctx context.Context, op, method, path string, body []byte, mod func(*http.Request)) (*httpResult, error) {
+	res, _, err := c.sendRaw(ctx, op, method, path, body, mod)
+	return res, err
+}
+
+func (c *Client) sendRaw(ctx context.Context, op, method, path string, body []byte, mod func(*http.Request)) (*httpResult, bool, error) {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, rd)
 	if err != nil {
-		return nil, &Error{Kind: ErrBadRequest, Op: op, Err: fmt.Errorf("构造请求: %w", err)}
+		return nil, false, &Error{Kind: ErrBadRequest, Op: op, Err: fmt.Errorf("构造请求: %w", err)}
 	}
 	req.Header.Set("User-Agent", c.ua)
 	req.Header.Set("Accept", "application/json")
@@ -149,18 +212,97 @@ func (c *Client) send(ctx context.Context, op, method, path string, body []byte,
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, &Error{Kind: ErrUnavailable, Op: op, Err: err}
+		return nil, isRetryableTransportError(err), &Error{Kind: ErrUnavailable, Op: op, Err: netproxy.SanitizeError(err, nil)}
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, &Error{Kind: ErrUnavailable, Op: op, Err: fmt.Errorf("读取响应: %w", err)}
+		return nil, isRetryableTransportError(err), &Error{Kind: ErrUnavailable, Op: op, Err: fmt.Errorf("读取响应: %w", netproxy.SanitizeError(err, nil))}
 	}
 	if len(data) > maxResponseBytes {
-		return nil, &Error{Kind: ErrDecode, Op: op, Err: fmt.Errorf("响应体超过 %d MB 上限", maxResponseBytes>>20)}
+		return nil, false, &Error{Kind: ErrDecode, Op: op, Err: fmt.Errorf("响应体超过 %d MB 上限", maxResponseBytes>>20)}
 	}
-	return &httpResult{status: resp.StatusCode, header: resp.Header.Clone(), body: data}, nil
+	return &httpResult{status: resp.StatusCode, header: resp.Header.Clone(), body: data}, false, nil
+}
+
+// sendIdempotent 用于公开只读接口（弹幕、匹配、目录）：遇到瞬态传输错误或边缘网关 502/503/504 时
+// 退避重试一次（总计最多两次尝试）。
+// 整次调用的总耗时受 c.hc.Timeout 与调用方 ctx 两者中更短者封顶；
+// 整请求超时（Client.Timeout）、响应头超时（ResponseHeaderTimeout）、调用方 ctx 取消、
+// 429 限速、4xx、500 与解码错误均不重试。
+func (c *Client) sendIdempotent(ctx context.Context, op, method, path string, body []byte, mod func(*http.Request)) (*httpResult, error) {
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if c.hc.Timeout > 0 {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > c.hc.Timeout {
+			callCtx, cancel = context.WithTimeout(ctx, c.hc.Timeout)
+			defer cancel()
+		}
+	}
+
+	var (
+		res       *httpResult
+		retryable bool
+		err       error
+	)
+	for attempt := 0; attempt < maxIdempotentAttempts; attempt++ {
+		res, retryable, err = c.sendRaw(callCtx, op, method, path, body, mod)
+		if attempt+1 >= maxIdempotentAttempts || callCtx.Err() != nil {
+			return res, err
+		}
+		if err != nil {
+			if !retryable {
+				return nil, err
+			}
+		} else if !shouldRetryStatus(res.status) {
+			return res, nil
+		}
+		if deadline, ok := callCtx.Deadline(); ok && time.Until(deadline) <= c.retryBackoff+minRetryBudget {
+			return res, err
+		}
+		if !c.waitRetryBackoff(callCtx) {
+			if ctx.Err() != nil {
+				return nil, &Error{Kind: ErrUnavailable, Op: op, Err: ctx.Err()}
+			}
+			return res, err
+		}
+	}
+	return res, err
+}
+
+func isRetryableTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	// Client.Timeout（整请求预算耗尽）与 ResponseHeaderTimeout（已长时间等待服务端响应头）
+	// 不再触发二次重试，避免翻倍阻塞或用极短剩余预算浪费限速配额。
+	// 拨号超时与 TLS 握手超时仍允许在总预算内重试一次。
+	msg := err.Error()
+	if strings.Contains(msg, "Client.Timeout") || strings.Contains(msg, "timeout awaiting response headers") {
+		return false
+	}
+	return true
+}
+
+func shouldRetryStatus(status int) bool {
+	return status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable ||
+		status == http.StatusGatewayTimeout
+}
+
+func (c *Client) waitRetryBackoff(ctx context.Context) bool {
+	if c.retryBackoff <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(c.retryBackoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // authedSend 在 send 之上叠加 Bearer 头与「401 → 刷新一次 → 重放一次」。

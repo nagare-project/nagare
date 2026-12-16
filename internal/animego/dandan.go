@@ -68,7 +68,7 @@ func (c *Client) DandanSearch(ctx context.Context, keyword string) ([]DandanSear
 
 	q := url.Values{"keyword": {keyword}}
 	path := "/api/dandanplay/search?" + q.Encode()
-	res, err := c.send(ctx, op, http.MethodGet, path, nil, nil)
+	res, err := c.sendIdempotent(ctx, op, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +119,7 @@ func (c *Client) DandanEpisodes(ctx context.Context, dandanAnimeID int64, bgmID 
 		path = fmt.Sprintf("/api/dandanplay/episodes/0?bgmId=%d", bgmID)
 	}
 
-	res, err := c.send(ctx, op, http.MethodGet, path, nil, nil)
+	res, err := c.sendIdempotent(ctx, op, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return DandanEpisodeList{}, err
 	}

@@ -118,7 +118,7 @@ func (c *Client) Match(ctx context.Context, in MatchInput) (MatchResult, error) 
 		return MatchResult{}, err
 	}
 
-	res, err := c.send(ctx, op, http.MethodPost, "/api/dandanplay/match", body, nil)
+	res, err := c.sendIdempotent(ctx, op, http.MethodPost, "/api/dandanplay/match", body, nil)
 	if err != nil {
 		return MatchResult{}, err
 	}

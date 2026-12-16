@@ -22,7 +22,7 @@ func (c *Client) Comments(ctx context.Context, episodeID int64) ([]danmaku.Comme
 	}
 
 	path := fmt.Sprintf("/api/dandanplay/comments/%d", episodeID)
-	res, err := c.send(ctx, op, http.MethodGet, path, nil, nil)
+	res, err := c.sendIdempotent(ctx, op, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, err
 	}
