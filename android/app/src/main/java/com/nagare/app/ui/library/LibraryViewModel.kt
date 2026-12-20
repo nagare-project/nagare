@@ -9,6 +9,9 @@ import com.nagare.app.data.LibraryFolder
 import com.nagare.app.data.LibraryIdentifyStatus
 import com.nagare.app.data.NagareApiClient
 import com.nagare.app.data.WorkCluster
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,20 +42,58 @@ data class LibraryUiState(
 
 class LibraryViewModel(
     private val apiClient: NagareApiClient,
+    private val pollRunningMs: Long = DEFAULT_POLL_RUNNING_MS,
+    private val pollWaitingMs: Long = DEFAULT_POLL_WAITING_MS,
+    private val pollErrorMs: Long = DEFAULT_POLL_ERROR_MS,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(LibraryUiState())
     val uiState: StateFlow<LibraryUiState> = _uiState.asStateFlow()
+
+    private var pollJob: Job? = null
+    private var fetchJob: Job? = null
+    private var pollingActive: Boolean = true
+    private var requestSeq: Long = 0L
+
+    internal val hasActivePollJob: Boolean
+        get() = pollJob?.isActive == true
 
     init {
         refresh()
     }
 
     fun refresh() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(loading = it.folders.isEmpty() && it.matchedClusters.isEmpty(), error = null) }
+        loadLibrary(background = false)
+    }
+
+    fun setPollingActive(active: Boolean) {
+        if (pollingActive == active) return
+        pollingActive = active
+        if (!active) {
+            pollJob?.cancel()
+            pollJob = null
+        } else {
+            schedulePoll(_uiState.value.identify)
+        }
+    }
+
+    private fun loadLibrary(background: Boolean) {
+        pollJob?.cancel()
+        pollJob = null
+        fetchJob?.cancel()
+        val seq = ++requestSeq
+        fetchJob = viewModelScope.launch {
+            if (!background) {
+                _uiState.update {
+                    it.copy(
+                        loading = it.folders.isEmpty() && it.matchedClusters.isEmpty(),
+                        error = null,
+                    )
+                }
+            }
             try {
                 val res = apiClient.getLibrary()
+                if (seq != requestSeq) return@launch
                 val matched = mutableListOf<WorkCluster>()
                 val unmatched = mutableListOf<WorkCluster>()
                 res.clusters.forEach { cluster ->
@@ -86,14 +127,44 @@ class LibraryViewModel(
                         identify = res.identify,
                     )
                 }
+                schedulePoll(res.identify)
+            } catch (err: CancellationException) {
+                throw err
             } catch (err: Exception) {
-                _uiState.update {
-                    it.copy(
-                        loading = false,
-                        error = err.message ?: "读取媒体库失败",
-                    )
+                if (seq != requestSeq) return@launch
+                if (!background) {
+                    _uiState.update {
+                        it.copy(
+                            loading = false,
+                            error = err.message ?: "读取媒体库失败",
+                        )
+                    }
+                } else {
+                    schedulePoll(_uiState.value.identify)
                 }
             }
+        }
+    }
+
+    private fun schedulePoll(identify: LibraryIdentifyStatus?) {
+        pollJob?.cancel()
+        pollJob = null
+        if (!pollingActive) return
+        val delayMs = nextPollDelayMs(identify) ?: return
+        pollJob = viewModelScope.launch {
+            delay(delayMs)
+            pollJob = null
+            loadLibrary(background = true)
+        }
+    }
+
+    private fun nextPollDelayMs(identify: LibraryIdentifyStatus?): Long? {
+        if (identify == null) return null
+        return when {
+            identify.running -> pollRunningMs
+            identify.waiting == true && identify.error.isNullOrBlank() -> pollWaitingMs
+            !identify.error.isNullOrBlank() -> pollErrorMs
+            else -> null
         }
     }
 
@@ -111,6 +182,8 @@ class LibraryViewModel(
                     )
                 }
                 refresh()
+            } catch (err: CancellationException) {
+                throw err
             } catch (err: Exception) {
                 _uiState.update {
                     it.copy(
@@ -135,6 +208,8 @@ class LibraryViewModel(
                     )
                 }
                 refresh()
+            } catch (err: CancellationException) {
+                throw err
             } catch (err: Exception) {
                 _uiState.update {
                     it.copy(
@@ -155,6 +230,10 @@ class LibraryViewModel(
     }
 
     companion object {
+        const val DEFAULT_POLL_RUNNING_MS = 2_000L
+        const val DEFAULT_POLL_WAITING_MS = 5_000L
+        const val DEFAULT_POLL_ERROR_MS = 15_000L
+
         fun factory(apiClient: NagareApiClient): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")

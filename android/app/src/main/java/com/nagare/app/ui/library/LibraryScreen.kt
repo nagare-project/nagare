@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -164,19 +166,30 @@ fun LibraryScreen(
         }
     }
 
+    var hasCompletedInitialResume by rememberSaveable { mutableStateOf(false) }
+
     DisposableEffect(lifecycleOwner) {
-        var firstResume = true
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                if (firstResume) {
-                    firstResume = false
-                } else {
-                    vm.refresh()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    vm.setPollingActive(true)
+                    if (hasCompletedInitialResume) {
+                        vm.refresh()
+                    } else {
+                        hasCompletedInitialResume = true
+                    }
                 }
+                Lifecycle.Event.ON_PAUSE -> {
+                    vm.setPollingActive(false)
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.setPollingActive(false)
+        }
     }
 
     LaunchedEffect(uiState.toastMessage) {
@@ -279,7 +292,7 @@ fun LibraryScreen(
                         contentPadding = PaddingValues(bottom = NagareSpacing.xl),
                         verticalArrangement = Arrangement.spacedBy(NagareSpacing.lg),
                     ) {
-                        // Identify progress strip
+                        // Identify status strip (running / waiting / error)
                         val identify = uiState.identify
                         if (identify != null && identify.running) {
                             item(key = "identify_progress") {
@@ -302,12 +315,55 @@ fun LibraryScreen(
                                             color = NagareColor.accent,
                                         )
                                         Text(
-                                            text = "正在识别作品 · ${identify.done} / ${identify.total}",
+                                            text = if (identify.total > 0) {
+                                                "正在识别作品 · ${identify.done} / ${identify.total}"
+                                            } else {
+                                                "正在识别作品…"
+                                            },
                                             style = NagareTextStyles.monoCaption,
                                             color = NagareColor.text,
                                         )
                                     }
                                 }
+                            }
+                        } else if (identify != null && identify.waiting == true && identify.error.isNullOrBlank()) {
+                            item(key = "identify_waiting") {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = NagareSpacing.md),
+                                    shape = RoundedCornerShape(NagareRadius.md),
+                                    color = NagareColor.tealDim,
+                                    border = BorderStroke(1.dp, NagareColor.teal.copy(alpha = 0.35f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Schedule,
+                                            contentDescription = null,
+                                            tint = NagareColor.teal,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = "检测到刚写入的文件，稍候自动识别作品…",
+                                            style = NagareTextStyles.caption,
+                                            color = NagareColor.text,
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (identify != null && !identify.error.isNullOrBlank()) {
+                            item(key = "identify_error") {
+                                WarningBanner(
+                                    title = "作品识别暂时暂停",
+                                    detail = identify.error,
+                                    actionLabel = "重试",
+                                    onAction = { vm.rescan() },
+                                    modifier = Modifier.padding(horizontal = NagareSpacing.md),
+                                )
                             }
                         }
 
