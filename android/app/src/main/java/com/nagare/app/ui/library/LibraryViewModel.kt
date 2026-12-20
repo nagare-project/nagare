@@ -139,6 +139,13 @@ class LibraryViewModel(
                             error = err.message ?: "读取媒体库失败",
                         )
                     }
+                    val current = _uiState.value
+                    val hasExistingData = current.folders.isNotEmpty() ||
+                        current.matchedClusters.isNotEmpty() ||
+                        current.unmatchedClusters.isNotEmpty()
+                    if (hasExistingData) {
+                        schedulePoll(current.identify)
+                    }
                 } else {
                     schedulePoll(_uiState.value.identify)
                 }

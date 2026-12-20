@@ -50,8 +50,8 @@ class LibraryViewModelTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
         server.shutdown()
+        Dispatchers.resetMain()
     }
 
     @Test
@@ -279,6 +279,60 @@ class LibraryViewModelTest {
             runCurrent()
             awaitCondition { server.requestCount == 3 && vm.uiState.value.identify?.running == false }
 
+            assertFalse(vm.hasActivePollJob)
+            assertEquals(2, vm.uiState.value.identify?.done)
+        } finally {
+            vm.setPollingActive(false)
+        }
+    }
+
+    @Test
+    fun foregroundRefreshFailureWithExistingDataKeepsPollingActive() = runTest(testDispatcher) {
+        server.enqueue(
+            jsonResponse(
+                libraryPayload(
+                    identifyJson = """{"running":true,"done":1,"total":2,"waiting":false}""",
+                ),
+            ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(500)
+                .setBody("""{"success":false,"data":null,"error":"temporary foreground error"}"""),
+        )
+        server.enqueue(
+            jsonResponse(
+                libraryPayload(
+                    identifyJson = """{"running":false,"done":2,"total":2,"waiting":false}""",
+                ),
+            ),
+        )
+
+        val vm = LibraryViewModel(
+            apiClient = apiClient,
+            pollRunningMs = 2_000L,
+            pollWaitingMs = 5_000L,
+            pollErrorMs = 15_000L,
+        )
+        try {
+            runCurrent()
+            awaitCondition { !vm.uiState.value.loading && vm.hasActivePollJob }
+
+            // Trigger foreground refresh that fails while existing data and identify are present.
+            vm.refresh()
+            runCurrent()
+            awaitCondition { server.requestCount == 2 && vm.uiState.value.error != null }
+
+            assertTrue(vm.hasActivePollJob)
+            assertEquals(1, vm.uiState.value.folders.size)
+            assertEquals(true, vm.uiState.value.identify?.running)
+
+            // Scheduled poll recovers and completes.
+            advanceTimeBy(2_000L)
+            runCurrent()
+            awaitCondition { server.requestCount == 3 && vm.uiState.value.identify?.running == false }
+
+            assertNull(vm.uiState.value.error)
             assertFalse(vm.hasActivePollJob)
             assertEquals(2, vm.uiState.value.identify?.done)
         } finally {
