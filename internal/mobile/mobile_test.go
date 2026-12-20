@@ -949,3 +949,125 @@ func TestMobilePlayerAPIAndSettingsEndpoints(t *testing.T) {
 		t.Fatalf("expected non-nil coverCache in settings")
 	}
 }
+
+func TestMobileResumeAndManualRescanRetryUnavailableIdentify(t *testing.T) {
+	runCase := func(t *testing.T, trigger func(t *testing.T, core *Core, ep Endpoint) Endpoint) {
+		var allowMatch atomic.Bool
+		var matchCalls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/dandanplay/match" {
+				http.NotFound(w, r)
+				return
+			}
+			matchCalls.Add(1)
+			if !allowMatch.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"upstream down"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"matched": true,
+				"dandanAnimeId": 1001,
+				"siteAnime": {
+					"anilistId": 99901,
+					"titleChinese": "重连测试番",
+					"coverImageUrl": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx99901.jpg"
+				},
+				"episodeMap": {
+					"1": {"dandanEpisodeId": 10010001, "title": "第一话"}
+				}
+			}`))
+		}))
+		defer upstream.Close()
+
+		core, ep, root := startTestCore(t, upstream.URL)
+
+		mediaDir := filepath.Join(root, "media")
+		if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		videoPath := filepath.Join(mediaDir, "[ANi] Reconnect Show - 01 [1080P].mkv")
+		writeTestVideo(t, videoPath, []byte("reconnect-test-video"))
+		settledTime := time.Now().Add(-5 * time.Minute)
+		if err := os.Chtimes(videoPath, settledTime, settledTime); err != nil {
+			t.Fatalf("chtimes: %v", err)
+		}
+
+		addTestFolder(t, ep, mediaDir)
+
+		// Wait for the initial identify pass to fail and enter unavailable backoff.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			status, env := doJSON[struct {
+				Identify *struct {
+					Running bool   `json:"running"`
+					Error   string `json:"error"`
+				} `json:"identify"`
+			}](t, ep, http.MethodGet, "/api/library", nil)
+			if status == http.StatusOK && env.Success && env.Data.Identify != nil &&
+				!env.Data.Identify.Running && env.Data.Identify.Error != "" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if matchCalls.Load() < 1 {
+			t.Fatalf("expected at least 1 initial match attempt, got %d", matchCalls.Load())
+		}
+
+		// Bring upstream back and trigger recovery.
+		allowMatch.Store(true)
+		ep = trigger(t, core, ep)
+
+		// Verify identify breaks out of the 5-minute backoff and binds the work immediately.
+		matched := false
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			status, env := doJSON[struct {
+				Clusters []struct {
+					Matched *struct {
+						AnilistID int `json:"anilistId"`
+					} `json:"matched"`
+				} `json:"clusters"`
+			}](t, ep, http.MethodGet, "/api/library", nil)
+			if status == http.StatusOK && env.Success {
+				for _, cl := range env.Data.Clusters {
+					if cl.Matched != nil && cl.Matched.AnilistID == 99901 {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !matched {
+			t.Fatalf("expected identify to recover immediately from unavailable backoff (matchCalls=%d)", matchCalls.Load())
+		}
+	}
+
+	t.Run("SuspendAndResume", func(t *testing.T) {
+		runCase(t, func(t *testing.T, core *Core, _ Endpoint) Endpoint {
+			if err := core.Suspend(); err != nil {
+				t.Fatalf("Suspend failed: %v", err)
+			}
+			ep, err := core.Resume()
+			if err != nil {
+				t.Fatalf("Resume failed: %v", err)
+			}
+			return ep
+		})
+	})
+
+	t.Run("ManualRescan", func(t *testing.T) {
+		runCase(t, func(t *testing.T, _ *Core, ep Endpoint) Endpoint {
+			status, env := doJSON[map[string]any](t, ep, http.MethodPost, "/api/library/rescan", map[string]any{})
+			if status != http.StatusOK || !env.Success {
+				t.Fatalf("POST /api/library/rescan failed: status=%d error=%q", status, env.Error)
+			}
+			return ep
+		})
+	})
+}

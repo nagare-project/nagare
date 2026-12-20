@@ -408,6 +408,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	// 作品识别要在第一次扫描之前接上：扫描完成就 kick 一次，Run 起来之后接着处理
 	identify := api.NewIdentifier(lib, st, client)
 	lib.SetIdentify(identify.Kick, identify.Status)
+	lib.SetIdentifyRetry(identify.RetryIfUnavailable)
 	// 首次扫描不在这里同步做：几百个视频要几秒，会把 HTTP 服务与桌面窗口一起拖慢。
 	// run() 在服务起来之后于后台扫；GET /api/library 在它扫完之前会等（library_initial.go）。
 

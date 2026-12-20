@@ -222,10 +222,11 @@ type LibraryService struct {
 	// tones 给封面取海报色（poster_tones.go）；nil 时视图里一律是 null。
 	tones PosterToneSource
 
-	// onRescan 在每次重扫完成后调用（启动后台作品识别）；identifyStatus 给视图取识别进度。
-	// 都由启动流程注入一次（SetIdentify）。
-	onRescan       func()
-	identifyStatus func() IdentifyStatus
+	// onRescan 在每次重扫完成后调用（启动后台作品识别）；onIdentifyRetry 在用户显式重扫时
+	// 打破非限速不可用退避；identifyStatus 给视图取识别进度。都由启动流程注入一次。
+	onRescan        func()
+	onIdentifyRetry func()
+	identifyStatus  func() IdentifyStatus
 
 	// now 是时钟（扫描时间、关联的设定时间）；测试换成固定时钟，黄金响应才可复现。
 	now func() time.Time
@@ -244,6 +245,23 @@ func (s *LibraryService) SetIdentify(kick func(), status func() IdentifyStatus) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onRescan, s.identifyStatus = kick, status
+}
+
+// SetIdentifyRetry 注入用户显式触发重扫时的不可用退避打破回调（通常是 Identifier.RetryIfUnavailable）。
+func (s *LibraryService) SetIdentifyRetry(retry func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onIdentifyRetry = retry
+}
+
+// RetryIdentifyIfUnavailable 在用户显式触发重扫后尝试打破后台识别的不可用冷却。
+func (s *LibraryService) RetryIdentifyIfUnavailable() {
+	s.mu.RLock()
+	retry := s.onIdentifyRetry
+	s.mu.RUnlock()
+	if retry != nil {
+		retry()
+	}
 }
 
 // SetArtPrefix 注入封面端点前缀（形如 /art/<能力段>）。启动时调用一次。
