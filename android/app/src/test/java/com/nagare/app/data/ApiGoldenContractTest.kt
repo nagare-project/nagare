@@ -169,6 +169,8 @@ class ApiGoldenContractTest {
         assertEquals("none", data.clusters[2].association?.mode)
 
         assertEquals(2, data.continueWatching.size)
+        assertNull(data.continueWatching[0].banner)
+        assertNotNull(data.continueWatching[1].banner)
         assertEquals(1792065600000L, data.scannedAt)
         assertEquals(1, data.identify?.done)
         assertEquals(3, data.identify?.total)

@@ -429,7 +429,7 @@ fun LibraryScreen(
                                             ContinueWatchingCard(
                                                 title = item.title,
                                                 episodeMeta = meta,
-                                                coverUrl = item.cover?.let { apiClient.artUrl(it) },
+                                                coverUrl = (item.banner ?: item.cover)?.let { apiClient.artUrl(it) },
                                                 progressFraction = frac,
                                                 onClick = {
                                                     onPlayFile(

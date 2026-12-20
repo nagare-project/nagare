@@ -394,6 +394,7 @@ data class ContinueWatchingItem(
     val episode: Int? = null,
     val episodeCount: Int = 0,
     val cover: String? = null,
+    val banner: String? = null,
     val positionSec: Double = 0.0,
     val durationSec: Double = 0.0,
     val updatedAt: Long = 0L,
