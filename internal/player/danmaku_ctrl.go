@@ -37,7 +37,7 @@ const (
 	danmakuMaxScrollDur     = 24.0
 
 	danmakuHeatmapBuckets  = 48
-	danmakuActionTimeout   = 20 * time.Second
+	danmakuActionTimeout   = 40 * time.Second
 	danmakuEpisodeCacheCap = 256
 )
 

@@ -152,6 +152,7 @@ func (c *Core) Start(cfg Config) (Endpoint, error) {
 	spaces := api.NewEpisodeSpaces(client)
 	identify := api.NewIdentifier(lib, st, client)
 	lib.SetIdentify(identify.Kick, identify.Status)
+	lib.SetIdentifyRetry(identify.RetryIfUnavailable)
 
 	playerMgr := player.New(player.Options{
 		Store:         st,
@@ -250,6 +251,12 @@ func (c *Core) Suspend() error {
 	}
 
 	c.stopHTTPServerLocked()
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	if c.art != nil {
+		c.art.CloseIdleConnections()
+	}
 	c.state = stateSuspended
 	c.setEndpoint(Endpoint{Running: false})
 	return nil
@@ -276,12 +283,22 @@ func (c *Core) resumeLocked() (Endpoint, error) {
 	if c.token == "" {
 		c.token = random.Hex(mobileTokenHexBytes)
 	}
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	if c.art != nil {
+		c.art.CloseIdleConnections()
+		c.art.ResetBackoff()
+	}
 	ep, err := c.startHTTPServerLocked()
 	if err != nil {
 		return Endpoint{}, err
 	}
 	c.state = stateRunning
 	c.setEndpoint(ep)
+	if c.identify != nil {
+		c.identify.RetryIfUnavailable()
+	}
 	if c.player != nil {
 		c.player.KickPendingSyncs()
 	}
@@ -352,6 +369,9 @@ func (c *Core) resetLocked() {
 		c.client.CloseIdleConnections()
 	}
 	c.client = nil
+	if c.art != nil {
+		c.art.CloseIdleConnections()
+	}
 	c.art = nil
 	c.lib = nil
 	c.spaces = nil

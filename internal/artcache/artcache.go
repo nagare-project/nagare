@@ -38,15 +38,17 @@ const (
 	// maxImageBytes 是单张图的落盘上限。封面通常 50–300KB，8MB 已经极宽松。
 	maxImageBytes = 8 << 20
 	// fetchTimeout 是单次封面抓取（含镜像与回退）的整体超时预算。
-	fetchTimeout = 10 * time.Second
+	fetchTimeout = 18 * time.Second
 	// dialTimeout 是 TCP 建连超时。
-	dialTimeout = 4 * time.Second
+	dialTimeout = 8 * time.Second
 	// tlsHandshakeTimeout 是 TLS 握手超时。
-	tlsHandshakeTimeout = 5 * time.Second
+	tlsHandshakeTimeout = 10 * time.Second
 	// responseHeaderTimeout 是等待上游响应头的超时。
-	responseHeaderTimeout = 5 * time.Second
+	responseHeaderTimeout = 10 * time.Second
 	// mirrorAttemptTimeout 是 AniList 镜像首跳的尝试上限（与原站回退共享 fetchTimeout 总预算）。
-	mirrorAttemptTimeout = 4 * time.Second
+	mirrorAttemptTimeout = 10 * time.Second
+	// happyEyeballsDelay 是并发交错拨号启动下一候选 IP 的间隔。
+	happyEyeballsDelay = 300 * time.Millisecond
 	// maxConcurrentFetches 是封面缓存出站下载的有界并发数。
 	maxConcurrentFetches = 6
 )
@@ -160,6 +162,20 @@ func (c *Cache) SetShutdownContext(ctx context.Context) {
 	c.mu.Lock()
 	c.shutdownCtx = ctx
 	c.mu.Unlock()
+}
+
+// CloseIdleConnections 关闭直连与当前代理 Transport 的空闲连接。
+func (c *Cache) CloseIdleConnections() {
+	if c != nil && c.rt != nil {
+		c.rt.CloseIdleConnections()
+	}
+}
+
+// ResetBackoff 清空主机熔断与 URL 负缓存状态，允许立即重新发起请求。
+func (c *Cache) ResetBackoff() {
+	if c != nil && c.backoff != nil {
+		c.backoff.clear()
+	}
 }
 
 // SetAnilistMirror 配置 AniList 封面镜像前缀（仅接受 https URL，非法或空串则关闭镜像）。
@@ -542,7 +558,9 @@ func validateURL(raw string) error {
 // 所以把它做成变量，测试替换后再单独测 guardedDial 自己的判断。
 var dialContext = guardedDial
 
-// guardedDial 在真正连接前拒绝内网地址。
+var errNoPublicIP = errors.New("没有可用的公网地址")
+
+// guardedDial 在真正连接前拒绝内网地址，并使用 Happy Eyeballs 交错并发拨号。
 //
 // 这道闸防的是：animego 的接口返回一个解析到 127.0.0.1 或 192.168.x 的域名，
 // 让 nagare 替攻击者去探测用户的内网（SSRF）。地址是从上游响应里来的，
@@ -556,17 +574,190 @@ func guardedDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := net.Dialer{Timeout: dialTimeout}
+	d := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 15 * time.Second,
+	}
+	conn, err := dialPublicIPs(ctx, network, port, ips, d.DialContext, happyEyeballsDelay)
+	if err != nil {
+		if errors.Is(err, errNoPublicIP) {
+			return nil, fmt.Errorf("封面主机 %s %w", host, errNoPublicIP)
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+// interleavePublicIPs 过滤掉一切非公网地址（防 SSRF），并按 IPv6/IPv4 交错排序。
+func interleavePublicIPs(ips []net.IPAddr) []net.IPAddr {
+	var v6, v4 []net.IPAddr
+	seen := make(map[string]struct{}, len(ips))
 	for _, ip := range ips {
 		if isPrivate(ip.IP) {
 			continue
 		}
-		// 直接连已判定过的那个 IP，不再走一次域名解析 —— 否则两次解析之间
-		// 上游可以换答案（DNS rebinding），判断就白做了。
-		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-		if err == nil {
-			return conn, nil
+		key := ip.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if ip.IP.To4() == nil {
+			v6 = append(v6, ip)
+		} else {
+			v4 = append(v4, ip)
 		}
 	}
-	return nil, fmt.Errorf("封面主机 %s 没有可用的公网地址", host)
+	out := make([]net.IPAddr, 0, len(v6)+len(v4))
+	for i := 0; i < len(v6) || i < len(v4); i++ {
+		if i < len(v6) {
+			out = append(out, v6[i])
+		}
+		if i < len(v4) {
+			out = append(out, v4[i])
+		}
+	}
+	return out
+}
+
+// dialPublicIPs 对候选公网 IP 执行 Happy Eyeballs 交错并发拨号：
+// 首个地址立即发起拨号，之后每隔 stagger 启动下一个候选 IP（当前尝试失败时提前启动下一个）；
+// 任一建连成功立即取消其余拨号并关闭多余已建立的连接，避免 goroutine 或 socket 泄漏。
+func dialPublicIPs(
+	ctx context.Context,
+	network, port string,
+	ips []net.IPAddr,
+	dial func(context.Context, string, string) (net.Conn, error),
+	stagger time.Duration,
+) (net.Conn, error) {
+	candidates := interleavePublicIPs(ips)
+	if len(candidates) == 0 {
+		return nil, errNoPublicIP
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	dialCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
+	var (
+		mu   sync.Mutex
+		done bool
+	)
+	winCh := make(chan net.Conn, 1)
+	errCh := make(chan error, len(candidates))
+
+	startAttempt := func(ip net.IPAddr) {
+		// 直接连已判定过的那个 IP，不再走一次域名解析 —— 否则两次解析之间
+		// 上游可以换答案（DNS rebinding），判断就白做了。
+		target := net.JoinHostPort(ip.String(), port)
+		go func() {
+			conn, err := dial(dialCtx, network, target)
+			mu.Lock()
+			if done {
+				mu.Unlock()
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			if err == nil && conn != nil {
+				done = true
+				mu.Unlock()
+				cancelAll()
+				winCh <- conn
+				return
+			}
+			mu.Unlock()
+			if err == nil {
+				err = errors.New("dial returned nil connection without error")
+			}
+			errCh <- err
+		}()
+	}
+
+	nextIdx := 0
+	failed := 0
+	errs := make([]error, 0, len(candidates))
+
+	startAttempt(candidates[nextIdx])
+	nextIdx++
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if nextIdx < len(candidates) {
+		timer = time.NewTimer(stagger)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+
+	stopAndDrainTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+
+	for failed < len(candidates) {
+		select {
+		case conn := <-winCh:
+			return conn, nil
+
+		case err := <-errCh:
+			select {
+			case conn := <-winCh:
+				return conn, nil
+			default:
+			}
+			errs = append(errs, err)
+			failed++
+			if nextIdx < len(candidates) {
+				startAttempt(candidates[nextIdx])
+				nextIdx++
+				if nextIdx < len(candidates) {
+					stopAndDrainTimer()
+					timer.Reset(stagger)
+				} else {
+					stopAndDrainTimer()
+					timerC = nil
+				}
+			}
+
+		case <-timerC:
+			select {
+			case conn := <-winCh:
+				return conn, nil
+			default:
+			}
+			if nextIdx < len(candidates) {
+				startAttempt(candidates[nextIdx])
+				nextIdx++
+				if nextIdx < len(candidates) {
+					timer.Reset(stagger)
+				} else {
+					timerC = nil
+				}
+			} else {
+				timerC = nil
+			}
+
+		case <-ctx.Done():
+			mu.Lock()
+			if done {
+				mu.Unlock()
+				return <-winCh, nil
+			}
+			done = true
+			mu.Unlock()
+			cancelAll()
+			return nil, ctx.Err()
+		}
+	}
+
+	return nil, errors.Join(errs...)
 }

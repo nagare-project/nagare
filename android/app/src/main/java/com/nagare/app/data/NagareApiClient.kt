@@ -4,6 +4,7 @@ import android.content.Context
 import coil.ImageLoader
 import com.nagare.app.core.CoreEndpoint
 import java.io.IOException
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -540,12 +541,13 @@ class NagareApiClient(
         private const val HTTP_OK_MIN = 200
         private const val HTTP_OK_MAX = 299
         private const val CONNECT_TIMEOUT_SEC = 10L
-        private const val READ_TIMEOUT_SEC = 30L
+        private const val READ_TIMEOUT_SEC = 60L
         private const val WRITE_TIMEOUT_SEC = 30L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .readTimeout(READ_TIMEOUT_SEC, TimeUnit.SECONDS)
             .writeTimeout(WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)

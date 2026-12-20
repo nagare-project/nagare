@@ -273,7 +273,9 @@ func (h *Handler) removeFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) rescan(w http.ResponseWriter, _ *http.Request) {
-	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"stats": h.deps.Lib.Rescan()})
+	stats := h.deps.Lib.Rescan()
+	h.deps.Lib.RetryIdentifyIfUnavailable()
+	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"stats": stats})
 }
 
 // ── 播放 ──

@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	// catalogFetchTimeout 是一次上游读取的独立期限（与发起它的页面无关）。
-	catalogFetchTimeout = 20 * time.Second
+	// catalogFetchTimeout 是一次上游读取的独立期限（与发起它的页面无关），
+	// 需覆盖底层客户端 15s 响应头超时 + 退避 + 二次尝试。
+	catalogFetchTimeout = 35 * time.Second
 	// refreshBackoff：后台刷新失败后，这么久之内不再重试 —— 断网时每次打开页面都去撞一次上游没有意义，
 	// 上游限流时更不该接着撞。
 	refreshBackoff = time.Minute

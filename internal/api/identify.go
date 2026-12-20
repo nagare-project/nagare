@@ -107,9 +107,10 @@ type Identifier struct {
 	// goroutine 里读写；不落盘 —— 重启之后再试一次无妨。
 	deferred map[string]time.Time
 
-	mu        sync.Mutex
-	status    IdentifyStatus
-	notBefore time.Time // 上游不可用时的推迟期限；kick 不提前打断它
+	mu                 sync.Mutex
+	status             IdentifyStatus
+	notBefore          time.Time // 上游不可用时的推迟期限；kick 不提前打断它
+	backoffRateLimited bool      // 当前推迟是否由 429 限速引起；限速退避不可被 RetryIfUnavailable 提前打断
 }
 
 // NewIdentifier 构造识别器；调用方负责起 Run。client 为 nil 时 Run 什么都不做。
@@ -139,6 +140,28 @@ func (id *Identifier) Kick() {
 		id.status = IdentifyStatus{Running: true}
 	}
 	id.mu.Unlock()
+	select {
+	case id.kick <- struct{}{}:
+	default:
+	}
+}
+
+// RetryIfUnavailable 在当前处于非限速的不可用推迟期时，立即解除冷却并触发一轮识别（不阻塞）。
+// 供移动端切回前台或用户显式重扫时打破 5 分钟冷却；若处于限速退避或正常运行则不打断。
+func (id *Identifier) RetryIfUnavailable() {
+	if id.client == nil {
+		return
+	}
+	id.mu.Lock()
+	shouldRetry := !id.backoffRateLimited && id.now().Before(id.notBefore)
+	if shouldRetry {
+		id.notBefore = time.Time{}
+		id.status = IdentifyStatus{Running: true}
+	}
+	id.mu.Unlock()
+	if !shouldRetry {
+		return
+	}
 	select {
 	case id.kick <- struct{}{}:
 	default:
@@ -202,7 +225,7 @@ func (id *Identifier) pass(ctx context.Context) time.Duration {
 	}
 	jobs, wait := id.lib.identifyJobs(id.st.Snapshot(), id.deferred, now)
 	if len(jobs) == 0 {
-		id.finish(IdentifyStatus{Waiting: wait > 0}, time.Time{})
+		id.finish(IdentifyStatus{Waiting: wait > 0}, time.Time{}, false)
 		return wait
 	}
 
@@ -212,18 +235,18 @@ func (id *Identifier) pass(ctx context.Context) time.Duration {
 		res := id.identifyCluster(ctx, job, &tally)
 		switch {
 		case ctx.Err() != nil:
-			id.finish(IdentifyStatus{}, time.Time{})
+			id.finish(IdentifyStatus{}, time.Time{}, false)
 			return 0
 		case res.kind == fileBackoff:
 			log.Printf("library: 作品识别暂停，%s 后重试：%s（%v）", res.backoff, res.reason, withoutURL(res.err))
-			id.finish(IdentifyStatus{Done: i, Total: len(jobs), Error: res.reason}, id.now().Add(res.backoff))
+			id.finish(IdentifyStatus{Done: i, Total: len(jobs), Error: res.reason}, id.now().Add(res.backoff), res.rateLimited)
 			return res.backoff
 		}
 		id.setStatus(IdentifyStatus{Running: true, Done: i + 1, Total: len(jobs)})
 	}
 	log.Printf("library: 作品识别完成：%d 个分组，认出 %d 个，问过没认出 %d 个文件，暂缓 %d 个文件",
 		len(jobs), tally.identified, tally.missed, tally.deferred)
-	id.finish(IdentifyStatus{Waiting: wait > 0}, time.Time{})
+	id.finish(IdentifyStatus{Waiting: wait > 0}, time.Time{}, false)
 	return wait
 }
 
@@ -233,11 +256,11 @@ func (id *Identifier) setStatus(s IdentifyStatus) {
 	id.status = s
 }
 
-// finish 结束一轮：写下最终进度，以及（暂停时）推迟期限。
-func (id *Identifier) finish(s IdentifyStatus, notBefore time.Time) {
+// finish 结束一轮：写下最终进度，以及（暂停时）推迟期限与是否因限速退避。
+func (id *Identifier) finish(s IdentifyStatus, notBefore time.Time, rateLimited bool) {
 	id.mu.Lock()
 	defer id.mu.Unlock()
-	id.status, id.notBefore = s, notBefore
+	id.status, id.notBefore, id.backoffRateLimited = s, notBefore, rateLimited
 }
 
 // fileKind 是试一个文件的结果。
@@ -253,11 +276,12 @@ const (
 )
 
 type fileResult struct {
-	kind      fileKind
-	requested bool // 发过匹配请求（要按限速等一等）
-	backoff   time.Duration
-	reason    string // 给用户看的暂停原因（fileBackoff）
-	err       error  // 写日志用的底层错误
+	kind        fileKind
+	requested   bool // 发过匹配请求（要按限速等一等）
+	backoff     time.Duration
+	rateLimited bool   // 429 限速引起
+	reason      string // 给用户看的暂停原因（fileBackoff）
+	err         error  // 写日志用的底层错误
 }
 
 // passTally 是一轮里的计数。failures：连续出暂时性问题的文件数（隔着一个正常答复就清零）。
@@ -392,7 +416,7 @@ func (id *Identifier) matchFailed(it library.Item, hash string, err error) fileR
 	}
 	switch {
 	case ae.Kind == animego.ErrRateLimited:
-		return fileResult{kind: fileBackoff, requested: true, backoff: identifyBackoffRateLimited, err: err,
+		return fileResult{kind: fileBackoff, requested: true, backoff: identifyBackoffRateLimited, rateLimited: true, err: err,
 			reason: "animego 限速中，作品识别稍后继续"}
 	case ae.Kind == animego.ErrDecode:
 		// 这一次的响应解析不了：多半是这一部作品的数据有问题，先跳过这个文件，别挡住后面的分组

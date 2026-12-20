@@ -428,6 +428,9 @@ func (m *Manager) resolveDanmaku(sess *session) {
 	if dan.State == "ok" {
 		loaded, count, err := m.fetchAndPrepareDanmaku(ctx, sess, binding.DandanEpisodeID)
 		if err != nil {
+			if sess.ctx.Err() == nil {
+				log.Printf("player: 弹幕拉取或准备失败（%s，ep=%d）：%v", sess.item.FileName, binding.DandanEpisodeID, err)
+			}
 			dan = DanmakuInfo{State: "unavailable", Reason: err.Error()}
 		} else {
 			if !m.nativeDanmaku() {
@@ -443,6 +446,8 @@ func (m *Manager) resolveDanmaku(sess *session) {
 				hmWithDur = dur > 0
 			}
 		}
+	} else if dan.Reason != "" && sess.ctx.Err() == nil {
+		log.Printf("player: 弹幕匹配未完成（%s，state=%s）：%s", sess.item.FileName, dan.State, dan.Reason)
 	}
 	if merged, shouldPersist := sess.applyDanmakuResolved(binding, pickTitle(binding, sess.item), assPath, dan, comments, hm, hmWithDur, eps, allLoaded); shouldPersist && sess.item.FileID != "" && m.opts.Store != nil {
 		m.saveBinding(sess.item.FileID, merged)

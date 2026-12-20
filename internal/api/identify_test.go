@@ -55,6 +55,12 @@ func (f *fakeMatcher) Match(_ context.Context, in animego.MatchInput) (animego.M
 	return animego.MatchResult{}, nil
 }
 
+func (f *fakeMatcher) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
 func (f *fakeMatcher) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -691,6 +697,126 @@ func TestIdentifyKickDuringBackoffDoesNotRequest(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	assert.Equal(t, 1, env.matcher.callCount())
 	assert.False(t, env.ident.Status().Running, "推迟期内 kick 不把进度显示成「排上队了」")
+}
+
+// 上游不可用进入 5 分钟退避后，调用 RetryIfUnavailable 能立即解除退避并重新识别成功；
+// 正常空闲时调用 RetryIfUnavailable 不应误触发识别。
+func TestIdentifyRetryIfUnavailableBreaksUnavailableBackoff(t *testing.T) {
+	env := newIdentifyEnv(t)
+	env.matcher.setErr(&animego.Error{Kind: animego.ErrUnavailable, Op: "match", Err: errors.New("dial tcp: refused")})
+	env.matcher.results["Frieren - 01"] = frierenMatch(1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		env.ident.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// 空闲未进入退避时调用 RetryIfUnavailable 不打断、不置 Running
+	env.ident.RetryIfUnavailable()
+	assert.False(t, env.ident.Status().Running)
+	assert.Zero(t, env.matcher.callCount())
+
+	env.ident.Kick()
+	require.Eventually(t, func() bool {
+		st := env.ident.Status()
+		return env.matcher.callCount() == 1 && !st.Running && st.Error != ""
+	}, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, identifyBackoffUnavailable, env.ident.backoffLeft())
+
+	// 普通的 Kick 不能打断 5 分钟冷却
+	env.ident.Kick()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 1, env.matcher.callCount())
+
+	// 上游恢复后，RetryIfUnavailable 立即打破 5 分钟冷却并唤醒 Run 完成识别
+	env.matcher.setErr(nil)
+	env.ident.RetryIfUnavailable()
+
+	ep1 := env.fileID(t, "Frieren - 01")
+	require.Eventually(t, func() bool {
+		b, ok := env.store.Binding(ep1)
+		st := env.ident.Status()
+		return ok && b.AnilistID == 154587 && !st.Running && st.Error == ""
+	}, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, 2, env.matcher.callCount())
+	assert.Equal(t, IdentifyStatus{}, env.ident.Status())
+	assert.LessOrEqual(t, env.ident.backoffLeft(), time.Duration(0))
+}
+
+// 上游返回 429 限速进入退避后，调用 RetryIfUnavailable 不会提前打断限速退避；
+// 限速期满并成功完成一轮后，backoffRateLimited 会清零。
+func TestIdentifyRetryIfUnavailableRespectsRateLimitBackoff(t *testing.T) {
+	env := newIdentifyEnv(t)
+	env.matcher.setErr(&animego.Error{Kind: animego.ErrRateLimited, Op: "match", Status: 429})
+	env.matcher.results["Frieren - 01"] = frierenMatch(1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		env.ident.Run(ctx)
+		close(done)
+	}()
+
+	env.ident.Kick()
+	require.Eventually(t, func() bool {
+		st := env.ident.Status()
+		return env.matcher.callCount() == 1 && !st.Running && st.Error != ""
+	}, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, identifyBackoffRateLimited, env.ident.backoffLeft())
+
+	// 即使上游已经恢复，429 限速冷却期内调用 RetryIfUnavailable 也不得提前放行
+	env.matcher.setErr(nil)
+	for range 3 {
+		env.ident.RetryIfUnavailable()
+	}
+	time.Sleep(80 * time.Millisecond)
+	assert.Equal(t, 1, env.matcher.callCount())
+	st := env.ident.Status()
+	assert.False(t, st.Running)
+	assert.NotEmpty(t, st.Error)
+	assert.Equal(t, identifyBackoffRateLimited, env.ident.backoffLeft())
+	ep1 := env.fileID(t, "Frieren - 01")
+	_, ok := env.store.Binding(ep1)
+	assert.False(t, ok)
+
+	// 停掉 Run，模拟限速冷却到期后再跑一轮：若遇到普通不可用失败，应重置为可由 RetryIfUnavailable 打断
+	cancel()
+	<-done
+
+	env.now = env.now.Add(identifyBackoffRateLimited)
+	env.matcher.setErr(&animego.Error{Kind: animego.ErrUnavailable, Op: "match", Err: errors.New("timeout")})
+	assert.Equal(t, identifyBackoffUnavailable, env.pass())
+
+	env.ident.mu.Lock()
+	rateLimited := env.ident.backoffRateLimited
+	env.ident.mu.Unlock()
+	assert.False(t, rateLimited, "非限速不可用应把 backoffRateLimited 置为 false")
+
+	// 重新起 Run 后，RetryIfUnavailable 可打断这一次非限速退避并完成识别
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		env.ident.Run(ctx2)
+		close(done2)
+	}()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+
+	env.matcher.setErr(nil)
+	env.ident.RetryIfUnavailable()
+	require.Eventually(t, func() bool {
+		b, ok := env.store.Binding(ep1)
+		return ok && b.AnilistID == 154587
+	}, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, IdentifyStatus{}, env.ident.Status())
 }
 
 // 退出时正在等限速间隔：立刻收工，不记任何结果、进度清空。

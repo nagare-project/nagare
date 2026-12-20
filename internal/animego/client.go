@@ -17,6 +17,7 @@ package animego
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,8 +43,8 @@ const (
 	// 为直连海外源站/Cloudflare 时的分阶段超时预算，避免默认 10s TLS 握手过早中断。
 	defaultDialTimeout           = 10 * time.Second
 	defaultTLSHandshakeTimeout   = 15 * time.Second
-	defaultResponseHeaderTimeout = 25 * time.Second
-	defaultIdleConnTimeout       = 90 * time.Second
+	defaultResponseHeaderTimeout = 15 * time.Second
+	defaultIdleConnTimeout       = 30 * time.Second
 	// defaultRetryBackoff 是公开只读接口遇到瞬态错误后重试前的退避时长。
 	defaultRetryBackoff = 300 * time.Millisecond
 	// minRetryBudget 是发起重试所需的最小剩余超时预算：剩余时间不足时直接放弃重试，
@@ -166,9 +167,10 @@ func defaultTransport() *http.Transport {
 		Proxy: netproxy.ProxyForRequest,
 		DialContext: (&net.Dialer{
 			Timeout:   defaultDialTimeout,
-			KeepAlive: 30 * time.Second,
+			KeepAlive: 15 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		MaxIdleConns:          16,
 		IdleConnTimeout:       defaultIdleConnTimeout,
 		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
@@ -229,8 +231,8 @@ func (c *Client) sendRaw(ctx context.Context, op, method, path string, body []by
 // sendIdempotent 用于公开只读接口（弹幕、匹配、目录）：遇到瞬态传输错误或边缘网关 502/503/504 时
 // 退避重试一次（总计最多两次尝试）。
 // 整次调用的总耗时受 c.hc.Timeout 与调用方 ctx 两者中更短者封顶；
-// 整请求超时（Client.Timeout）、响应头超时（ResponseHeaderTimeout）、调用方 ctx 取消、
-// 429 限速、4xx、500 与解码错误均不重试。
+// 整请求超时（Client.Timeout）、调用方 ctx 取消/截止、429 限速、4xx、500 与解码错误均不重试；
+// 响应头超时（ResponseHeaderTimeout）等可重试传输错误在剩余预算充足时先清理空闲连接再重试一次。
 func (c *Client) sendIdempotent(ctx context.Context, op, method, path string, body []byte, mod func(*http.Request)) (*httpResult, error) {
 	callCtx := ctx
 	var cancel context.CancelFunc
@@ -261,6 +263,9 @@ func (c *Client) sendIdempotent(ctx context.Context, op, method, path string, bo
 		if deadline, ok := callCtx.Deadline(); ok && time.Until(deadline) <= c.retryBackoff+minRetryBudget {
 			return res, err
 		}
+		if err != nil {
+			c.CloseIdleConnections()
+		}
 		if !c.waitRetryBackoff(callCtx) {
 			if ctx.Err() != nil {
 				return nil, &Error{Kind: ErrUnavailable, Op: op, Err: ctx.Err()}
@@ -275,11 +280,18 @@ func isRetryableTransportError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	// Client.Timeout（整请求预算耗尽）与 ResponseHeaderTimeout（已长时间等待服务端响应头）
-	// 不再触发二次重试，避免翻倍阻塞或用极短剩余预算浪费限速配额。
-	// 拨号超时与 TLS 握手超时仍允许在总预算内重试一次。
 	msg := err.Error()
-	if strings.Contains(msg, "Client.Timeout") || strings.Contains(msg, "timeout awaiting response headers") {
+	// Client.Timeout（整请求预算耗尽）不再触发二次重试，避免在总预算外继续阻塞。
+	if strings.Contains(msg, "Client.Timeout") {
+		return false
+	}
+	// net/http 的 ResponseHeaderTimeout 错误在标准库中实现了
+	// Is(context.DeadlineExceeded) == true；先放行该错误，结合 sendIdempotent 中的
+	// callCtx.Err() == nil 判定，仅在整请求预算未耗尽时清理空闲连接并重试一次。
+	if strings.Contains(msg, "timeout awaiting response headers") {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	return true

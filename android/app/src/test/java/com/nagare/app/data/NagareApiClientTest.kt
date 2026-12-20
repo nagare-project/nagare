@@ -1,6 +1,7 @@
 package com.nagare.app.data
 
 import com.nagare.app.core.CoreEndpoint
+import java.net.Proxy
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -276,6 +277,13 @@ class NagareApiClientTest {
         assertEquals("$baseUrl/art/cap/remote/abc", client.artUrl("/art/cap/remote/abc"))
         assertEquals("https://cdn.example.test/cover.jpg", client.artUrl("https://cdn.example.test/cover.jpg"))
         assertEquals("", client.artUrl(""))
+    }
+
+    @Test
+    fun defaultHttpClientDisablesProxyAndUses60sReadTimeout() {
+        val httpClient = NagareApiClient.defaultHttpClient()
+        assertEquals(Proxy.NO_PROXY, httpClient.proxy)
+        assertEquals(60_000, httpClient.readTimeoutMillis)
     }
 
     @Test

@@ -1,9 +1,11 @@
-// Package netproxy 解析出站请求的代理配置（环境变量优先，Windows 回退到当前用户注册表系统代理）。
+// Package netproxy 解析出站请求的代理配置（环境变量优先，Windows / macOS 回退到系统代理）。
 //
 // 当前支持：
 //   - 标准环境变量 HTTP_PROXY / HTTPS_PROXY / NO_PROXY（含小写形式，与 net/http.ProxyFromEnvironment 对齐）
 //   - Windows 注册表 HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 //     的固定系统代理（ProxyEnable=1、ProxyServer、ProxyOverride），带 30 秒缓存
+//   - macOS 系统代理（通过 scutil --proxy 读取 HTTPEnable/HTTPSEnable/SOCKSEnable 与
+//     ExceptionsList 绕过列表），带 30 秒缓存
 //
 // 当前不支持 PAC（AutoConfigURL）与 WPAD 自动发现；此类环境可通过 HTTPS_PROXY 环境变量
 // 或代理客户端的系统代理 / TUN 模式生效。
@@ -34,7 +36,7 @@ var (
 )
 
 // ProxyForRequest 返回给定请求应使用的代理地址；直连返回 (nil, nil)。
-// 环境变量优先；若当前请求协议对应的代理环境变量已配置（如命中 NO_PROXY 绕过），则不再回退系统注册表。
+// 环境变量优先；若当前请求协议对应的代理环境变量已配置（如命中 NO_PROXY 绕过），则不再回退系统代理配置。
 func ProxyForRequest(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
