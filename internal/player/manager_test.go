@@ -1,8 +1,10 @@
 package player
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -593,4 +595,74 @@ func TestSyncDoesNotMarkSyncedWhenAssociationChangesMidway(t *testing.T) {
 	p, _ := m.opts.Store.Progress(sess.item.FileID)
 	assert.True(t, p.Completed)
 	assert.False(t, p.Synced)
+}
+
+type commentsErrClient struct {
+	fakeClient
+	commentsErr error
+}
+
+func (c *commentsErrClient) Comments(context.Context, int64) ([]danmaku.Comment, error) {
+	return nil, c.commentsErr
+}
+
+// resolveDanmaku 在匹配未完成或弹幕拉取失败时记录清晰的后台日志；会话被主动取消时不刷噪音。
+func TestResolveDanmakuLogsFailuresWithoutNoise(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	// 1. ensureBinding 返回非 ok（如无客户端 state=none 且有 Reason）
+	mOffline, _, dir := newTestManager(t, nil)
+	item := testItem(t, dir, 7)
+	sess1 := &session{
+		src:          NewLocalSource(item),
+		item:         item,
+		ctx:          context.Background(),
+		danmakuReady: make(chan struct{}),
+		assTarget:    filepath.Join(dir, "d1.ass"),
+	}
+	mOffline.resolveDanmaku(sess1)
+	<-sess1.danmakuReady
+	assert.Contains(t, buf.String(), "player: 弹幕匹配未完成（ep.mkv，state=none）：未配置 animego 服务")
+
+	// 2. fetchAndPrepareDanmaku 拉取弹幕失败
+	buf.Reset()
+	client := &commentsErrClient{
+		fakeClient: fakeClient{matchRes: animego.MatchResult{
+			Matched:    true,
+			AnilistID:  9527,
+			EpisodeMap: map[int]animego.EpisodeRef{7: {DandanEpisodeID: 184300007, Title: "第7话"}},
+		}},
+		commentsErr: &animego.Error{Kind: animego.ErrUnavailable, Op: "comments"},
+	}
+	mErr, _, dir2 := newTestManager(t, client)
+	item2 := testItem(t, dir2, 7)
+	sess2 := &session{
+		src:          NewLocalSource(item2),
+		item:         item2,
+		ctx:          context.Background(),
+		danmakuReady: make(chan struct{}),
+		assTarget:    filepath.Join(dir2, "d2.ass"),
+	}
+	mErr.resolveDanmaku(sess2)
+	<-sess2.danmakuReady
+	assert.Contains(t, buf.String(), "player: 弹幕拉取或准备失败（ep.mkv，ep=184300007）：")
+	assert.Contains(t, buf.String(), "animego 服务暂不可达")
+
+	// 3. 会话 ctx 已取消（如切集）时不记录取消噪音
+	buf.Reset()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sess3 := &session{
+		src:          NewLocalSource(item2),
+		item:         item2,
+		ctx:          canceledCtx,
+		danmakuReady: make(chan struct{}),
+		assTarget:    filepath.Join(dir2, "d3.ass"),
+	}
+	mErr.resolveDanmaku(sess3)
+	<-sess3.danmakuReady
+	assert.Empty(t, buf.String())
 }
