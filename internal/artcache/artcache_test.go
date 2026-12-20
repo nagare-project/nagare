@@ -2,6 +2,7 @@ package artcache
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -225,4 +227,175 @@ func TestPathIsStableAndDistinct(t *testing.T) {
 	b := c.Path("https://a.example/y.jpg")
 	require.Equal(t, a1, a2, "同一 URL 的缓存路径必须稳定")
 	require.NotEqual(t, a1, b)
+}
+
+type stubConn struct {
+	net.Conn
+	id     string
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newStubConn(id string) *stubConn {
+	return &stubConn{id: id, closed: make(chan struct{})}
+}
+
+func (s *stubConn) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestInterleavePublicIPsFiltersPrivateAndAlternatesFamilies(t *testing.T) {
+	raw := []net.IPAddr{
+		{IP: net.ParseIP("127.0.0.1")},
+		{IP: net.ParseIP("::1")},
+		{IP: net.ParseIP("10.0.0.1")},
+		{IP: net.ParseIP("169.254.169.254")},
+		{IP: net.ParseIP("100.64.0.1")},
+		{IP: net.ParseIP("::ffff:127.0.0.1")},
+		{IP: net.ParseIP("1.1.1.1")},
+		{IP: net.ParseIP("2606:4700::1111")},
+		{IP: net.ParseIP("2606:4700::1111")}, // duplicate
+		{IP: net.ParseIP("8.8.8.8")},
+		{IP: net.ParseIP("2606:4700::1001")},
+		{IP: net.ParseIP("93.184.216.34")},
+	}
+	got := interleavePublicIPs(raw)
+	want := []string{
+		"2606:4700::1111",
+		"1.1.1.1",
+		"2606:4700::1001",
+		"8.8.8.8",
+		"93.184.216.34",
+	}
+	gotStrs := make([]string, len(got))
+	for i, ip := range got {
+		gotStrs[i] = ip.String()
+	}
+	require.Equal(t, want, gotStrs)
+}
+
+func TestDialPublicIPsRejectsAllPrivateWithoutDialing(t *testing.T) {
+	called := false
+	_, err := dialPublicIPs(context.Background(), "tcp", "443", []net.IPAddr{
+		{IP: net.ParseIP("127.0.0.1")},
+		{IP: net.ParseIP("::ffff:192.168.1.1")},
+		{IP: net.ParseIP("100.64.0.1")},
+	}, func(context.Context, string, string) (net.Conn, error) {
+		called = true
+		return nil, errors.New("unexpected dial")
+	}, 10*time.Millisecond)
+	require.False(t, called, "全为私网 IP 时不得发起任何拨号")
+	require.ErrorIs(t, err, errNoPublicIP)
+}
+
+func TestDialPublicIPsHappyEyeballsFallbackAndCancelsHangingAttempt(t *testing.T) {
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("127.0.0.1")},       // 必须被过滤
+		{IP: net.ParseIP("::ffff:10.0.0.1")}, // 必须被过滤
+		{IP: net.ParseIP("2606:4700::1111")}, // 候选 0：挂起
+		{IP: net.ParseIP("1.1.1.1")},         // 候选 1：快速成功
+	}
+
+	firstStarted := make(chan struct{})
+	firstCanceled := make(chan struct{})
+	winConn := newStubConn("v4-winner")
+
+	var mu sync.Mutex
+	var dialedTargets []string
+	conn, err := dialPublicIPs(context.Background(), "tcp", "443", ips, func(ctx context.Context, _ string, target string) (net.Conn, error) {
+		mu.Lock()
+		dialedTargets = append(dialedTargets, target)
+		mu.Unlock()
+
+		if strings.HasPrefix(target, "[2606:4700::1111]") {
+			close(firstStarted)
+			<-ctx.Done()
+			close(firstCanceled)
+			return nil, ctx.Err()
+		}
+		if target == "1.1.1.1:443" {
+			<-firstStarted
+			return winConn, nil
+		}
+		return nil, errors.New("unexpected target: " + target)
+	}, 15*time.Millisecond)
+
+	require.NoError(t, err)
+	require.Equal(t, winConn, conn)
+	require.Equal(t, []string{"[2606:4700::1111]:443", "1.1.1.1:443"}, dialedTargets)
+
+	select {
+	case <-firstCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("第二个 IP 建连成功后必须立即取消挂起的首个拨号")
+	}
+	select {
+	case <-winConn.closed:
+		t.Fatal("胜出连接不应被关闭")
+	default:
+	}
+}
+
+func TestDialPublicIPsClosesSurplusConnections(t *testing.T) {
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("2606:4700::1111")},
+		{IP: net.ParseIP("1.1.1.1")},
+	}
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	releaseFirstLate := make(chan struct{})
+	firstDone := make(chan struct{})
+
+	loseConn := newStubConn("late-v6")
+	winConn := newStubConn("fast-v4")
+
+	conn, err := dialPublicIPs(context.Background(), "tcp", "443", ips, func(_ context.Context, _ string, target string) (net.Conn, error) {
+		if strings.HasPrefix(target, "[2606:4700::1111]") {
+			close(firstStarted)
+			<-releaseFirstLate
+			defer close(firstDone)
+			return loseConn, nil
+		}
+		<-firstStarted
+		close(secondStarted)
+		return winConn, nil
+	}, 10*time.Millisecond)
+
+	require.NoError(t, err)
+	require.Equal(t, winConn, conn)
+
+	<-secondStarted
+	close(releaseFirstLate)
+	<-firstDone
+
+	select {
+	case <-loseConn.closed:
+	case <-time.After(time.Second):
+		t.Fatal("多余已建立的败者连接必须被关闭，避免 socket 泄漏")
+	}
+}
+
+func TestDialPublicIPsAdvancesImmediatelyOnFailureAndJoinsErrors(t *testing.T) {
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("2606:4700::1111")},
+		{IP: net.ParseIP("1.1.1.1")},
+	}
+	errFirst := errors.New("dial v6 refused")
+	errSecond := errors.New("dial v4 unreachable")
+
+	// stagger 设为很长的 5s：若失败后立即推进，测试应在毫秒级完成而非等 5s
+	start := time.Now()
+	_, err := dialPublicIPs(context.Background(), "tcp", "443", ips, func(_ context.Context, _ string, target string) (net.Conn, error) {
+		if strings.HasPrefix(target, "[2606:4700::1111]") {
+			return nil, errFirst
+		}
+		return nil, errSecond
+	}, 5*time.Second)
+
+	require.Error(t, err)
+	require.ErrorIs(t, err, errFirst)
+	require.ErrorIs(t, err, errSecond)
+	require.Less(t, time.Since(start), time.Second, "首个候选失败后应立即发起下一个拨号")
 }

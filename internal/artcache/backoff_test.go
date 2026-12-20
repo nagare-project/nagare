@@ -519,3 +519,68 @@ func TestClearResetsNegativeCacheAndCircuitBreaker(t *testing.T) {
 	require.NoError(t, err)
 	require.FileExists(t, p)
 }
+
+func TestResetBackoffRecoversCircuitBreakerAndNegativeCache(t *testing.T) {
+	var failMode atomic.Bool
+	failMode.Store(true)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/cached.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+			return
+		}
+		if failMode.Load() {
+			if r.URL.Path == "/notfound.png" {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "upstream down", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	c := newTestCache(t)
+	c.hc.CheckRedirect = nil
+
+	// 先落盘一张缓存文件，确认 ResetBackoff 不删除已有磁盘缓存
+	cachedURL := srv.URL + "/cached.png"
+	cachedPath, err := c.getUnvalidated(context.Background(), cachedURL)
+	require.NoError(t, err)
+	require.FileExists(t, cachedPath)
+
+	// 404 记录 URL 负缓存
+	notFoundURL := srv.URL + "/notfound.png"
+	_, err = c.getUnvalidated(context.Background(), notFoundURL)
+	require.Error(t, err)
+	_, err = c.getUnvalidated(context.Background(), notFoundURL)
+	require.ErrorIs(t, err, ErrCooldown)
+
+	// 连续 502 触发主机熔断
+	for i := 0; i < hostFailureThreshold; i++ {
+		_, err = c.getUnvalidated(context.Background(), fmt.Sprintf("%s/502-%d.png", srv.URL, i))
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrCooldown)
+	}
+	// 新 URL 被主机熔断直接拦截
+	blockedURL := srv.URL + "/blocked.png"
+	_, err = c.getUnvalidated(context.Background(), blockedURL)
+	require.ErrorIs(t, err, ErrCooldown)
+
+	// 恢复上游并调用 ResetBackoff：主机熔断与 URL 负缓存立即恢复，磁盘缓存保留
+	failMode.Store(false)
+	c.ResetBackoff()
+
+	require.FileExists(t, cachedPath)
+	p1, err := c.getUnvalidated(context.Background(), blockedURL)
+	require.NoError(t, err)
+	require.FileExists(t, p1)
+
+	p2, err := c.getUnvalidated(context.Background(), notFoundURL)
+	require.NoError(t, err)
+	require.FileExists(t, p2)
+}

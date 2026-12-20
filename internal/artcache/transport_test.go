@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -285,5 +286,115 @@ func TestProxyErrorSanitizesCredentials(t *testing.T) {
 	require.NoError(t, err)
 	for _, e := range entries {
 		assert.False(t, strings.HasPrefix(e.Name(), dlTempPrefix), "失败后不得残留临时文件: %s", e.Name())
+	}
+}
+
+func TestRoutingTransportDisablesHTTP2AndSetsTimeouts(t *testing.T) {
+	rt := newRoutingTransport(dialContext)
+	assert.False(t, rt.direct.ForceAttemptHTTP2)
+	assert.NotNil(t, rt.direct.TLSNextProto)
+	assert.Empty(t, rt.direct.TLSNextProto)
+	assert.Equal(t, 30*time.Second, rt.direct.IdleConnTimeout)
+	assert.Equal(t, 10*time.Second, rt.direct.TLSHandshakeTimeout)
+	assert.Equal(t, 10*time.Second, rt.direct.ResponseHeaderTimeout)
+
+	proxyURL, err := url.Parse("http://127.0.0.1:7897")
+	require.NoError(t, err)
+	pt := rt.proxyTransportFor(proxyURL)
+	assert.False(t, pt.ForceAttemptHTTP2)
+	assert.NotNil(t, pt.TLSNextProto)
+	assert.Empty(t, pt.TLSNextProto)
+	assert.Equal(t, 30*time.Second, pt.IdleConnTimeout)
+	assert.Equal(t, 10*time.Second, pt.TLSHandshakeTimeout)
+	assert.Equal(t, 10*time.Second, pt.ResponseHeaderTimeout)
+}
+
+func TestCacheCloseIdleConnectionsClosesDirectAndProxy(t *testing.T) {
+	// 1. 验证直连 Transport 空闲连接被关闭
+	var (
+		mu         sync.Mutex
+		directIdle = make(chan struct{}, 1)
+		directDown = make(chan struct{}, 1)
+	)
+	var directIdleOnce, directClosedOnce sync.Once
+	directSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	directSrv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch state {
+		case http.StateIdle:
+			directIdleOnce.Do(func() { directIdle <- struct{}{} })
+		case http.StateClosed:
+			directClosedOnce.Do(func() { directDown <- struct{}{} })
+		}
+	}
+	directSrv.Start()
+	defer directSrv.Close()
+
+	c := newTestCache(t)
+	c.hc.CheckRedirect = nil
+	_, err := c.getUnvalidated(context.Background(), directSrv.URL+"/a.png")
+	require.NoError(t, err)
+	select {
+	case <-directIdle:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待直连进入空闲连接池超时")
+	}
+
+	// 2. 验证代理 Transport 空闲连接也被关闭（与 direct 并发验证无竞态）
+	var proxyIdleOnce, proxyClosedOnce sync.Once
+	proxyIdle := make(chan struct{}, 1)
+	proxyClosed := make(chan struct{}, 1)
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateIdle:
+			proxyIdleOnce.Do(func() { proxyIdle <- struct{}{} })
+		case http.StateClosed:
+			proxyClosedOnce.Do(func() { proxyClosed <- struct{}{} })
+		}
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	upstreamAddr := strings.TrimPrefix(upstream.URL, "https://")
+	proxySrv, _, _ := newConnectProxy(t, upstreamAddr)
+	proxyURL, err := url.Parse(proxySrv.URL)
+	require.NoError(t, err)
+
+	cProxy, err := New(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(cProxy.toneWG.Wait)
+	cProxy.rt.tlsConfig = &tls.Config{InsecureSkipVerify: true}
+	cProxy.rt.proxyFunc = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+
+	f, err := cProxy.Open(context.Background(), "https://public.example/proxy-idle.png")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	select {
+	case <-proxyIdle:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待代理连接进入空闲连接池超时")
+	}
+
+	c.CloseIdleConnections()
+	cProxy.CloseIdleConnections()
+
+	select {
+	case <-directDown:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseIdleConnections 未关闭直连空闲连接")
+	}
+	select {
+	case <-proxyClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseIdleConnections 未关闭代理空闲连接")
 	}
 }

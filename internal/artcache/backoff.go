@@ -186,6 +186,9 @@ func (b *backoffState) finishHost(host string, isProbe bool, outcome hostOutcome
 }
 
 func (b *backoffState) clear() {
+	if b == nil {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.urls = map[string]*urlFailure{}

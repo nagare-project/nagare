@@ -8,8 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,7 +263,17 @@ func TestIdempotentStopsRetryWhenContextCanceledDuringBackoff(t *testing.T) {
 	assert.Less(t, time.Since(start), time.Second, "取消应立即返回，不等完整退避")
 }
 
-func TestIdempotentDoesNotRetryClientTimeoutOrResponseHeaderTimeout(t *testing.T) {
+func TestDefaultTransportConfig(t *testing.T) {
+	tr := animego.DefaultTransportForTest()
+	assert.False(t, tr.ForceAttemptHTTP2, "必须关闭 HTTP/2 尝试，固定使用 HTTP/1.1")
+	assert.NotNil(t, tr.TLSNextProto)
+	assert.Empty(t, tr.TLSNextProto)
+	assert.Equal(t, 30*time.Second, tr.IdleConnTimeout)
+	assert.Equal(t, 15*time.Second, tr.ResponseHeaderTimeout)
+	assert.Equal(t, 15*time.Second, tr.TLSHandshakeTimeout)
+}
+
+func TestIdempotentDoesNotRetryClientTimeoutOrDeadlineExceeded(t *testing.T) {
 	t.Run("Client.Timeout", func(t *testing.T) {
 		var attempts atomic.Int32
 		release := make(chan struct{})
@@ -286,34 +298,181 @@ func TestIdempotentDoesNotRetryClientTimeoutOrResponseHeaderTimeout(t *testing.T
 		assert.Equal(t, int32(1), attempts.Load(), "整请求 Client.Timeout 到期不应再重试")
 	})
 
-	t.Run("ResponseHeaderTimeout", func(t *testing.T) {
-		var attempts atomic.Int32
-		release := make(chan struct{})
-		defer close(release)
+	t.Run("context.DeadlineExceeded", func(t *testing.T) {
+		assert.False(t, animego.IsRetryableTransportErrorForTest(context.DeadlineExceeded))
+		assert.False(t, animego.IsRetryableTransportErrorForTest(&url.Error{
+			Op:  "Get",
+			URL: "https://example.invalid",
+			Err: context.DeadlineExceeded,
+		}))
 
-		url := newRecordingServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
-			attempts.Add(1)
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			}
-		})
+		var attempts atomic.Int32
 		c := animego.New(animego.Options{
 			ListRequestInterval: -1,
 			RetryBackoff:        -1,
-			BaseURL:             url,
+			BaseURL:             "https://example.invalid",
 			HTTPClient: &http.Client{
-				Timeout: 5 * time.Second,
-				Transport: &http.Transport{
-					ResponseHeaderTimeout: 80 * time.Millisecond,
-				},
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					attempts.Add(1)
+					return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: context.DeadlineExceeded}
+				}),
 			},
 		})
 
-		_, err := c.Match(context.Background(), animego.MatchInput{FileName: "a.mkv", Episode: 1})
+		_, err := c.Comments(context.Background(), 42)
 		assertKind(t, err, animego.ErrUnavailable)
-		assert.Equal(t, int32(1), attempts.Load(), "ResponseHeaderTimeout 到期不应再重试")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), attempts.Load(), "context.DeadlineExceeded 不应重试")
 	})
+}
+
+func TestIdempotentRetriesResponseHeaderTimeoutClosesIdleConnectionsAndSucceeds(t *testing.T) {
+	assert.True(t, animego.IsRetryableTransportErrorForTest(&url.Error{
+		Op:  "Post",
+		URL: "https://example.invalid",
+		Err: errors.New("net/http: timeout awaiting response headers"),
+	}))
+
+	var (
+		fastActive atomic.Int32
+		matchCalls atomic.Int32
+	)
+	bothFastActive := make(chan struct{})
+	releaseFast := make(chan struct{})
+	attempt1Aborted := make(chan struct{})
+	testDone := make(chan struct{})
+	defer close(testDone)
+
+	var (
+		connMu       sync.Mutex
+		initialAddrs = map[string]bool{}
+		idleAddrs    = map[string]bool{}
+		closedAddrs  = map[string]bool{}
+	)
+	bothIdle := make(chan struct{})
+	var bothIdleOnce sync.Once
+	bothClosed := make(chan struct{})
+	var bothClosedOnce sync.Once
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/dandanplay/comments/") {
+			connMu.Lock()
+			initialAddrs[r.RemoteAddr] = true
+			connMu.Unlock()
+			if fastActive.Add(1) == 2 {
+				close(bothFastActive)
+			}
+			<-releaseFast
+			respond(w, http.StatusOK, `{"count":0,"comments":[]}`)
+			return
+		}
+
+		_, _ = io.Copy(io.Discard, r.Body)
+		n := matchCalls.Add(1)
+		if n == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-testDone:
+			}
+			close(attempt1Aborted)
+			return
+		}
+		select {
+		case <-attempt1Aborted:
+		case <-testDone:
+			return
+		}
+		connMu.Lock()
+		wasInitial := initialAddrs[r.RemoteAddr]
+		connMu.Unlock()
+		assert.False(t, wasInitial, "关闭空闲连接后，二次重试必须新建连接而非复用旧连接")
+		respond(w, http.StatusOK, `{"matched":true,"source":"dandanplay","anime":{"anilistId":1},"episodeMap":{"1":{"dandanEpisodeId":1001,"title":"第1话"}}}`)
+	}))
+	srv.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		addr := conn.RemoteAddr().String()
+		connMu.Lock()
+		defer connMu.Unlock()
+		switch state {
+		case http.StateIdle:
+			if initialAddrs[addr] {
+				idleAddrs[addr] = true
+				if len(idleAddrs) == 2 {
+					bothIdleOnce.Do(func() { close(bothIdle) })
+				}
+			}
+		case http.StateClosed, http.StateHijacked:
+			if initialAddrs[addr] {
+				closedAddrs[addr] = true
+				if len(closedAddrs) == 2 {
+					bothClosedOnce.Do(func() { close(bothClosed) })
+				}
+			}
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	c := animego.New(animego.Options{
+		ListRequestInterval: -1,
+		RetryBackoff:        -1,
+		BaseURL:             srv.URL,
+	})
+	c.SetOwnedResponseHeaderTimeoutForTest(40 * time.Millisecond)
+
+	// 先并发预热两条连接，确保连接池内存在处于 StateIdle 的空闲连接。
+	fastErrs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func(id int) {
+			_, err := c.Comments(context.Background(), int64(id+1))
+			fastErrs <- err
+		}(i)
+	}
+	<-bothFastActive
+	close(releaseFast)
+	require.NoError(t, <-fastErrs)
+	require.NoError(t, <-fastErrs)
+	select {
+	case <-bothIdle:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待预热连接进入空闲池超时")
+	}
+
+	// 首次 Match 触发 ResponseHeaderTimeout，清理空闲连接并在第二次尝试新建连接成功。
+	res, err := c.Match(context.Background(), animego.MatchInput{FileName: "a.mkv", Episode: 1})
+	require.NoError(t, err)
+	assert.True(t, res.Matched)
+	assert.Equal(t, int32(2), matchCalls.Load())
+
+	select {
+	case <-bothClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("首次 ResponseHeaderTimeout 重试前应关闭池内全部旧空闲连接")
+	}
+}
+
+func TestIdempotentResponseHeaderTimeoutCapsAtTwoAttempts(t *testing.T) {
+	var attempts atomic.Int32
+	testDone := make(chan struct{})
+	defer close(testDone)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-testDone:
+		}
+	}))
+	defer srv.Close()
+
+	c := animego.New(animego.Options{
+		ListRequestInterval: -1,
+		RetryBackoff:        -1,
+		BaseURL:             srv.URL,
+	})
+	c.SetOwnedResponseHeaderTimeoutForTest(40 * time.Millisecond)
+
+	_, err := c.Comments(context.Background(), 42)
+	assertKind(t, err, animego.ErrUnavailable)
+	assert.Equal(t, int32(2), attempts.Load(), "ResponseHeaderTimeout 最多重试一次（共两次尝试）")
 }
 
 func TestIdempotentSkipsRetryWhenRemainingBudgetTooSmall(t *testing.T) {

@@ -152,10 +152,11 @@ func newRoutingTransport(directDial func(context.Context, string, string) (net.C
 		direct: &http.Transport{
 			Proxy:                 nil,
 			DialContext:           directDial,
-			ForceAttemptHTTP2:     true,
+			ForceAttemptHTTP2:     false,
+			TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 			MaxIdleConns:          64,
 			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       90 * time.Second,
+			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   tlsHandshakeTimeout,
 			ResponseHeaderTimeout: responseHeaderTimeout,
 		},
@@ -210,11 +211,15 @@ func (t *routingTransport) proxyTransportFor(proxyURL *url.URL) *http.Transport 
 			return &u, nil
 		},
 		// 允许连接本机回环代理服务器（如 127.0.0.1:7897），仅保留超时配置。
-		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
-		ForceAttemptHTTP2:     true,
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		TLSClientConfig:       t.tlsConfig,
@@ -222,4 +227,20 @@ func (t *routingTransport) proxyTransportFor(proxyURL *url.URL) *http.Transport 
 	t.proxyKey = key
 	t.proxyClient = tr
 	return tr
+}
+
+// CloseIdleConnections 关闭直连与当前代理 Transport 的空闲连接。
+func (t *routingTransport) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.direct != nil {
+		t.direct.CloseIdleConnections()
+	}
+	t.mu.Lock()
+	pc := t.proxyClient
+	t.mu.Unlock()
+	if pc != nil {
+		pc.CloseIdleConnections()
+	}
 }
