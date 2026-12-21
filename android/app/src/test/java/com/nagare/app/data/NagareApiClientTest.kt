@@ -517,12 +517,10 @@ class NagareApiClientTest {
         )
         val candidate = (candidateEvents[0] as SourcePluginEvent.Candidate).candidate
         val played = client.playSourceCandidate(
-            SourcePlayRequest(
-                candidate = candidate,
-                title = "葬送的芙莉莲",
-                episode = 1,
-                anilistId = 154587,
-            ),
+            candidate = candidate,
+            title = "葬送的芙莉莲",
+            episode = 1,
+            anilistId = 154587,
         )
         assertEquals("remote|c1", played.fileId)
         val playCandReq = server.takeRequest()
