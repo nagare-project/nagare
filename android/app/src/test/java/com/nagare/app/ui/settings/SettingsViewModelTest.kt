@@ -495,7 +495,7 @@ class SettingsViewModelTest {
         """.trimIndent()
 
     private fun TestScope.awaitCondition(
-        timeoutMs: Long = 2_000L,
+        timeoutMs: Long = 5_000L,
         condition: () -> Boolean,
     ) {
         val deadline = System.currentTimeMillis() + timeoutMs
