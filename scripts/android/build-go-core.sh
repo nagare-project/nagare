@@ -111,8 +111,8 @@ if [ -n "$PLUGIN_VERSION" ]; then
 		echo "error: scripts/release/source-plugin.lock missing sha256_source for Android build" >&2
 		exit 1
 	fi
-	src_asset="nagare-source-${PLUGIN_VERSION}.tar.gz"
-	src_url="${NAGARE_PLUGIN_ASSET_BASE:-https://github.com/nagare-project/Nagare_Source/releases/download/v${PLUGIN_VERSION}}/${src_asset}"
+	src_asset="nagare-source-src-${PLUGIN_VERSION}.tar.gz"
+	src_url="${NAGARE_PLUGIN_SOURCE_URL:-https://github.com/nagare-project/Nagare_Source/archive/refs/tags/v${PLUGIN_VERSION}.tar.gz}"
 	mkdir -p "$PLUGIN_CACHE"
 	src_file="$PLUGIN_CACHE/$src_asset"
 	if [ ! -f "$src_file" ] || [ "$(sha256_of "$src_file")" != "$want_src_sha" ]; then
