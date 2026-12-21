@@ -448,6 +448,41 @@ describe('磁力抽屉与列表（1:1 MagnetPanel）', () => {
     await unmount()
   })
 
+  it('慢源超过 1.5s 软等待窗口时立刻展示快源结果，剩余源到达后静默合并', async () => {
+    vi.useFakeTimers()
+    const emits: Parameters<typeof streamPluginMagnets>[2][] = []
+    const finishPlugin: (() => void)[] = []
+    vi.mocked(searchMagnets).mockResolvedValue({ query: media.title, sources: [], items: [] })
+    vi.mocked(streamPluginMagnets).mockImplementation(async (_q, _c, onEvent) => {
+      emits.push(onEvent)
+      await new Promise<void>((resolve) => {
+        finishPlugin.push(resolve)
+      })
+    })
+
+    const { container, unmount } = await mount(<MediaTorrentButton media={media} inline />)
+    await act(async () => {
+      emits[0]!({ event: 'item', item: release(1, 'AniBT快组', 1, { source: 'plugin:anibt' }) })
+    })
+    // 1.5s 之前仍保持统一骨架屏
+    expect(rows(container)).toHaveLength(0)
+
+    // 到达 1.5s 软等待上限：立刻展示快源结果并提示同步更多源
+    await act(async () => vi.advanceTimersByTime(1500))
+    expect(rows(container)).toHaveLength(1)
+    expect(container.textContent).toContain('同步更多源')
+
+    // 慢源随后到达并结束：静默合并，清除提示
+    await act(async () => {
+      emits[0]!({ event: 'item', item: release(2, 'Mikan慢组', 2, { source: 'plugin:mikan' }) })
+      emits[0]!({ event: 'done' })
+      finishPlugin[0]!()
+    })
+    expect(rows(container)).toHaveLength(2)
+    expect(container.textContent).not.toContain('同步更多源')
+    await unmount()
+  })
+
   it('本机规则失败但插件有结果时正常展示插件结果', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     vi.mocked(searchMagnets).mockRejectedValueOnce(new Error('本机规则超时'))

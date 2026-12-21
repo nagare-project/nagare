@@ -102,7 +102,7 @@ func TestLibmpvSpecGolden(t *testing.T) {
 					goldStr("demuxer-readahead-secs", "60"),
 					goldStr("demuxer-max-bytes", "256MiB"),
 					goldStr("cache-pause-initial", "yes"),
-					goldStr("cache-pause-wait", "5"),
+					goldStr("cache-pause-wait", "2"),
 					{Name: "glsl-shaders", Kind: mpv.OptionList, List: []string{"/s/a;b/1.glsl", "/s/c:d/2.glsl"}},
 					goldStr("vo", "libmpv"),
 					goldFlag("load-scripts", "no"),

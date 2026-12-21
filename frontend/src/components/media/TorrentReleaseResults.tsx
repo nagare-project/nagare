@@ -30,6 +30,7 @@ import { BATCH_SIZE, useBatchedRows } from './useBatchedRows'
 
 const UNGROUPED = '未分类'
 const COPIED_MS = 2000
+const SOFT_WAIT_MS = 1500
 const STAGGER_MS = 22
 const STAGGER_ROWS = 12
 const SKELETON_ROWS = 6
@@ -240,6 +241,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
   const [subFilter, setSubFilter] = useState<SubFilter>('all')
   const [fansub, setFansub] = useState<string | null>(null)
   const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null)
+  const [softWaitElapsed, setSoftWaitElapsed] = useState(false)
 
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const endRef = useRef<HTMLDivElement | null>(null)
@@ -248,6 +250,19 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
   useEffect(() => () => window.clearTimeout(copiedTimer.current), [])
 
   const rows = useMemo(() => toMagnetRows(items), [items])
+  const stillSearching = searching || pluginPending
+
+  // 软等待窗口：从搜索开始计 1.5 秒；1.5 秒内全部源回来则一次切入，超过 1.5 秒只要
+  // 已拿到快源结果（如 AniBT / Anime Garden）就立刻展示，慢源后续静默合并。
+  useEffect(() => {
+    if (!stillSearching) {
+      setSoftWaitElapsed(false)
+      return
+    }
+    setSoftWaitElapsed(false)
+    const timer = window.setTimeout(() => setSoftWaitElapsed(true), SOFT_WAIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [stillSearching])
 
   const unconfigured =
     !searching &&
@@ -258,7 +273,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     sources.sources.length === 0 &&
     outcomes.length === 0
 
-  const isInitialLoading = !unconfigured && (searching || pluginPending)
+  const isInitialLoading = !unconfigured && stillSearching && !(softWaitElapsed && rows.length > 0)
 
   const displayRows = isInitialLoading ? [] : rows
   const cells = useMemo(() => fansubCells(displayRows, subFilter, fansub), [displayRows, subFilter, fansub])
@@ -266,7 +281,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
 
   const { limit, more } = useBatchedRows(
     shown.length,
-    `${searching ? '1' : '0'}|${pluginPending ? '1' : '0'}|${subFilter}|${fansub ?? '\u0000'}|${rows.length}`,
+    `${subFilter}|${fansub ?? '\u0000'}`,
     bodyRef,
     endRef,
   )
@@ -460,7 +475,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
               {showCount ? (
                 <>
                   {' '}
-                  <b>{shown.length}</b> / {rows.length} 条
+                  <b>{shown.length}</b> / {rows.length} 条{stillSearching ? ' · 同步更多源…' : ''}
                 </>
               ) : null}
             </div>

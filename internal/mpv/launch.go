@@ -75,13 +75,13 @@ type LaunchOptions struct {
 //	--demuxer-max-bytes=256MiB  预读上限，别为 60 秒把 4K 片的内存吃穿
 //	--cache-pause-initial=yes   起播前先攒够 cache-pause-wait 秒再放，攒不够时
 //	                            mpv 自己显示「缓冲中」，而不是放两秒停一秒
-//	--cache-pause-wait=5        起播 / 断流恢复都以 5 秒内容为门槛
+//	--cache-pause-wait=2        起播 / 断流恢复都以 2 秒内容为门槛（弱网下拖动恢复更快）
 var streamCacheOptions = []Option{
 	stringOption("cache", "yes"),
 	stringOption("demuxer-readahead-secs", "60"),
 	stringOption("demuxer-max-bytes", "256MiB"),
 	stringOption("cache-pause-initial", "yes"),
-	stringOption("cache-pause-wait", "5"),
+	stringOption("cache-pause-wait", "2"),
 }
 
 // Launch 启动 mpv 进程并建立 IPC 连接。ctx 只约束启动阶段（等 socket 就绪），

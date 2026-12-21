@@ -30,12 +30,14 @@ import (
 // 读位置前后各档窗口的宽度（字节）。
 //
 // 当前读位置所在的单一片独享 Now，避免 anacrolix 在 Now 档内按稀有度/随机顺序把 seek
-// 目标片饿死在相邻分片后面；紧随其后的 Next 与 Readahead 按字节计，分片再大每档也至少占
-// minBandPieces 片。
+// 目标片饿死在相邻分片后面；紧随其后的 Next 保持很小（2MB），只覆盖紧邻的 1~几片，
+// 其余 58MB 交给 Readahead —— 因为 anacrolix 只有 Readahead 档按文件顺序请求，
+// 弱网下把 30MB 放进随机序的 Next 会让紧挨 seek 目标片的第 2、3 片被 20MB 后的随机片饿死。
+// 分片再大每档也至少占 minBandPieces 片。
 const (
 	highBeforeBytes = 2 << 20
-	nextBytes       = 30 << 20
-	readaheadBytes  = 30 << 20
+	nextBytes       = 2 << 20
+	readaheadBytes  = 58 << 20
 
 	// minBandPieces：每档至少比上一档多占这么多片。分片比档宽还大时，
 	// 按字节算出的终点可能落进上一档已占的分片里，这一档就会消失。
