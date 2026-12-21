@@ -146,14 +146,27 @@ func (w *windowBuilder) raiseBytes(lo, hi int64, prio torrent.PiecePriority) {
 
 // addReader 画一个 reader 的四档窗口。
 //
-// 只有当前读位置 pos 所在的【单一片】给 Now：anacrolix 在 Now 档内按稀有度加随机顺序排请求，
-// 把前后多片一起放进 Now 会让 seek 目标片被前面（更小下标）或随机片饿死。
+// 有上界的 reader（r.end > 0，即后台弹幕指纹 openHead）最高只给 Readahead：绝不和 mpv 的
+// 播放/seek 抢 Now 与 Next，慢网下拖进度条不会被 16MB 头部指纹拖死；Readahead 按文件顺序
+// 请求，带宽空闲时照样快速补齐头部。
+//
+// 播放 reader（r.end <= 0）只有当前读位置 pos 所在的【单一片】给 Now：anacrolix 在 Now 档内
+// 按稀有度加随机顺序排请求，把前后多片一起放进 Now 会让 seek 目标片被前面或随机片饿死。
 // 字幕回退（subtitleClusterBack）与 pos 之后的缓冲给 Next，更远段给 Readahead（顺序）。
 func (w *windowBuilder) addReader(r readerSpan) {
 	length := w.in.fileLength
 	limit := length
-	if r.end > 0 && r.end < limit {
+	isBackground := r.end > 0
+	if isBackground && r.end < limit {
 		limit = r.end
+	}
+	if isBackground {
+		if r.pos >= limit {
+			return
+		}
+		curPos := clampOffset(r.pos, limit)
+		w.raisePieces(w.in.pieceAt(curPos), w.in.pieceAt(limit-1)+1, torrent.PiecePriorityReadahead)
+		return
 	}
 	start := clampOffset(r.pos-subtitleClusterBack, length)
 	if start >= limit {

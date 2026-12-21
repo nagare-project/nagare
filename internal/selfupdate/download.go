@@ -17,6 +17,7 @@ import (
 	"time"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
+	"github.com/nagare-project/nagare/internal/netproxy"
 	"github.com/nagare-project/nagare/internal/minisign"
 )
 
@@ -36,10 +37,12 @@ const (
 
 // newHTTPClient 复制调用方的客户端并套上重定向策略，不改动传入的对象。
 func newHTTPClient(base *http.Client) *http.Client {
-	hc := &http.Client{}
+	var hc *http.Client
 	if base != nil {
 		cp := *base
 		hc = &cp
+	} else {
+		hc = &http.Client{Transport: netproxy.NewSanitizingTransport()}
 	}
 	// 客户端级 Timeout 会把 120MB 的下载一刀切死（它算的是整个请求的墙钟时间），
 	// 所以清掉，超时改由每一步各自的 ctx 承担。

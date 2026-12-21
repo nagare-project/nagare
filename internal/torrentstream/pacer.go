@@ -32,14 +32,14 @@ import (
 )
 
 const (
-	// requestQueueTime：每个 peer 手上最多挂着它这么久送得完的请求。与 libtorrent 的
-	// request_queue_time 默认值相同；比任何正常的往返时延都大得多，所以不会因为排得少
-	// 而拖慢快 peer 的吞吐。
-	requestQueueTime = 3 * time.Second
+	// requestQueueTime：每个 peer 手上最多挂着它这么久送得完的请求。收紧到 1.5 秒：
+	// 既远大于正常往返时延（不拖慢快 peer 吞吐），又把国内网络 QoS 突降时卡住 seek
+	// 目标片的旧批次等待时长压低一半。
+	requestQueueTime = 1500 * time.Millisecond
 
-	// minPacedRequests：再慢的 peer 也至少给这么多块，免得刚连上、还没测出速度的 peer 被
-	// 卡成一次一块。
-	minPacedRequests = 8
+	// minPacedRequests：再慢的 peer 也至少给这么多块（64KB），免得刚连上、还没测出速度的
+	// peer 被卡成一次一块，同时不让慢 peer 占着过多块拖慢 seek。
+	minPacedRequests = 4
 
 	// paceChunkBytes 是一个请求块的大小（anacrolix 默认的 chunk size）。
 	paceChunkBytes = 16 << 10

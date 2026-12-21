@@ -30,6 +30,7 @@ import (
 	"github.com/nagare-project/nagare/internal/httpserver"
 	"github.com/nagare-project/nagare/internal/logfile"
 	"github.com/nagare-project/nagare/internal/mpv"
+	"github.com/nagare-project/nagare/internal/netproxy"
 	"github.com/nagare-project/nagare/internal/player"
 	"github.com/nagare-project/nagare/internal/rules"
 	"github.com/nagare-project/nagare/internal/rulesync"
@@ -434,7 +435,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	}
 
 	// 磁力源规则：零内置，规则目录空就是空；来源由用户在设置里指定（A3 / 红线 1）。
-	sourceClient := &http.Client{Timeout: 20 * time.Second}
+	sourceClient := &http.Client{Timeout: 20 * time.Second, Transport: netproxy.NewSanitizingTransport()}
 	ruleSources := sources.NewSourcesService(st,
 		&rules.Fetcher{Client: sourceClient, UserAgent: "nagare/" + version},
 		&rulesync.Syncer{Client: sourceClient, UserAgent: "nagare/" + version},

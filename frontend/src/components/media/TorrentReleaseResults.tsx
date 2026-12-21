@@ -248,8 +248,6 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
   useEffect(() => () => window.clearTimeout(copiedTimer.current), [])
 
   const rows = useMemo(() => toMagnetRows(items), [items])
-  const cells = useMemo(() => fansubCells(rows, subFilter, fansub), [rows, subFilter, fansub])
-  const shown = useMemo(() => visibleRows(rows, subFilter, fansub), [rows, subFilter, fansub])
 
   const unconfigured =
     !searching &&
@@ -260,8 +258,11 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     sources.sources.length === 0 &&
     outcomes.length === 0
 
-  const isInitialLoading =
-    !searchError && !unconfigured && (searching || (pluginPending && rows.length === 0))
+  const isInitialLoading = !unconfigured && (searching || pluginPending)
+
+  const displayRows = isInitialLoading ? [] : rows
+  const cells = useMemo(() => fansubCells(displayRows, subFilter, fansub), [displayRows, subFilter, fansub])
+  const shown = useMemo(() => visibleRows(displayRows, subFilter, fansub), [displayRows, subFilter, fansub])
 
   const { limit, more } = useBatchedRows(
     shown.length,
@@ -324,7 +325,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     sourceNames.get(row.sourceId) ??
     (row.item.provider?.trim() || row.sourceId)
 
-  // 只在整轮搜索失败或 0 条时流中断才报整块错误；单源超时（如 ACG.RIP）而其余源有结果时静默容忍。
+  // 只在整轮搜索结束且 0 条时才报整块错误；单边或单源失败而其余源有结果时静默容忍。
   const allOutcomesFailed =
     !searching &&
     !pluginPending &&
@@ -332,13 +333,15 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     outcomes.length > 0 &&
     outcomes.every((o) => o.state === 'failed' || o.state === 'dead')
 
-  const fullFailure = searchError
-    ? { message: searchError, retry: onRetrySearch ?? onRetryPlugin }
-    : rows.length === 0 && pluginError !== null
-      ? { message: pluginError, retry: onRetryPlugin }
-      : allOutcomesFailed
-        ? { message: '搜索失败，请稍后重试', retry: onRetrySearch ?? onRetryPlugin }
-        : null
+  const fullFailure = isInitialLoading
+    ? null
+    : rows.length === 0 && searchError
+      ? { message: searchError, retry: onRetrySearch ?? onRetryPlugin }
+      : rows.length === 0 && pluginError !== null
+        ? { message: pluginError, retry: onRetryPlugin }
+        : allOutcomesFailed
+          ? { message: '搜索失败，请稍后重试', retry: onRetrySearch ?? onRetryPlugin }
+          : null
 
   const filtered = subFilter !== 'all' || fansub !== null
   const showCount = !isInitialLoading && fullFailure === null && !unconfigured
@@ -457,7 +460,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
               {showCount ? (
                 <>
                   {' '}
-                  <b>{shown.length}</b> / {rows.length} 条{pluginPending ? ' · 搜索中…' : ''}
+                  <b>{shown.length}</b> / {rows.length} 条
                 </>
               ) : null}
             </div>

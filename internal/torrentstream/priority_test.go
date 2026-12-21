@@ -277,21 +277,39 @@ func TestComputeWindowBoundedReaderStopsAtItsEnd(t *testing.T) {
 		t.Run(fmt.Sprintf("%dKB 分片", pieceLen>>10), func(t *testing.T) {
 			in := fileInput(pieceLen, 0, 1400<<20)
 			headLast := in.pieceAt(startupHeadBytes - 1)
-			for _, pos := range []int64{0, 6 << 20, startupHeadBytes - 1, startupHeadBytes} {
+			for _, pos := range []int64{0, 6 << 20, startupHeadBytes - 1} {
 				in.readers = []readerSpan{{pos: pos, end: startupHeadBytes}}
 				got := computeWindow(in)
 				require.NotEmpty(t, got)
-				var nowCount int
 				for idx, prio := range got {
 					assert.LessOrEqual(t, idx, headLast, "读位置 %d：第 %d 片在 16MB 之外", pos, idx)
-					if prio == torrent.PiecePriorityNow {
-						nowCount++
-					}
+					assert.Equal(t, torrent.PiecePriorityReadahead, prio,
+						"后台有上界 reader 只应使用 Readahead，不与播放/seek 抢 Now/Next")
 				}
-				assert.Equal(t, 1, nowCount, "有上界 reader 的 Now 也应只占单一片")
 			}
+			in.readers = []readerSpan{{pos: startupHeadBytes, end: startupHeadBytes}}
+			assert.Empty(t, computeWindow(in), "读到上界之后不应再抬高任何分片")
 		})
 	}
+}
+
+func TestComputeWindowSeekNowBeatsBackgroundHashReader(t *testing.T) {
+	in := fileInput(512<<10, 0, 400<<20)
+	seekPos := int64(200 << 20)
+	in.readers = []readerSpan{
+		{pos: 8 << 20, end: startupHeadBytes},
+		{pos: seekPos},
+	}
+	got := computeWindow(in)
+	assert.Equal(t, torrent.PiecePriorityNow, got[in.pieceAt(seekPos)], "seek 目标片应独享 Now")
+	assert.Equal(t, torrent.PiecePriorityReadahead, got[in.pieceAt(8<<20)], "后台弹幕指纹只用 Readahead")
+	nowCount := 0
+	for _, prio := range got {
+		if prio == torrent.PiecePriorityNow {
+			nowCount++
+		}
+	}
+	assert.Equal(t, 1, nowCount, "全窗口只有 seek 目标片为 Now")
 }
 
 // 抬高的分片总量必须装得进 anacrolix 的未校验预算：预算按档位从高到低累计，装不下的
