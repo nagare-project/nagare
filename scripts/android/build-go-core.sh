@@ -103,6 +103,7 @@ for abi in "${ABIS[@]}"; do
 			GOARM="$goarm" \
 			CC="$cc_path" \
 			CXX="$cxx_path" \
+			CGO_LDFLAGS="-static-libstdc++" \
 			go build -buildmode=c-shared -trimpath -ldflags "-s -w -checklinkname=0" -o "$out_so" ./internal/mobile/cshared
 	else
 		CGO_ENABLED=1 \
@@ -110,11 +111,24 @@ for abi in "${ABIS[@]}"; do
 			GOARCH="$goarch" \
 			CC="$cc_path" \
 			CXX="$cxx_path" \
+			CGO_LDFLAGS="-static-libstdc++" \
 			go build -buildmode=c-shared -trimpath -ldflags "-s -w -checklinkname=0" -o "$out_so" ./internal/mobile/cshared
 	fi
 
 	# Keep jniLibs clean so AGP only packages .so binaries.
 	rm -f "$out_dir/libnagarecore.h"
+
+	# Fallback: if libnagarecore.so still dynamically requires libc++_shared.so, bundle it alongside.
+	if [ -x "$TOOLCHAIN_BIN/llvm-readelf" ] && "$TOOLCHAIN_BIN/llvm-readelf" -d "$out_so" | grep -q "libc++_shared.so"; then
+		stl_so="$("$cxx_path" -print-file-name=libc++_shared.so)"
+		if [ -f "$stl_so" ]; then
+			echo "==> Bundling $stl_so into $out_dir/"
+			cp "$stl_so" "$out_dir/libc++_shared.so"
+		else
+			echo "error: $out_so requires libc++_shared.so but could not locate it via $cxx_path" >&2
+			exit 1
+		fi
+	fi
 done
 
 echo "Done: built libnagarecore.so for ${ABIS[*]}"
