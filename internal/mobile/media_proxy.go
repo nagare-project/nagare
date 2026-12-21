@@ -146,7 +146,15 @@ func (c *Core) streamClient(stream activeStream, ownLoopback bool) *http.Client 
 			if len(via) >= maxStreamRedirects {
 				return errors.New("too many redirects")
 			}
-			return validateRemoteStreamURL(req.URL)
+			if err := validateRemoteStreamURL(req.URL); err != nil {
+				return err
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				for key := range stream.headers {
+					req.Header.Del(key)
+				}
+			}
+			return nil
 		},
 	}
 }

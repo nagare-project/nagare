@@ -37,8 +37,12 @@ import com.nagare.app.ui.discover.DiscoverScreen
 import com.nagare.app.ui.library.LibraryScreen
 import com.nagare.app.ui.profile.ProfileScreen
 import com.nagare.app.ui.schedule.ScheduleScreen
+import com.nagare.app.ui.search.SearchScreen
+import com.nagare.app.ui.settings.SettingsScreen
+import com.nagare.app.ui.sources.SourcesExtensionsScreen
 import com.nagare.app.ui.theme.NagareColor
 import com.nagare.app.ui.theme.NagareTextStyles
+import com.nagare.app.ui.torrents.TorrentsScreen
 
 enum class NagareTab(
     val route: String,
@@ -47,13 +51,44 @@ enum class NagareTab(
 ) {
     DISCOVER("discover", "发现", Icons.Rounded.Explore),
     LIBRARY("library", "媒体库", Icons.Rounded.VideoLibrary),
-    SCHEDULE("schedule", "放送", Icons.Rounded.CalendarMonth),
+    EXPLORE("explore", "探索", Icons.Rounded.CalendarMonth),
     PROFILE("profile", "我的", Icons.Rounded.Person),
 }
 
 object NagareRoutes {
+    const val EXPLORE = "explore?mode={mode}&season={season}&year={year}&hue={hue}&genre={genre}"
+    const val SEARCH = "search?q={q}&mode={mode}"
+    const val TORRENTS = "torrents"
+    const val SETTINGS = "settings"
+    const val SOURCES = "sources"
     const val DETAIL = "detail/{anilistId}?clusterKey={clusterKey}"
     const val PLAYER = "player/{fileId}?title={title}&episode={episode}&startPosSec={startPosSec}"
+
+    fun explore(
+        mode: String = "",
+        season: String = "",
+        year: Int = 0,
+        hue: String = "",
+        genre: String = "",
+    ): String = buildString {
+        append("explore?mode=").append(Uri.encode(mode))
+        append("&season=").append(Uri.encode(season))
+        append("&year=").append(year)
+        append("&hue=").append(Uri.encode(hue))
+        append("&genre=").append(Uri.encode(genre))
+    }
+
+    fun search(q: String = "", mode: String = "catalog"): String {
+        val encodedQuery = Uri.encode(q)
+        val encodedMode = Uri.encode(mode)
+        return "search?q=$encodedQuery&mode=$encodedMode"
+    }
+
+    fun torrents(): String = TORRENTS
+
+    fun settings(): String = SETTINGS
+
+    fun sources(): String = SOURCES
 
     fun detail(anilistId: Int, clusterKey: String = ""): String {
         val encodedCluster = Uri.encode(clusterKey)
@@ -81,7 +116,7 @@ fun NagareNavHost(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val isTopLevelTab = NagareTab.entries.any { tab ->
-        currentDestination?.hierarchy?.any { it.route == tab.route } == true
+        currentDestination?.hierarchy?.any { it.route?.substringBefore("?") == tab.route } == true
     }
 
     val navigateToTab: (NagareTab) -> Unit = { tab ->
@@ -92,6 +127,34 @@ fun NagareNavHost(
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    @Suppress("UNUSED_VARIABLE")
+    val openExplore: (String, String, Int, String, String) -> Unit = { mode, season, year, hue, genre ->
+        navController.navigate(NagareRoutes.explore(mode, season, year, hue, genre)) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+        }
+    }
+
+    @Suppress("UNUSED_VARIABLE")
+    val openSearch: (String, String) -> Unit = { query, mode ->
+        navController.navigate(NagareRoutes.search(query, mode))
+    }
+
+    val openTorrents: () -> Unit = {
+        navController.navigate(NagareRoutes.torrents())
+    }
+
+    @Suppress("UNUSED_VARIABLE")
+    val openSettings: () -> Unit = {
+        navController.navigate(NagareRoutes.settings())
+    }
+
+    val openSources: () -> Unit = {
+        navController.navigate(NagareRoutes.sources())
     }
 
     val openDetail: (Int, String) -> Unit = { anilistId, clusterKey ->
@@ -115,7 +178,7 @@ fun NagareNavHost(
                     ) {
                         NagareTab.entries.forEach { tab ->
                             val selected = currentDestination?.hierarchy?.any {
-                                it.route == tab.route
+                                it.route?.substringBefore("?") == tab.route
                             } == true
                             NavigationBarItem(
                                 selected = selected,
@@ -159,7 +222,7 @@ fun NagareNavHost(
                     DiscoverScreen(
                         apiClient = apiClient,
                         onOpenDetail = { anilistId -> openDetail(anilistId, "") },
-                        onOpenSchedule = { navigateToTab(NagareTab.SCHEDULE) },
+                        onOpenSchedule = { navigateToTab(NagareTab.EXPLORE) },
                         onOpenLibrary = { navigateToTab(NagareTab.LIBRARY) },
                         onOpenProfile = { navigateToTab(NagareTab.PROFILE) },
                     )
@@ -173,7 +236,42 @@ fun NagareNavHost(
                     )
                 }
 
-                composable(NagareTab.SCHEDULE.route) {
+                composable(
+                    route = NagareRoutes.EXPLORE,
+                    arguments = listOf(
+                        navArgument("mode") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("season") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("year") {
+                            type = NavType.IntType
+                            defaultValue = 0
+                        },
+                        navArgument("hue") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("genre") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                    ),
+                ) { backStackEntry ->
+                    // Extract optional explore parameters for upcoming ExploreScreen channels.
+                    @Suppress("UNUSED_VARIABLE")
+                    val mode = backStackEntry.arguments?.getString("mode").orEmpty()
+                    @Suppress("UNUSED_VARIABLE")
+                    val season = backStackEntry.arguments?.getString("season").orEmpty()
+                    @Suppress("UNUSED_VARIABLE")
+                    val year = backStackEntry.arguments?.getInt("year") ?: 0
+                    @Suppress("UNUSED_VARIABLE")
+                    val hue = backStackEntry.arguments?.getString("hue").orEmpty()
+                    @Suppress("UNUSED_VARIABLE")
+                    val genre = backStackEntry.arguments?.getString("genre").orEmpty()
                     ScheduleScreen(
                         apiClient = apiClient,
                         onOpenDetail = { anilistId -> openDetail(anilistId, "") },
@@ -185,6 +283,55 @@ fun NagareNavHost(
                         apiClient = apiClient,
                         onOpenDetail = { anilistId -> openDetail(anilistId, "") },
                         onOpenLibrary = { navigateToTab(NagareTab.LIBRARY) },
+                    )
+                }
+
+                composable(
+                    route = NagareRoutes.SEARCH,
+                    arguments = listOf(
+                        navArgument("q") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("mode") {
+                            type = NavType.StringType
+                            defaultValue = "catalog"
+                        },
+                    ),
+                ) { backStackEntry ->
+                    val query = backStackEntry.arguments?.getString("q").orEmpty()
+                    val mode = backStackEntry.arguments?.getString("mode").orEmpty().ifBlank { "catalog" }
+                    SearchScreen(
+                        apiClient = apiClient,
+                        initialQuery = query,
+                        initialMode = mode,
+                        onBack = { navController.popBackStack() },
+                        onOpenDetail = { anilistId -> openDetail(anilistId, "") },
+                        onOpenTorrents = openTorrents,
+                    )
+                }
+
+                composable(NagareRoutes.TORRENTS) {
+                    TorrentsScreen(
+                        apiClient = apiClient,
+                        onBack = { navController.popBackStack() },
+                        onPlayFile = { fileId, title, ep, posSec -> openPlayer(fileId, title, ep, posSec) },
+                    )
+                }
+
+                composable(NagareRoutes.SETTINGS) {
+                    SettingsScreen(
+                        apiClient = apiClient,
+                        onBack = { navController.popBackStack() },
+                        onOpenSources = openSources,
+                        onOpenTorrents = openTorrents,
+                    )
+                }
+
+                composable(NagareRoutes.SOURCES) {
+                    SourcesExtensionsScreen(
+                        apiClient = apiClient,
+                        onBack = { navController.popBackStack() },
                     )
                 }
 

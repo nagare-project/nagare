@@ -3,6 +3,7 @@ package com.nagare.app.data
 import java.io.File
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -232,5 +233,161 @@ class ApiGoldenContractTest {
         assertFalse(errEnv.success)
         assertNull(errEnv.data)
         assertEquals("找不到该库目录", errEnv.error?.message)
+    }
+
+    @Test
+    fun episodesOffsetAndTopYearsGoldensMatchContract() {
+        val epEnv = decodeStrict("catalog-episodes.json", ListSerializer(EpisodeMetadata.serializer()))
+        assertTrue(epEnv.success)
+        val episodes = requireNotNull(epEnv.data)
+        assertEquals(2, episodes.size)
+        assertEquals(1, episodes[0].episode)
+        assertEquals("The Journey's End", episodes[0].title)
+        assertEquals(24, episodes[0].duration)
+        assertNull(episodes[1].image)
+
+        val knownEnv = decodeStrict("catalog-episode-offset-known.json", EpisodeOffsetResponse.serializer())
+        assertTrue(knownEnv.data?.known == true)
+        assertEquals(28, knownEnv.data?.offset)
+        assertEquals(listOf(12), knownEnv.data?.ruleOffsets)
+
+        val unknownEnv = decodeStrict("catalog-episode-offset-unknown.json", EpisodeOffsetResponse.serializer())
+        assertFalse(unknownEnv.data?.known ?: true)
+        assertEquals(0, unknownEnv.data?.offset)
+
+        val yearsEnv = decodeStrict("catalog-top-years.json", TopYearsResponse.serializer())
+        assertEquals(2, yearsEnv.data?.years?.size)
+        assertEquals(2026, yearsEnv.data?.years?.first()?.year)
+        assertEquals(120, yearsEnv.data?.years?.first()?.count)
+    }
+
+    @Test
+    fun associationAndFsBrowseGoldensMatchContract() {
+        val manualEnv = decodeStrict("library-association-manual.json", AssociationResponse.serializer())
+        assertEquals("manual", manualEnv.data?.association?.mode)
+        assertEquals(130003, manualEnv.data?.association?.anilistId)
+
+        val autoEnv = decodeStrict("library-association-auto.json", AssociationResponse.serializer())
+        assertTrue(autoEnv.success)
+        assertNull(autoEnv.data?.association)
+
+        val dismissEnv = decodeStrict("library-association-dismiss-synced.json", AssociationResponse.serializer())
+        assertEquals(154587, dismissEnv.data?.association?.anilistId)
+        assertEquals(1, dismissEnv.data?.association?.syncedElsewhere?.size)
+        assertEquals(listOf(1, 2), dismissEnv.data?.association?.syncedElsewhere?.first()?.episodes)
+
+        val dirsEnv = decodeStrict("fs-dirs.json", DirListingResponse.serializer())
+        assertEquals("/media/anime", dirsEnv.data?.path)
+        assertEquals(2, dirsEnv.data?.dirs?.size)
+        assertFalse(dirsEnv.data?.truncated ?: true)
+
+        val deleteEnv = decodeStrict("lists-delete.json", DeleteListEntryResponse.serializer())
+        assertTrue(deleteEnv.data?.deleted == true)
+    }
+
+    @Test
+    fun playerStatusConfigAndSyncRetryGoldensMatchContract() {
+        val playEnv = decodeStrict("play.json", PlayResponse.serializer())
+        assertEquals("pb-0001", playEnv.data?.playbackId)
+        assertEquals("unmatched", playEnv.data?.danmaku?.state)
+
+        val playingEnv = decodeStrict("player-status-playing.json", PlayerStatusResponse.serializer())
+        assertTrue(playingEnv.data?.playing == true)
+        assertEquals(1834, playingEnv.data?.danmaku?.count)
+
+        val failedEnv = decodeStrict("player-status-paused-with-failures.json", PlayerStatusResponse.serializer())
+        assertTrue(failedEnv.data?.paused == true)
+        assertEquals("pb-0001", failedEnv.data?.playbackFailure?.playbackId)
+        assertEquals(2, failedEnv.data?.sync?.pending)
+
+        val retryEnv = decodeStrict("player-sync-retry.json", SyncRetryResponse.serializer())
+        assertEquals(1, retryEnv.data?.synced)
+        assertEquals(1, retryEnv.data?.remaining)
+        assertNotNull(retryEnv.data?.reason)
+
+        val cfgEnv = decodeStrict("player-config-apply-error.json", PlayerConfigResponse.serializer())
+        assertEquals("off", cfgEnv.data?.anime4k)
+        assertTrue(cfgEnv.data?.applied == true)
+        assertNotNull(cfgEnv.data?.applyError)
+    }
+
+    @Test
+    fun desktopSettingsAndTorrentGoldensMatchContract() {
+        val settingsEnv = decodeStrict("desktop-settings.json", SettingsResponse.serializer())
+        val torrent = requireNotNull(settingsEnv.data?.torrent)
+        assertTrue(torrent.enabled)
+        assertEquals(47850, torrent.listenPort)
+        assertEquals(16, torrent.defaultTrackers.size)
+
+        val windowEnv = decodeStrict("settings-desktop-window.json", SettingsResponse.serializer())
+        assertEquals(true, windowEnv.data?.desktop?.window)
+        assertEquals(true, windowEnv.data?.mpv?.embedded)
+
+        val fallbackEnv = decodeStrict("settings-desktop-fallback.json", SettingsResponse.serializer())
+        assertNotNull(fallbackEnv.data?.desktop?.fallback)
+
+        val cfgEnv = decodeStrict("desktop-torrent-config.json", TorrentSettings.serializer())
+        assertTrue(cfgEnv.data?.seeding == true)
+        assertEquals(listOf("udp://tracker.example.test:6969/announce"), cfgEnv.data?.trackers)
+
+        val selectEnv = decodeStrict("desktop-torrent-play-select.json", TorrentPlayResponse.serializer())
+        assertTrue(selectEnv.data?.needSelection == true)
+        assertEquals(2, selectEnv.data?.files?.size)
+        assertNull(selectEnv.data?.files?.get(1)?.episode)
+
+        val startedEnv = decodeStrict("desktop-torrent-play-started.json", TorrentPlayResponse.serializer())
+        assertFalse(startedEnv.data?.needSelection ?: true)
+        assertEquals("pb-0002", startedEnv.data?.playbackId)
+        assertEquals("loading", startedEnv.data?.danmaku?.state)
+
+        val activeStatusEnv = decodeStrict("desktop-torrent-status-active.json", TorrentStatusResponse.serializer())
+        assertTrue(activeStatusEnv.data?.active == true)
+        assertEquals("buffering", activeStatusEnv.data?.phase)
+        assertEquals(12, activeStatusEnv.data?.peers)
+        assertNotNull(activeStatusEnv.data?.error)
+
+        val idleStatusEnv = decodeStrict("desktop-torrent-status-idle.json", TorrentStatusResponse.serializer())
+        assertFalse(idleStatusEnv.data?.active ?: true)
+        assertEquals("idle", idleStatusEnv.data?.phase)
+
+        val unavailableEnv = decodeStrict("desktop-torrent-unavailable.json", String.serializer())
+        assertFalse(unavailableEnv.success)
+        assertNotNull(unavailableEnv.error?.message)
+    }
+
+    @Test
+    fun downloadsSourcesAndSourcePluginGoldensMatchContract() {
+        val downloadsEnv = decodeStrict("desktop-downloads.json", DownloadsResponse.serializer())
+        val downloads = requireNotNull(downloadsEnv.data)
+        assertEquals("/home/you/Downloads/nagare", downloads.dir)
+        assertEquals(3, downloads.downloads.size)
+        assertEquals("downloading", downloads.downloads[0].state)
+        assertEquals("done", downloads.downloads[1].state)
+        assertEquals(1, downloads.downloads[1].paths.size)
+        assertEquals("failed", downloads.downloads[2].state)
+
+        val sourcesEnv = decodeStrict("desktop-sources.json", SourcesResponse.serializer())
+        assertEquals(1, sourcesEnv.data?.sources?.size)
+        assertEquals("fake", sourcesEnv.data?.sources?.first()?.id)
+        assertEquals(1, sourcesEnv.data?.rules?.loaded)
+
+        val sourcesEmptyEnv = decodeStrict("desktop-sources-empty.json", SourcesResponse.serializer())
+        assertTrue(sourcesEmptyEnv.data?.sources?.isEmpty() == true)
+
+        val pluginDisabledEnv = decodeStrict("desktop-source-plugin.json", SourcePluginResponse.serializer())
+        assertEquals("disabled", pluginDisabledEnv.data?.status?.phase)
+
+        val pluginReadyEnv = decodeStrict("desktop-source-plugin-ready.json", SourcePluginResponse.serializer())
+        assertEquals("ready", pluginReadyEnv.data?.status?.phase)
+        assertEquals("org.example.source", pluginReadyEnv.data?.status?.manifest?.id)
+        assertEquals(1, pluginReadyEnv.data?.sources?.size)
+        assertTrue(pluginReadyEnv.data?.bundled?.active == true)
+
+        val pluginFailedEnv = decodeStrict("desktop-source-plugin-failed.json", SourcePluginResponse.serializer())
+        assertEquals("failed", pluginFailedEnv.data?.status?.phase)
+        assertNotNull(pluginFailedEnv.data?.status?.error)
+
+        val pluginErrEnv = decodeStrict("desktop-source-plugin-sources-error.json", SourcePluginResponse.serializer())
+        assertNotNull(pluginErrEnv.data?.sourcesError)
     }
 }
