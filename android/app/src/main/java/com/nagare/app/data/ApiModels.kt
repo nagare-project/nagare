@@ -765,7 +765,7 @@ data class DanmakuStatus(
 data class PlayResponse(
     val fileId: String,
     val title: String,
-    val danmaku: DanmakuStatus,
+    val danmaku: DanmakuStatus = DanmakuStatus(state = "none"),
     val playbackId: String? = null,
 )
 

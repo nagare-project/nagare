@@ -513,7 +513,7 @@ class NagareApiClientTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"success":true,"data":{"fileId":"remote|c1","title":"葬送的芙莉莲"}}"""),
+                .setBody("""{"success":true,"data":{"fileId":"remote|c1","title":"葬送的芙莉莲","danmaku":{"state":"none"}}}"""),
         )
         val candidate = (candidateEvents[0] as SourcePluginEvent.Candidate).candidate
         val played = client.playSourceCandidate(

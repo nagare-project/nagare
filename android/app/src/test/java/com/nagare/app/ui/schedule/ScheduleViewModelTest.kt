@@ -215,7 +215,7 @@ class ScheduleViewModelTest {
         }
         vm.loadSchedule()
         runCurrent()
-        awaitCondition { !vm.uiState.value.loading }
+        awaitCondition { vm.uiState.value.days.isNotEmpty() && vm.uiState.value.days[0].items.isEmpty() }
 
         assertNull(vm.uiState.value.error)
         assertEquals(0, vm.uiState.value.days[0].items.size)

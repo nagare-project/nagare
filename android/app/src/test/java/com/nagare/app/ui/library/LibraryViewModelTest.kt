@@ -392,6 +392,7 @@ class LibraryViewModelTest {
             runCurrent()
             awaitCondition {
                 retryCalls.get() == 1 &&
+                    statusCalls.get() >= 2 &&
                     !vm.uiState.value.retryingSync &&
                     vm.uiState.value.syncFailure == null &&
                     vm.uiState.value.toastMessage != null

@@ -252,6 +252,7 @@ class SettingsViewModelTest {
     fun clearCoverCacheAndTorrentCacheUpdateByteCounts() = runTest(testDispatcher) {
         val coverBytes = AtomicInteger(8_388_608)
         val coverCount = AtomicInteger(24)
+        val torrentCacheBytes = AtomicInteger(2_097_152)
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -263,6 +264,7 @@ class SettingsViewModelTest {
                             loggedIn = false,
                             coverBytes = coverBytes.get().toLong(),
                             coverCount = coverCount.get(),
+                            torrentCacheBytes = torrentCacheBytes.get().toLong(),
                         ),
                     )
                     path == "/api/library" -> jsonResponse(libraryPayload(foldersJson = "[]"))
@@ -274,6 +276,7 @@ class SettingsViewModelTest {
                         jsonResponse("""{"success":true,"data":{"bytes":0,"count":0,"maxBytes":104857600,"skipped":0}}""")
                     }
                     path == "/api/torrent/cache/clear" && method == "POST" -> {
+                        torrentCacheBytes.set(0)
                         jsonResponse("""{"success":true,"data":{"cacheBytes":0}}""")
                     }
                     else -> MockResponse().setResponseCode(404)
@@ -416,6 +419,7 @@ class SettingsViewModelTest {
         loggedIn: Boolean,
         coverBytes: Long = 4_194_304L,
         coverCount: Int = 12,
+        torrentCacheBytes: Long = 2_097_152L,
     ): String =
         """
         {
@@ -443,7 +447,7 @@ class SettingsViewModelTest {
               "portForwarding": false,
               "listenPort": 0,
               "cacheDir": "/data/cache/torrent",
-              "cacheBytes": 2097152,
+              "cacheBytes": $torrentCacheBytes,
               "downloadDir": "/storage/emulated/0/Download/nagare",
               "downloadDirIsDefault": true,
               "restartRequired": false,
