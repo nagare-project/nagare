@@ -542,7 +542,6 @@ private fun MagnetReleaseCard(
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 NagareStatusBadge(text = row.sourceLabel, tone = BadgeTone.TEAL)
                 if (row.fansub.isNotBlank()) {

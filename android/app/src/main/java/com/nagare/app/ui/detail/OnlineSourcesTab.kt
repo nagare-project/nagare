@@ -127,7 +127,6 @@ fun OnlineSourcesTab(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             NagareStatusBadge(
                 text = "自动匹配来源",
@@ -670,7 +669,6 @@ private fun OnlineCandidateRow(
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 NagareStatusBadge(
                     text = if (isTorrent) "BT 候选" else "在线直连",

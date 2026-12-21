@@ -363,7 +363,6 @@ fun DetailScreen(
                                             FlowRow(
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 verticalArrangement = Arrangement.spacedBy(4.dp),
-                                                itemVerticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 if (scoreStr != null) {
                                                     Text(
@@ -978,7 +977,6 @@ private fun HeroActionRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
-        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         if (anilistId == 0) {
             // Pure local unassociated work: primary solid button is "认作品" when available
