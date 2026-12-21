@@ -9,6 +9,7 @@ import com.nagare.app.data.DiscoverScheduleSlot
 import com.nagare.app.data.HueGroup
 import com.nagare.app.data.NagareApiClient
 import com.nagare.app.ui.components.Formatters
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -24,6 +25,7 @@ data class DiscoverUiState(
     val response: DiscoverResponse? = null,
     val heroItems: List<DiscoverMediaCard> = emptyList(),
     val todaySlots: List<DiscoverScheduleSlot> = emptyList(),
+    val todayWeekdayLabel: String = DiscoverViewModel.currentWeekdayLabel(),
     val seasonalTop: List<DiscoverMediaCard> = emptyList(),
     val hueGroups: List<HueGroup> = emptyList(),
     val selectedHueIndex: Int = 0,
@@ -35,6 +37,7 @@ data class DiscoverUiState(
     val watchlistIds: Set<Int> = emptySet(),
     val libraryEmpty: Boolean = false,
     val emptyBannerDismissed: Boolean = false,
+    val hasActiveTorrent: Boolean = false,
     val toastMessage: String? = null,
 )
 
@@ -64,15 +67,21 @@ class DiscoverViewModel(
                 )
 
                 _uiState.update { state ->
+                    val defaultHueIdx = if (state.response == null && hueGroups.isNotEmpty()) {
+                        hueGroups.indices.maxByOrNull { hueGroups[it].items.size } ?: 0
+                    } else {
+                        state.selectedHueIndex.coerceIn(0, (hueGroups.size - 1).coerceAtLeast(0))
+                    }
                     state.copy(
                         loading = false,
                         error = null,
                         response = discover,
                         heroItems = hero,
                         todaySlots = todaySlots,
+                        todayWeekdayLabel = currentWeekdayLabel(),
                         seasonalTop = seasonalItems.take(12),
                         hueGroups = hueGroups,
-                        selectedHueIndex = state.selectedHueIndex.coerceIn(0, (hueGroups.size - 1).coerceAtLeast(0)),
+                        selectedHueIndex = defaultHueIdx,
                         trending = discover.trending.items.take(10),
                         gems = discover.gems.items,
                         yearly = discover.yearly.items.take(10),
@@ -80,7 +89,7 @@ class DiscoverViewModel(
                     )
                 }
 
-                // Best-effort secondary calls for watchlist badges & empty-library prompt
+                // Best-effort secondary calls for watchlist badges, empty-library prompt, and torrent indicator
                 launch {
                     runCatching { apiClient.getLists() }.onSuccess { lists ->
                         if (lists.loggedIn) {
@@ -95,6 +104,20 @@ class DiscoverViewModel(
                         _uiState.update { s ->
                             s.copy(libraryEmpty = lib.folders.isEmpty() && lib.clusters.isEmpty())
                         }
+                    }
+                }
+                launch {
+                    // Silently ignore errors (e.g. 503 when torrent engine is disabled/unavailable)
+                    val activeStreaming = runCatching { apiClient.getTorrentStatus().active }
+                        .getOrDefault(false)
+                    val activeDownloads = runCatching {
+                        apiClient.getDownloads().downloads.any { task ->
+                            task.completedAt == null &&
+                                task.state !in INACTIVE_DOWNLOAD_STATES
+                        }
+                    }.getOrDefault(false)
+                    _uiState.update { s ->
+                        s.copy(hasActiveTorrent = activeStreaming || activeDownloads)
                     }
                 }
             } catch (err: Exception) {
@@ -177,12 +200,41 @@ class DiscoverViewModel(
     }
 
     companion object {
+        private val INACTIVE_DOWNLOAD_STATES = setOf("completed", "done", "error", "failed", "paused")
+
         fun factory(apiClient: NagareApiClient): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T =
                     DiscoverViewModel(apiClient) as T
             }
+
+        fun hueKeyForGroup(group: HueGroup?): String = when (group?.name) {
+            "红" -> "red"
+            "橙" -> "orange"
+            "黄" -> "yellow"
+            "绿" -> "green"
+            "青" -> "cyan"
+            "蓝" -> "blue"
+            "紫" -> "purple"
+            else -> ""
+        }
+
+        fun currentWeekdayLabel(zone: ZoneId = ZoneId.systemDefault()): String =
+            when (LocalDate.now(zone).dayOfWeek) {
+                DayOfWeek.MONDAY -> "周一"
+                DayOfWeek.TUESDAY -> "周二"
+                DayOfWeek.WEDNESDAY -> "周三"
+                DayOfWeek.THURSDAY -> "周四"
+                DayOfWeek.FRIDAY -> "周五"
+                DayOfWeek.SATURDAY -> "周六"
+                DayOfWeek.SUNDAY -> "周日"
+            }
+
+        fun todayNowSplitIndex(slots: List<DiscoverScheduleSlot>, nowSec: Long): Int {
+            val firstUnaired = slots.indexOfFirst { it.airingAt > nowSec }
+            return if (firstUnaired < 0) slots.size else firstUnaired
+        }
 
         private fun pickHeroItems(items: List<DiscoverMediaCard>): List<DiscoverMediaCard> {
             val top = items
@@ -218,23 +270,22 @@ class DiscoverViewModel(
 
         private fun buildHueGroups(items: List<DiscoverMediaCard>): List<HueGroup> {
             data class BucketDef(val name: String, val min: Double, val max: Double)
+            // Aligns with frontend/src/lib/home/hueFamilies.ts OKLCH hue buckets
             val defs = listOf(
-                BucketDef("红", 0.0, 35.0),
+                BucketDef("红", 345.0, 35.0),
                 BucketDef("橙", 35.0, 75.0),
-                BucketDef("黄", 75.0, 120.0),
-                BucketDef("绿", 120.0, 175.0),
-                BucketDef("青", 175.0, 225.0),
-                BucketDef("蓝", 225.0, 285.0),
-                BucketDef("紫", 285.0, 360.0),
+                BucketDef("黄", 75.0, 115.0),
+                BucketDef("绿", 115.0, 165.0),
+                BucketDef("青", 165.0, 215.0),
+                BucketDef("蓝", 215.0, 275.0),
+                BucketDef("紫", 275.0, 345.0),
             )
             return defs.mapNotNull { def ->
                 val matched = items.filter { card ->
                     val h = card.hue ?: return@filter false
                     val norm = ((h % 360.0) + 360.0) % 360.0
-                    if (def.min == 0.0) {
-                        norm < def.max || norm >= 345.0
-                    } else if (def.max == 360.0) {
-                        norm >= def.min && norm < 345.0
+                    if (def.min > def.max) {
+                        norm >= def.min || norm < def.max
                     } else {
                         norm >= def.min && norm < def.max
                     }

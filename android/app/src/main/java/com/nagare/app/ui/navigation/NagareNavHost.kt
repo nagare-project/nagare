@@ -129,7 +129,6 @@ fun NagareNavHost(
         }
     }
 
-    @Suppress("UNUSED_VARIABLE")
     val openExplore: (String, String, Int, String, String) -> Unit = { mode, season, year, hue, genre ->
         navController.navigate(NagareRoutes.explore(mode, season, year, hue, genre)) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -139,7 +138,6 @@ fun NagareNavHost(
         }
     }
 
-    @Suppress("UNUSED_VARIABLE")
     val openSearch: (String, String) -> Unit = { query, mode ->
         navController.navigate(NagareRoutes.search(query, mode))
     }
@@ -225,6 +223,11 @@ fun NagareNavHost(
                         onOpenSchedule = { navigateToTab(NagareTab.EXPLORE) },
                         onOpenLibrary = { navigateToTab(NagareTab.LIBRARY) },
                         onOpenProfile = { navigateToTab(NagareTab.PROFILE) },
+                        onOpenSearch = { q, mode -> openSearch(q, mode) },
+                        onOpenTorrents = openTorrents,
+                        onOpenExplore = { mode, season, year, hue, genre ->
+                            openExplore(mode, season, year, hue, genre)
+                        },
                     )
                 }
 
@@ -261,20 +264,20 @@ fun NagareNavHost(
                         },
                     ),
                 ) { backStackEntry ->
-                    // Extract optional explore parameters for upcoming ExploreScreen channels.
-                    @Suppress("UNUSED_VARIABLE")
                     val mode = backStackEntry.arguments?.getString("mode").orEmpty()
-                    @Suppress("UNUSED_VARIABLE")
                     val season = backStackEntry.arguments?.getString("season").orEmpty()
-                    @Suppress("UNUSED_VARIABLE")
                     val year = backStackEntry.arguments?.getInt("year") ?: 0
-                    @Suppress("UNUSED_VARIABLE")
                     val hue = backStackEntry.arguments?.getString("hue").orEmpty()
-                    @Suppress("UNUSED_VARIABLE")
                     val genre = backStackEntry.arguments?.getString("genre").orEmpty()
                     ScheduleScreen(
                         apiClient = apiClient,
                         onOpenDetail = { anilistId -> openDetail(anilistId, "") },
+                        initialMode = mode,
+                        initialSeason = season,
+                        initialYear = year,
+                        initialHue = hue,
+                        initialGenre = genre,
+                        onOpenSearch = { q, searchMode -> openSearch(q, searchMode) },
                     )
                 }
 
@@ -308,6 +311,8 @@ fun NagareNavHost(
                         onBack = { navController.popBackStack() },
                         onOpenDetail = { anilistId -> openDetail(anilistId, "") },
                         onOpenTorrents = openTorrents,
+                        onOpenSources = openSources,
+                        onPlayFile = { fileId, title, ep, posSec -> openPlayer(fileId, title, ep, posSec) },
                     )
                 }
 
