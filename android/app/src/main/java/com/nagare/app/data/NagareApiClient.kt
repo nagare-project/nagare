@@ -246,6 +246,9 @@ class NagareApiClient(
             serializer = CoverCacheClearResponse.serializer(),
         )
 
+    suspend fun getPlayerStatus(): PlayerStatusResponse =
+        get("/api/player/status", PlayerStatusResponse.serializer())
+
     suspend fun retrySync(): SyncRetryResponse =
         post(
             path = "/api/player/sync/retry",

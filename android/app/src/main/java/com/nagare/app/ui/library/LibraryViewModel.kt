@@ -8,9 +8,13 @@ import com.nagare.app.data.DroppedEntry
 import com.nagare.app.data.LibraryFolder
 import com.nagare.app.data.LibraryIdentifyStatus
 import com.nagare.app.data.NagareApiClient
+import com.nagare.app.data.SyncFailure
+import com.nagare.app.data.SyncRetryResponse
 import com.nagare.app.data.WorkCluster
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +32,8 @@ data class LibraryUiState(
     val loading: Boolean = true,
     val rescanning: Boolean = false,
     val addingFolder: Boolean = false,
+    val retryingSync: Boolean = false,
+    val dismissingSyncedKey: String? = null,
     val error: String? = null,
     val folders: List<LibraryFolder> = emptyList(),
     val continueWatching: List<ContinueWatchingItem> = emptyList(),
@@ -36,7 +42,9 @@ data class LibraryUiState(
     val droppedWarnings: List<DroppedWarningSummary> = emptyList(),
     val folderErrors: List<LibraryFolder> = emptyList(),
     val identify: LibraryIdentifyStatus? = null,
+    val syncFailure: SyncFailure? = null,
     val unmatchedExpanded: Boolean = false,
+    val hasToggledUnmatched: Boolean = false,
     val toastMessage: String? = null,
 )
 
@@ -86,19 +94,40 @@ class LibraryViewModel(
             if (!background) {
                 _uiState.update {
                     it.copy(
-                        loading = it.folders.isEmpty() && it.matchedClusters.isEmpty(),
+                        loading = it.folders.isEmpty() &&
+                            it.matchedClusters.isEmpty() &&
+                            it.unmatchedClusters.isEmpty(),
                         error = null,
                     )
                 }
             }
             try {
-                val res = apiClient.getLibrary()
+                val (res, playerStatus) = coroutineScope {
+                    val libraryDeferred = async { apiClient.getLibrary() }
+                    val statusDeferred = if (!background) {
+                        async {
+                            try {
+                                apiClient.getPlayerStatus()
+                            } catch (err: CancellationException) {
+                                throw err
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    libraryDeferred.await() to statusDeferred?.await()
+                }
                 if (seq != requestSeq) return@launch
+
                 val matched = mutableListOf<WorkCluster>()
                 val unmatched = mutableListOf<WorkCluster>()
                 res.clusters.forEach { cluster ->
                     val anilistId = cluster.association?.anilistId ?: cluster.matched?.anilistId
-                    if (anilistId != null && anilistId > 0) {
+                    val isMatchedOrDecided = (anilistId != null && anilistId > 0) ||
+                        cluster.association?.mode == "none"
+                    if (isMatchedOrDecided) {
                         matched.add(cluster)
                     } else {
                         unmatched.add(cluster)
@@ -115,6 +144,11 @@ class LibraryViewModel(
                 val folderErrors = res.folders.filter { !it.error.isNullOrBlank() }
 
                 _uiState.update { state ->
+                    val nextUnmatchedExpanded = if (!state.hasToggledUnmatched) {
+                        matched.isEmpty() && unmatched.isNotEmpty()
+                    } else {
+                        state.unmatchedExpanded
+                    }
                     state.copy(
                         loading = false,
                         error = null,
@@ -125,6 +159,12 @@ class LibraryViewModel(
                         droppedWarnings = drops,
                         folderErrors = folderErrors,
                         identify = res.identify,
+                        syncFailure = if (!background && playerStatus != null) {
+                            playerStatus.sync
+                        } else {
+                            state.syncFailure
+                        },
+                        unmatchedExpanded = nextUnmatchedExpanded,
                     )
                 }
                 schedulePoll(res.identify)
@@ -228,8 +268,70 @@ class LibraryViewModel(
         }
     }
 
+    fun retrySync() {
+        if (_uiState.value.retryingSync) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(retryingSync = true) }
+            try {
+                val res = apiClient.retrySync()
+                _uiState.update { state ->
+                    state.copy(
+                        retryingSync = false,
+                        syncFailure = if (res.remaining == 0 && res.reason.isNullOrBlank()) {
+                            null
+                        } else {
+                            state.syncFailure
+                        },
+                        toastMessage = formatSyncRetryMessage(res),
+                    )
+                }
+                refresh()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                _uiState.update {
+                    it.copy(
+                        retryingSync = false,
+                        toastMessage = err.message ?: "补记观看进度失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissSyncedElsewhere(clusterKey: String, anilistId: Int) {
+        if (_uiState.value.dismissingSyncedKey != null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(dismissingSyncedKey = clusterKey) }
+            try {
+                apiClient.dismissSyncedElsewhere(clusterKey = clusterKey, anilistId = anilistId)
+                _uiState.update {
+                    it.copy(
+                        dismissingSyncedKey = null,
+                        toastMessage = "已忽略同步冲突提示",
+                    )
+                }
+                refresh()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                _uiState.update {
+                    it.copy(
+                        dismissingSyncedKey = null,
+                        toastMessage = err.message ?: "忽略同步提示失败",
+                    )
+                }
+            }
+        }
+    }
+
     fun toggleUnmatchedExpanded() {
-        _uiState.update { it.copy(unmatchedExpanded = !it.unmatchedExpanded) }
+        _uiState.update {
+            it.copy(
+                unmatchedExpanded = !it.unmatchedExpanded,
+                hasToggledUnmatched = true,
+            )
+        }
     }
 
     fun clearToast() {
@@ -259,6 +361,30 @@ class LibraryViewModel(
             val completed = countCompletedEpisodes(cluster)
             if (completed <= 0) return null
             return (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+
+        fun formatSyncRetryMessage(result: SyncRetryResponse): String {
+            val reason = result.reason?.trim().orEmpty()
+            if (reason.isNotEmpty()) {
+                return if (result.synced > 0) {
+                    "已补记 ${result.synced} 集，剩余 ${result.remaining} 集未同步：$reason"
+                } else {
+                    reason
+                }
+            }
+            return if (result.synced > 0) {
+                if (result.remaining > 0) {
+                    "已补记 ${result.synced} 集，剩余 ${result.remaining} 集待同步"
+                } else {
+                    "已补记 ${result.synced} 集，已全部同步到账号"
+                }
+            } else {
+                if (result.remaining > 0) {
+                    "暂未补记成功，仍有 ${result.remaining} 集待同步"
+                } else {
+                    "没有待同步的观看进度"
+                }
+            }
         }
     }
 }

@@ -361,6 +361,8 @@ fun NagareNavHost(
                         onPlayEpisode = { fileId, title, ep, posSec ->
                             openPlayer(fileId, title, ep, posSec)
                         },
+                        onOpenSources = openSources,
+                        onOpenTorrents = openTorrents,
                     )
                 }
 
