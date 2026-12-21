@@ -101,7 +101,7 @@ object Formatters {
 
     fun formatWatchlistStatus(status: String?): String = when (status?.lowercase(Locale.US)) {
         "watching", "current" -> "在看"
-        "planned", "planning" -> "想看"
+        "plan_to_watch", "planned", "planning" -> "想看"
         "completed" -> "看过"
         "dropped" -> "搁置"
         "paused" -> "暂停"

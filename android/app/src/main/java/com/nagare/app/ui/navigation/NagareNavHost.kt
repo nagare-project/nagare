@@ -146,7 +146,6 @@ fun NagareNavHost(
         navController.navigate(NagareRoutes.torrents())
     }
 
-    @Suppress("UNUSED_VARIABLE")
     val openSettings: () -> Unit = {
         navController.navigate(NagareRoutes.settings())
     }
@@ -286,6 +285,9 @@ fun NagareNavHost(
                         apiClient = apiClient,
                         onOpenDetail = { anilistId -> openDetail(anilistId, "") },
                         onOpenLibrary = { navigateToTab(NagareTab.LIBRARY) },
+                        onOpenTorrents = openTorrents,
+                        onOpenSources = openSources,
+                        onOpenSettings = openSettings,
                     )
                 }
 
@@ -321,6 +323,8 @@ fun NagareNavHost(
                         apiClient = apiClient,
                         onBack = { navController.popBackStack() },
                         onPlayFile = { fileId, title, ep, posSec -> openPlayer(fileId, title, ep, posSec) },
+                        onOpenSearchMagnet = { openSearch("", "magnet") },
+                        onOpenDetail = { anilistId, clusterKey -> openDetail(anilistId, clusterKey) },
                     )
                 }
 
