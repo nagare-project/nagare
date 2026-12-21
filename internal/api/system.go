@@ -41,8 +41,8 @@ func (h *Handler) settings(w http.ResponseWriter, _ *http.Request) {
 			"baseUrl":  h.deps.AnimegoBaseURL,
 		},
 	}
-	if h.deps.TorrentSettings != nil {
-		payload["torrent"] = h.deps.TorrentSettings()
+	if fn := h.torrentSettingsFn(); fn != nil {
+		payload["torrent"] = fn()
 	}
 	httpserver.WriteJSON(w, http.StatusOK, payload)
 }

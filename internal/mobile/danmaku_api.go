@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"github.com/nagare-project/nagare/internal/danmaku"
 	"github.com/nagare-project/nagare/internal/httpserver"
 	"github.com/nagare-project/nagare/internal/library"
+	"github.com/nagare-project/nagare/internal/player"
 	"github.com/nagare-project/nagare/internal/store"
 )
 
@@ -93,6 +95,7 @@ type mobileDanmakuService struct {
 	store  *store.Store
 	lib    *api.LibraryService
 	client *animego.Client
+	stream func(fileID string) (activeStream, bool)
 
 	mu            sync.Mutex
 	commentsByEp  map[int64][]danmaku.Comment
@@ -105,11 +108,17 @@ type mobileDanmakuService struct {
 	fileMetaOrder []string
 }
 
-func newMobileDanmakuService(st *store.Store, lib *api.LibraryService, client *animego.Client) *mobileDanmakuService {
+func newMobileDanmakuService(
+	st *store.Store,
+	lib *api.LibraryService,
+	client *animego.Client,
+	streamLookup func(fileID string) (activeStream, bool),
+) *mobileDanmakuService {
 	return &mobileDanmakuService{
 		store:         st,
 		lib:           lib,
 		client:        client,
+		stream:        streamLookup,
 		commentsByEp:  make(map[int64][]danmaku.Comment),
 		matchEpisodes: make(map[string][]MobileDanmakuEpisode),
 		fullEpisodes:  make(map[string][]MobileDanmakuEpisode),
@@ -184,8 +193,16 @@ func (s *mobileDanmakuService) handleGetDanmaku(w http.ResponseWriter, r *http.R
 	}
 
 	item, inLib := s.lib.Item(fileID)
+	var stream activeStream
+	var inStream bool
+	if !inLib && s.stream != nil {
+		stream, inStream = s.stream(fileID)
+		if inStream {
+			item = stream.item
+		}
+	}
 	binding, hasBinding := s.store.Binding(fileID)
-	if !inLib && !hasBinding {
+	if !inLib && !hasBinding && !inStream {
 		httpserver.WriteError(w, http.StatusNotFound, "文件不在当前库里，请先扫描媒体库")
 		return
 	}
@@ -202,16 +219,35 @@ func (s *mobileDanmakuService) handleGetDanmaku(w http.ResponseWriter, r *http.R
 		binding = store.Binding{}
 		hasBinding = false
 	}
+	if inStream && !inLib && stream.anilistID > 0 && binding.AnilistID > 0 && binding.AnilistID != stream.anilistID {
+		binding = store.Binding{}
+		hasBinding = false
+	}
 
-	if binding.DandanEpisodeID <= 0 && inLib {
-		matched, ok, err := s.matchFile(r.Context(), item, assoc, hasAssoc)
-		if err != nil {
-			api.WriteErr(w, err)
-			return
-		}
-		if ok {
-			binding = matched
-			hasBinding = true
+	if binding.DandanEpisodeID <= 0 {
+		switch {
+		case inLib:
+			matched, ok, err := s.matchFile(r.Context(), item, assoc, hasAssoc)
+			if err != nil {
+				api.WriteErr(w, err)
+				return
+			}
+			if ok {
+				binding = matched
+				hasBinding = true
+			}
+		case inStream:
+			matched, ok, err := s.matchStream(r.Context(), stream)
+			if err != nil {
+				// Gracefully degrade temporary streams to no-danmaku state instead of 500/502.
+				snap := s.buildSnapshot(fileID, item, binding, nil, false, durationHint)
+				httpserver.WriteJSON(w, http.StatusOK, snap)
+				return
+			}
+			if ok {
+				binding = matched
+				hasBinding = true
+			}
 		}
 	}
 
@@ -223,6 +259,11 @@ func (s *mobileDanmakuService) handleGetDanmaku(w http.ResponseWriter, r *http.R
 
 	comments, err := s.fetchComments(r.Context(), binding.DandanEpisodeID)
 	if err != nil {
+		if inStream && !inLib {
+			snap := s.buildSnapshot(fileID, item, binding, nil, false, durationHint)
+			httpserver.WriteJSON(w, http.StatusOK, snap)
+			return
+		}
 		api.WriteErr(w, err)
 		return
 	}
@@ -364,7 +405,13 @@ func (s *mobileDanmakuService) handleSource(w http.ResponseWriter, r *http.Reque
 
 	var item library.Item
 	if fileID != "" {
-		item, _ = s.lib.Item(fileID)
+		var inLib bool
+		item, inLib = s.lib.Item(fileID)
+		if !inLib && s.stream != nil {
+			if stream, ok := s.stream(fileID); ok {
+				item = stream.item
+			}
+		}
 	}
 
 	var binding store.Binding
@@ -525,7 +572,13 @@ func (s *mobileDanmakuService) rerenderCached(fileID string) MobileDanmakuSnapsh
 	var item library.Item
 	var binding store.Binding
 	if fileID != "" {
-		item, _ = s.lib.Item(fileID)
+		var inLib bool
+		item, inLib = s.lib.Item(fileID)
+		if !inLib && s.stream != nil {
+			if stream, ok := s.stream(fileID); ok {
+				item = stream.item
+			}
+		}
 		if assoc, hasAssoc := s.lib.AssociationFor(fileID); hasAssoc && assoc.Mode == store.AssociationNone {
 			return s.buildSnapshot(fileID, item, store.Binding{}, nil, false, 0)
 		}
@@ -620,6 +673,8 @@ func (s *mobileDanmakuService) buildSnapshot(
 	return snap
 }
 
+const streamHashTimeout = 5 * time.Second
+
 func (s *mobileDanmakuService) matchFile(ctx context.Context, item library.Item, assoc store.Association, hasAssoc bool) (store.Binding, bool, error) {
 	ep := episodeNumber(item)
 	if ep <= 0 || s.client == nil {
@@ -652,6 +707,69 @@ func (s *mobileDanmakuService) matchFile(ctx context.Context, item library.Item,
 		keywords = append(keywords, fileKw)
 	}
 
+	return s.matchAndPersist(ctx, item, ep, hash, wantAnilist, keywords, true)
+}
+
+func (s *mobileDanmakuService) matchStream(ctx context.Context, stream activeStream) (store.Binding, bool, error) {
+	item := stream.item
+	ep := episodeNumber(item)
+	if ep <= 0 || s.client == nil {
+		return store.Binding{}, false, nil
+	}
+
+	hash := s.store.Hash(item.FileID)
+	if hash == "" && stream.source != nil {
+		hashCtx, cancel := context.WithTimeout(ctx, streamHashTimeout)
+		computed, err := stream.source.Hash16M(hashCtx)
+		cancel()
+		if err == nil && computed != "" {
+			hash = computed
+			if err := s.store.SetHash(item.FileID, hash); err != nil {
+				log.Printf("mobile: cache stream hash failed: %v", err)
+			}
+		} else if err != nil && !errors.Is(err, player.ErrNoFingerprint) {
+			// Fall back to keyword matching without failing danmaku snapshot.
+			log.Printf("mobile: stream hash skipped for %q: %v", item.FileName, err)
+		}
+	}
+
+	keywords := appendUniqueStreamKeywords(
+		library.BuildMatchKeyword(parsedTitle(item), item.ParsedSeason),
+		stream.altTitles,
+	)
+	if len(keywords) == 0 {
+		if hash == "" {
+			return store.Binding{}, false, nil
+		}
+		keywords = []string{""}
+	}
+
+	return s.matchAndPersist(ctx, item, ep, hash, stream.anilistID, keywords, false)
+}
+
+func appendUniqueStreamKeywords(primary string, alts []string) []string {
+	seen := make(map[string]bool, 1+len(alts))
+	out := make([]string, 0, 1+len(alts))
+	for _, kw := range append([]string{primary}, alts...) {
+		kw = strings.TrimSpace(kw)
+		if kw == "" || seen[kw] {
+			continue
+		}
+		seen[kw] = true
+		out = append(out, kw)
+	}
+	return out
+}
+
+func (s *mobileDanmakuService) matchAndPersist(
+	ctx context.Context,
+	item library.Item,
+	ep int,
+	hash string,
+	wantAnilist int,
+	keywords []string,
+	checkLibAssoc bool,
+) (store.Binding, bool, error) {
 	for _, kw := range keywords {
 		res, err := s.client.Match(ctx, animego.MatchInput{
 			FileName: item.FileName,
@@ -680,13 +798,15 @@ func (s *mobileDanmakuService) matchFile(ctx context.Context, item library.Item,
 		if !ok || ref.DandanEpisodeID <= 0 {
 			return store.Binding{}, false, nil
 		}
-		// Re-check association after network match to avoid writing stale binding over concurrent changes.
-		if curAssoc, hasCur := s.lib.AssociationFor(item.FileID); hasCur {
-			if curAssoc.Mode == store.AssociationNone {
-				return store.Binding{}, false, nil
-			}
-			if curAssoc.Mode == store.AssociationManual && curAssoc.AnilistID > 0 && anilistID > 0 && curAssoc.AnilistID != anilistID {
-				return store.Binding{}, false, nil
+		if checkLibAssoc {
+			// Re-check association after network match to avoid writing stale binding over concurrent changes.
+			if curAssoc, hasCur := s.lib.AssociationFor(item.FileID); hasCur {
+				if curAssoc.Mode == store.AssociationNone {
+					return store.Binding{}, false, nil
+				}
+				if curAssoc.Mode == store.AssociationManual && curAssoc.AnilistID > 0 && anilistID > 0 && curAssoc.AnilistID != anilistID {
+					return store.Binding{}, false, nil
+				}
 			}
 		}
 		b := store.Binding{

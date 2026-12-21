@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/nagare-project/nagare/internal/artcache"
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/httpserver"
+	"github.com/nagare-project/nagare/internal/library"
 	"github.com/nagare-project/nagare/internal/player"
 	"github.com/nagare-project/nagare/internal/random"
 	"github.com/nagare-project/nagare/internal/store"
@@ -79,9 +81,10 @@ type Core struct {
 	// HTTP request handlers never acquire opMu, so srv.Shutdown cannot deadlock.
 	opMu sync.Mutex
 
-	// stateMu protects the fast-path Status() snapshot.
-	stateMu  sync.RWMutex
-	endpoint Endpoint
+	// stateMu protects the fast-path Status() snapshot and streamBaseStr.
+	stateMu       sync.RWMutex
+	endpoint      Endpoint
+	streamBaseStr string
 
 	state   coreState
 	cfg     Config
@@ -98,6 +101,15 @@ type Core struct {
 	player     *mobilePlayerAPI
 	apiHandler *api.Handler
 	danmaku    *mobileDanmakuService
+
+	// Extension hooks and reusable stream proxy transports registered during Start.
+	streamHandler    http.Handler
+	extraRoutes      []func(*http.ServeMux)
+	onStopHooks      []func()
+	onSuspendHooks   []func()
+	onResumeHooks    []func()
+	loopbackStreamRT *http.Transport
+	remoteStreamRT   *remoteStreamTransport
 
 	// Active HTTP listener session (nil while stopped or suspended).
 	srv          *httpserver.Server
@@ -209,12 +221,69 @@ func (c *Core) Start(cfg Config) (Endpoint, error) {
 	c.identify = identify
 	c.player = mobilePlayer
 	c.apiHandler = apiHandler
-	c.danmaku = newMobileDanmakuService(st, lib, client)
+	c.danmaku = newMobileDanmakuService(st, lib, client, mobilePlayer.StreamFor)
+	c.streamHandler = nil
+	c.extraRoutes = nil
+	c.onStopHooks = nil
+	c.onSuspendHooks = nil
+	c.onResumeHooks = nil
+	c.loopbackStreamRT = newLoopbackStreamTransport()
+	c.remoteStreamRT = newRemoteStreamTransport()
+
+	extraDeps := ExtraDeps{
+		Store:      st,
+		Player:     mobilePlayer,
+		APIHandler: apiHandler,
+		Lib:        lib,
+		DataDir:    norm.DataDir,
+		CacheDir:   norm.CacheDir,
+		Version:    norm.Version,
+		StreamBase: c.streamBase,
+		RegisterRoutes: func(fn func(*http.ServeMux)) {
+			if fn != nil {
+				c.extraRoutes = append(c.extraRoutes, fn)
+			}
+		},
+		RegisterStreamHandler: func(h http.Handler) {
+			c.streamHandler = h
+			if c.srv != nil {
+				c.srv.SetStreamHandler(h)
+			}
+		},
+		RegisterTorrentSettings: func(fn func() map[string]any) {
+			apiHandler.SetTorrentSettings(fn)
+		},
+		RegisterOnStop: func(fn func()) {
+			if fn != nil {
+				c.onStopHooks = append(c.onStopHooks, fn)
+			}
+		},
+		RegisterOnSuspend: func(fn func()) {
+			if fn != nil {
+				c.onSuspendHooks = append(c.onSuspendHooks, fn)
+			}
+		},
+		RegisterOnResume: func(fn func()) {
+			if fn != nil {
+				c.onResumeHooks = append(c.onResumeHooks, fn)
+			}
+		},
+		RegisterOnSessionEnd: func(fn func()) {
+			mobilePlayer.addOnSessionEnd(fn)
+		},
+	}
+	for _, ext := range registeredExtensions() {
+		if extErr := ext(extraDeps); extErr != nil {
+			log.Printf("mobile: extension init failed (continuing): %v", extErr)
+		}
+	}
 
 	ep, err := c.startHTTPServerLocked()
 	if err != nil {
 		lifeEnd()
+		mobilePlayer.Stop()
 		mobilePlayer.StopRetrying()
+		c.runHooks(c.onStopHooks)
 		c.resetLocked()
 		return Endpoint{}, err
 	}
@@ -251,6 +320,16 @@ func (c *Core) Suspend() error {
 	}
 
 	c.stopHTTPServerLocked()
+	if c.player != nil {
+		c.player.Stop()
+	}
+	c.runHooks(c.onSuspendHooks)
+	if c.loopbackStreamRT != nil {
+		c.loopbackStreamRT.CloseIdleConnections()
+	}
+	if c.remoteStreamRT != nil {
+		c.remoteStreamRT.CloseIdleConnections()
+	}
 	if c.client != nil {
 		c.client.CloseIdleConnections()
 	}
@@ -296,6 +375,7 @@ func (c *Core) resumeLocked() (Endpoint, error) {
 	}
 	c.state = stateRunning
 	c.setEndpoint(ep)
+	c.runHooks(c.onResumeHooks)
 	if c.identify != nil {
 		c.identify.RetryIfUnavailable()
 	}
@@ -320,6 +400,7 @@ func (c *Core) Stop() error {
 		c.lifeEnd()
 	}
 	if c.player != nil {
+		c.player.Stop()
 		c.player.StopRetrying()
 	}
 	if c.identifyDone != nil {
@@ -340,6 +421,7 @@ func (c *Core) Stop() error {
 		}
 		timer.Stop()
 	}
+	c.runHooks(c.onStopHooks)
 
 	c.resetLocked()
 	return nil
@@ -356,6 +438,26 @@ func (c *Core) setEndpoint(ep Endpoint) {
 	c.stateMu.Lock()
 	c.endpoint = ep
 	c.stateMu.Unlock()
+}
+
+func (c *Core) streamBase() string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.streamBaseStr
+}
+
+func (c *Core) setStreamBase(base string) {
+	c.stateMu.Lock()
+	c.streamBaseStr = base
+	c.stateMu.Unlock()
+}
+
+func (c *Core) runHooks(hooks []func()) {
+	for _, fn := range hooks {
+		if fn != nil {
+			fn()
+		}
+	}
 }
 
 func (c *Core) resetLocked() {
@@ -379,12 +481,26 @@ func (c *Core) resetLocked() {
 	c.player = nil
 	c.apiHandler = nil
 	c.danmaku = nil
+	c.streamHandler = nil
+	c.extraRoutes = nil
+	c.onStopHooks = nil
+	c.onSuspendHooks = nil
+	c.onResumeHooks = nil
+	if c.loopbackStreamRT != nil {
+		c.loopbackStreamRT.CloseIdleConnections()
+	}
+	c.loopbackStreamRT = nil
+	if c.remoteStreamRT != nil {
+		c.remoteStreamRT.CloseIdleConnections()
+	}
+	c.remoteStreamRT = nil
 	c.srv = nil
 	c.httpCancel = nil
 	c.srvDone = nil
 	c.artDone = nil
 	c.identifyDone = nil
 	c.initScanDone = nil
+	c.setStreamBase("")
 	c.setEndpoint(Endpoint{Running: false})
 }
 
@@ -442,11 +558,35 @@ func newMobileAnimegoClient(st *store.Store, baseURL, version string) *animego.C
 	return client
 }
 
+type activeStream struct {
+	fileID    string
+	url       string
+	headers   map[string]string
+	source    player.MediaSource
+	item      library.Item
+	anilistID int
+	altTitles []string
+	redacted  bool
+}
+
+type httpHeaderSource interface {
+	HTTPHeaders() map[string]string
+}
+
+type redactedMediaSource interface {
+	RedactMediaDiagnostics() bool
+}
+
 // mobilePlayerAPI implements api.PlayerAPI for mobile hosts.
 // Native video playback happens directly in the mobile client (Media3 ExoPlayer / AVPlayer),
-// while watch-progress sync retry reuses player.Manager cleanly without launching mpv.
+// while active stream sessions (torrent / remote source plugin) are tracked in memory for
+// GET /api/mobile/media proxying and watch-progress sync retry reuses player.Manager cleanly.
 type mobilePlayerAPI struct {
 	mgr *player.Manager
+
+	mu           sync.RWMutex
+	active       *activeStream
+	onSessionEnd []func()
 }
 
 var _ api.PlayerAPI = (*mobilePlayerAPI)(nil)
@@ -455,18 +595,73 @@ func newMobilePlayerAPI(mgr *player.Manager) *mobilePlayerAPI {
 	return &mobilePlayerAPI{mgr: mgr}
 }
 
-func (p *mobilePlayerAPI) Play(_ context.Context, src player.MediaSource, _ string) (player.PlayResult, error) {
+func (p *mobilePlayerAPI) addOnSessionEnd(fn func()) {
+	if fn == nil {
+		return
+	}
+	p.mu.Lock()
+	p.onSessionEnd = append(p.onSessionEnd, fn)
+	p.mu.Unlock()
+}
+
+func (p *mobilePlayerAPI) Play(ctx context.Context, src player.MediaSource, _ string) (player.PlayResult, error) {
 	if src == nil {
 		return player.PlayResult{}, errs.New(errs.CategoryInput, "mobile.play", "缺少播放源", "")
 	}
+	if err := src.Probe(ctx); err != nil {
+		return player.PlayResult{}, err
+	}
+
 	item := src.Item()
+	var headers map[string]string
+	if hs, ok := src.(httpHeaderSource); ok {
+		headers = cloneStringMap(hs.HTTPHeaders())
+	}
+	var anilistID int
+	var altTitles []string
+	if mh, ok := src.(player.MatchHinted); ok {
+		anilistID, altTitles = mh.MatchHints()
+	}
+	var redacted bool
+	if rm, ok := src.(redactedMediaSource); ok {
+		redacted = rm.RedactMediaDiagnostics()
+	}
+
+	next := &activeStream{
+		fileID:    item.FileID,
+		url:       strings.TrimSpace(src.MPVPath()),
+		headers:   headers,
+		source:    src,
+		item:      item,
+		anilistID: anilistID,
+		altTitles: append([]string(nil), altTitles...),
+		redacted:  redacted,
+	}
+
+	p.mu.Lock()
+	prev := p.active
+	p.active = next
+	var hooks []func()
+	if prev != nil && len(p.onSessionEnd) > 0 {
+		hooks = append([]func(){}, p.onSessionEnd...)
+	}
+	p.mu.Unlock()
+
+	if prev != nil {
+		closeStreamSource(prev.source)
+		for _, fn := range hooks {
+			fn()
+		}
+	}
+
 	title := item.FileName
 	if item.ParsedTitle != nil && strings.TrimSpace(*item.ParsedTitle) != "" {
 		title = strings.TrimSpace(*item.ParsedTitle)
 	}
 	return player.PlayResult{
-		FileID: item.FileID,
-		Title:  title,
+		FileID:     item.FileID,
+		Title:      title,
+		PlaybackID: player.PlaybackID(random.Hex(8)),
 		Danmaku: player.DanmakuInfo{
 			State:  "none",
 			Reason: "移动端请使用本地原生播放器与 /api/mobile/danmaku 接口",
@@ -474,7 +669,59 @@ func (p *mobilePlayerAPI) Play(_ context.Context, src player.MediaSource, _ stri
 	}, nil
 }
 
-func (p *mobilePlayerAPI) Stop() {}
+func (p *mobilePlayerAPI) Stop() {
+	p.mu.Lock()
+	prev := p.active
+	p.active = nil
+	var hooks []func()
+	if prev != nil && len(p.onSessionEnd) > 0 {
+		hooks = append([]func(){}, p.onSessionEnd...)
+	}
+	p.mu.Unlock()
+
+	if prev != nil {
+		closeStreamSource(prev.source)
+		for _, fn := range hooks {
+			fn()
+		}
+	}
+}
+
+func (p *mobilePlayerAPI) StreamFor(fileID string) (activeStream, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.active == nil || p.active.fileID != fileID {
+		return activeStream{}, false
+	}
+	cp := *p.active
+	cp.headers = cloneStringMap(p.active.headers)
+	cp.altTitles = append([]string(nil), p.active.altTitles...)
+	return cp, true
+}
+
+func closeStreamSource(src player.MediaSource) {
+	if src == nil {
+		return
+	}
+	if c, ok := src.(io.Closer); ok {
+		_ = c.Close()
+		return
+	}
+	if c, ok := src.(interface{ Close() }); ok {
+		c.Close()
+	}
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
 
 func (p *mobilePlayerAPI) SetPause(_ bool) error {
 	return errs.New(errs.CategoryInput, "mobile.player", "移动端播放控制由原生播放器处理", "")

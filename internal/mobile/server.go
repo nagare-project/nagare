@@ -65,8 +65,16 @@ func (c *Core) startHTTPServerLocked() (Endpoint, error) {
 		RegisterAPI: func(mux *http.ServeMux) {
 			c.apiHandler.Register(mux)
 			c.registerMobileRoutes(mux)
+			for _, reg := range c.extraRoutes {
+				reg(mux)
+			}
 		},
 	})
+
+	c.setStreamBase(fmt.Sprintf("http://127.0.0.1:%d/stream/%s", port, srv.StreamCapability()))
+	if c.streamHandler != nil {
+		srv.SetStreamHandler(c.streamHandler)
+	}
 
 	srv.SetMediaHandler(api.NewMediaHandler(c.lib))
 	c.lib.SetMediaPrefix("/media/" + srv.MediaCapability())
@@ -110,6 +118,7 @@ func (c *Core) startHTTPServerLocked() (Endpoint, error) {
 }
 
 func (c *Core) stopHTTPServerLocked() {
+	c.setStreamBase("")
 	if c.httpCancel != nil {
 		c.httpCancel()
 		c.httpCancel = nil
@@ -189,9 +198,10 @@ func (c *Core) navTargetFromItem(it *library.Item) *MobileNavTarget {
 
 // handleMobileMedia handles GET /api/mobile/media?fileId=<id>.
 //
-// Security boundary: clients supply an opaque fileId, NEVER a filesystem path.
-// The real path is resolved exclusively from scanned library items, preventing
-// path traversal and arbitrary local file reads.
+// Security boundary: clients supply an opaque fileId, NEVER a filesystem path or URL.
+// Local files are resolved exclusively from scanned library items; temporary streams
+// (torrent / source plugin) are resolved exclusively from mobilePlayerAPI's activeStream
+// registry and proxied under scheme + SSRF validation.
 func (c *Core) handleMobileMedia(w http.ResponseWriter, r *http.Request) {
 	fileID := strings.TrimSpace(r.URL.Query().Get("fileId"))
 	if fileID == "" {
@@ -201,6 +211,12 @@ func (c *Core) handleMobileMedia(w http.ResponseWriter, r *http.Request) {
 
 	item, ok := c.lib.Item(fileID)
 	if !ok || item.AbsPath == "" {
+		if c.player != nil {
+			if stream, hasStream := c.player.StreamFor(fileID); hasStream {
+				c.proxyActiveStream(w, r, stream)
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
 	}
