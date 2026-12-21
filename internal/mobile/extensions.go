@@ -20,6 +20,8 @@ type ExtraDeps struct {
 	DataDir                 string
 	CacheDir                string
 	Version                 string
+	BundledSourceExecutable string
+	BundledSourceRoot       string
 	StreamBase              func() string
 	RegisterRoutes          func(func(*http.ServeMux))
 	RegisterStreamHandler   func(http.Handler)

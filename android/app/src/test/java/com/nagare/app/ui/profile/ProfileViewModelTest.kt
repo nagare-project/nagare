@@ -412,6 +412,80 @@ class ProfileViewModelTest {
         assertEquals(2, state.enabledSourcesCount)
     }
 
+    @Test
+    fun stepEpisodePreservesCoverAndMetadataWhenSaveResponseOmitsMediaDetails() = runTest(testDispatcher) {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    request.method == "GET" && path == "/api/settings" -> jsonOk(settingsJson(loggedIn = true))
+                    request.method == "GET" && path == "/api/lists" -> jsonOk(
+                        """
+                        {
+                          "loggedIn": true,
+                          "entries": [
+                            {
+                              "anilistId": 202,
+                              "status": "watching",
+                              "currentEpisode": 3,
+                              "score": 8,
+                              "lastWatchedAt": 1792090000,
+                              "media": {
+                                "anilistId": 202,
+                                "title": "葬送的芙莉莲",
+                                "cover": "/api/art?src=cover202",
+                                "banner": "/api/art?src=banner202",
+                                "episodes": 28,
+                                "season": "FALL",
+                                "year": 2023,
+                                "status": "FINISHED"
+                              }
+                            }
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                    request.method == "GET" && path == "/api/downloads" -> jsonOk("""{"downloads":[],"dir":"/dl"}""")
+                    request.method == "GET" && path == "/api/torrent/status" -> jsonOk("""{"active":false,"phase":"idle"}""")
+                    request.method == "GET" && path == "/api/sources" -> jsonOk("""{"sources":[],"rules":{}}""")
+                    request.method == "POST" && path == "/api/lists/202" -> jsonOk(
+                        """
+                        {
+                          "anilistId": 202,
+                          "status": "watching",
+                          "currentEpisode": 4,
+                          "score": 8,
+                          "media": {
+                            "anilistId": 202,
+                            "title": ""
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    else -> jsonError(404, "unexpected $path")
+                }
+            }
+        }
+
+        val vm = ProfileViewModel(apiClient = apiClient, prefs = null, clockMs = { fixedNowMs })
+        runCurrent()
+        awaitCondition { !vm.uiState.value.loading }
+
+        vm.stepEpisode(vm.uiState.value.watchlistEntries.first())
+        runCurrent()
+        awaitCondition { vm.uiState.value.steppingIds.isEmpty() && vm.uiState.value.watchlistEntries.first().currentEpisode == 4 }
+
+        val updated = vm.uiState.value.watchlistEntries.first()
+        assertEquals(4, updated.currentEpisode)
+        assertEquals("葬送的芙莉莲", updated.media.title)
+        assertEquals("/api/art?src=cover202", updated.media.cover)
+        assertEquals("/api/art?src=banner202", updated.media.banner)
+        assertEquals(28, updated.media.episodes)
+        assertEquals("FALL", updated.media.season)
+        assertEquals(2023, updated.media.year)
+        assertEquals("FINISHED", updated.media.status)
+    }
+
     private fun entry(anilistId: Int, status: String) = ListEntry(
         anilistId = anilistId,
         status = status,

@@ -166,18 +166,23 @@ class ProfileViewModel internal constructor(
                     score = entry.score,
                 )
                 val normalizedSavedStatus = normalizeStatus(saved.status) ?: targetStatus
-                val mergedSaved = saved.copy(
-                    status = normalizedSavedStatus,
-                    lastWatchedAt = saved.lastWatchedAt ?: (clockMs() / 1000L),
-                )
                 _uiState.update { state ->
                     val updatedList = state.watchlistEntries.map { existing ->
-                        if (existing.anilistId == entry.anilistId) mergedSaved else existing
+                        if (existing.anilistId == entry.anilistId) {
+                            mergeSavedEntry(
+                                existing = existing,
+                                saved = saved,
+                                normalizedStatus = normalizedSavedStatus,
+                                fallbackLastWatchedAt = clockMs() / 1000L,
+                            )
+                        } else {
+                            existing
+                        }
                     }
                     val toast = if (normalizedSavedStatus == WATCHLIST_COMPLETED) {
                         "已将「${entry.media.title}」标为看过"
                     } else {
-                        "已更新「${entry.media.title}」至第 ${mergedSaved.currentEpisode} 集"
+                        "已更新「${entry.media.title}」至第 ${saved.currentEpisode} 集"
                     }
                     state.copy(
                         watchlistEntries = updatedList,
@@ -221,13 +226,22 @@ class ProfileViewModel internal constructor(
                     score = safeScore,
                 )
                 val normalizedSavedStatus = normalizeStatus(saved.status) ?: normalizedStatus
-                val mergedSaved = saved.copy(status = normalizedSavedStatus)
                 _uiState.update { state ->
                     val exists = state.watchlistEntries.any { it.anilistId == anilistId }
                     val updatedList = if (exists) {
-                        state.watchlistEntries.map { if (it.anilistId == anilistId) mergedSaved else it }
+                        state.watchlistEntries.map { existing ->
+                            if (existing.anilistId == anilistId) {
+                                mergeSavedEntry(
+                                    existing = existing,
+                                    saved = saved,
+                                    normalizedStatus = normalizedSavedStatus,
+                                )
+                            } else {
+                                existing
+                            }
+                        }
                     } else {
-                        listOf(mergedSaved) + state.watchlistEntries
+                        listOf(saved.copy(status = normalizedSavedStatus)) + state.watchlistEntries
                     }
                     state.copy(
                         savingWatchlistId = null,
@@ -406,6 +420,35 @@ class ProfileViewModel internal constructor(
 
         fun matchesTab(entry: ListEntry, tab: WatchlistTab): Boolean {
             return normalizeStatus(entry.status) == tab.status
+        }
+
+        internal fun mergeSavedEntry(
+            existing: ListEntry,
+            saved: ListEntry,
+            normalizedStatus: String,
+            fallbackLastWatchedAt: Long? = null,
+        ): ListEntry {
+            val prevMedia = existing.media
+            val nextMedia = saved.media
+            val mergedMedia = prevMedia.copy(
+                title = nextMedia.title.takeIf { it.isNotBlank() } ?: prevMedia.title,
+                titleNative = nextMedia.titleNative?.takeIf { it.isNotBlank() } ?: prevMedia.titleNative,
+                titleRomaji = nextMedia.titleRomaji?.takeIf { it.isNotBlank() } ?: prevMedia.titleRomaji,
+                titleEnglish = nextMedia.titleEnglish?.takeIf { it.isNotBlank() } ?: prevMedia.titleEnglish,
+                cover = nextMedia.cover?.takeIf { it.isNotBlank() } ?: prevMedia.cover,
+                banner = nextMedia.banner?.takeIf { it.isNotBlank() } ?: prevMedia.banner,
+                hue = nextMedia.hue ?: prevMedia.hue,
+                year = nextMedia.year ?: prevMedia.year,
+                season = nextMedia.season?.takeIf { it.isNotBlank() } ?: prevMedia.season,
+                episodes = nextMedia.episodes ?: prevMedia.episodes,
+                status = nextMedia.status?.takeIf { it.isNotBlank() } ?: prevMedia.status,
+                posterTones = nextMedia.posterTones ?: prevMedia.posterTones,
+            )
+            return saved.copy(
+                status = normalizedStatus,
+                media = mergedMedia,
+                lastWatchedAt = saved.lastWatchedAt ?: existing.lastWatchedAt ?: fallbackLastWatchedAt,
+            )
         }
 
         fun factory(apiClient: NagareApiClient, appContext: Context): ViewModelProvider.Factory =

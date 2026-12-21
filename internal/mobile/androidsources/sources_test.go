@@ -6,11 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/nagare-project/nagare/internal/httpserver"
 	"github.com/nagare-project/nagare/internal/mobile"
+	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
 )
 
@@ -248,5 +250,100 @@ func TestAndroidSourcesDegradesGracefullyWhenTorrentInitFails(t *testing.T) {
 	}
 	if st, env := callAPI(t, ep, http.MethodGet, "/api/search?q=test", nil); st != http.StatusOK || !env.Success {
 		t.Fatalf("GET /api/search = %d, err=%q", st, env.Error)
+	}
+}
+
+func TestResolveBundledPlugin(t *testing.T) {
+	root := t.TempDir()
+	execPath := filepath.Join(root, "libnagare_source.so")
+	repoDir := filepath.Join(root, "repo")
+	schemaPath := filepath.Join(repoDir, "schema", "source-v1.schema.json")
+
+	if err := os.WriteFile(execPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake executable: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(schemaPath), 0o755); err != nil {
+		t.Fatalf("mkdir schema dir: %v", err)
+	}
+	if err := os.WriteFile(schemaPath, []byte(`{}`), 0o644); err != nil {
+		t.Fatalf("write schema: %v", err)
+	}
+
+	got, ok := resolveBundledPlugin(execPath, repoDir)
+	if !ok {
+		t.Fatalf("resolveBundledPlugin() = false, want true")
+	}
+	if got.Executable != execPath || got.Root != repoDir {
+		t.Fatalf("got %+v, want exec=%q root=%q", got, execPath, repoDir)
+	}
+
+	if _, ok := resolveBundledPlugin("relative/libnagare_source.so", repoDir); ok {
+		t.Fatalf("expected relative executable path to be rejected")
+	}
+	if _, ok := resolveBundledPlugin(repoDir, repoDir); ok {
+		t.Fatalf("expected directory as executable to be rejected")
+	}
+	if _, ok := resolveBundledPlugin(execPath, filepath.Join(root, "missing-repo")); ok {
+		t.Fatalf("expected repo without schema to be rejected")
+	}
+}
+
+func TestRefreshStaleBundledExecutableOnUpgrade(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	bundledRoot := filepath.Join(root, "bundled-source", "repo")
+	oldExec := filepath.Join(root, "old-native-lib", "libnagare_source.so")
+	newExec := filepath.Join(root, "new-native-lib", "libnagare_source.so")
+	if err := os.MkdirAll(filepath.Dir(newExec), 0o755); err != nil {
+		t.Fatalf("mkdir new native lib: %v", err)
+	}
+	if err := os.WriteFile(newExec, []byte("bin"), 0o755); err != nil {
+		t.Fatalf("write new exec: %v", err)
+	}
+
+	// Simulate state persisted from an older APK install whose nativeLibraryDir no longer exists.
+	if err := st.SetSourcePluginConfig(store.SourcePluginConfig{
+		Enabled:    true,
+		Executable: oldExec,
+		Root:       bundledRoot,
+	}); err != nil {
+		t.Fatalf("SetSourcePluginConfig: %v", err)
+	}
+
+	bundled, ok := resolveBundledPlugin(newExec, func() string {
+		schema := filepath.Join(bundledRoot, "schema", "source-v1.schema.json")
+		if err := os.MkdirAll(filepath.Dir(schema), 0o755); err != nil {
+			t.Fatalf("mkdir schema: %v", err)
+		}
+		if err := os.WriteFile(schema, []byte(`{}`), 0o644); err != nil {
+			t.Fatalf("write schema: %v", err)
+		}
+		return bundledRoot
+	}())
+	if !ok {
+		t.Fatalf("resolveBundledPlugin failed")
+	}
+
+	refreshStaleBundledExecutable(st, bundled)
+	if got := st.SourcePluginConfig().Executable; got != newExec {
+		t.Fatalf("executable after upgrade refresh = %q, want %q", got, newExec)
+	}
+
+	// User-customized executable with a different basename must not be overwritten.
+	customExec := filepath.Join(root, "custom", "my-source-bin")
+	if err := st.SetSourcePluginConfig(store.SourcePluginConfig{
+		Enabled:    true,
+		Executable: customExec,
+		Root:       bundledRoot,
+	}); err != nil {
+		t.Fatalf("SetSourcePluginConfig custom: %v", err)
+	}
+	refreshStaleBundledExecutable(st, bundled)
+	if got := st.SourcePluginConfig().Executable; got != customExec {
+		t.Fatalf("custom executable was overwritten: got %q, want %q", got, customExec)
 	}
 }

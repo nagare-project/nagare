@@ -565,4 +565,14 @@ class NagareApiClientTest {
         assertEquals("DELETE", delReq.method)
         assertEquals("/api/downloads/0123%2Fabc", delReq.requestUrl?.encodedPath)
     }
+
+    @Test
+    fun stableArtworkCacheKeyIgnoresLoopbackPortAndCapabilityRotation() {
+        val key1 = client.stableArtworkCacheKey("http://127.0.0.1:41001/art/cap-aaa/remote/deadbeef")
+        val key2 = client.stableArtworkCacheKey("http://127.0.0.1:49999/art/cap-bbb/remote/deadbeef")
+        assertEquals("nagare-art:remote/deadbeef", key1)
+        assertEquals(key1, key2)
+        assertNull(client.stableArtworkCacheKey("https://s4.anilist.co/file/anilistcdn/media/anime/cover.jpg"))
+        assertNull(client.stableArtworkCacheKey("http://127.0.0.1:41001/api/library"))
+    }
 }

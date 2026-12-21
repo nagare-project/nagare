@@ -23,6 +23,8 @@ data class CoreStartConfig(
     val animegoBaseUrl: String = "",
     val version: String = "",
     val memoryLimitMiB: Long = DEFAULT_MEMORY_LIMIT_MIB,
+    val bundledSourceExecutable: String = "",
+    val bundledSourceRoot: String = "",
 ) {
     companion object {
         const val DEFAULT_MEMORY_LIMIT_MIB: Long = 256L

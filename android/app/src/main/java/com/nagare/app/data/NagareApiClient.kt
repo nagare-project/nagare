@@ -2,7 +2,12 @@ package com.nagare.app.data
 
 import android.content.Context
 import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.key.Keyer
+import coil.memory.MemoryCache
+import coil.request.Options
 import com.nagare.app.core.CoreEndpoint
+import java.io.File
 import java.io.IOException
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
@@ -695,10 +700,44 @@ class NagareApiClient(
             }
             .build()
 
-        return ImageLoader.Builder(context.applicationContext)
+        val appContext = context.applicationContext
+        val artKeyer = Keyer<String> { data, _: Options ->
+            stableArtworkCacheKey(data)
+        }
+
+        return ImageLoader.Builder(appContext)
             .okHttpClient(imageClient)
-            .crossfade(true)
+            .components {
+                add(artKeyer)
+            }
+            .memoryCache {
+                MemoryCache.Builder(appContext)
+                    .maxSizePercent(0.30)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(appContext.cacheDir, "coil_image_cache"))
+                    .maxSizeBytes(150L * 1024 * 1024)
+                    .build()
+            }
+            .respectCacheHeaders(false)
+            .crossfade(150)
             .build()
+    }
+
+    internal fun stableArtworkCacheKey(url: String): String? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if (!isLoopbackHost(parsed.host)) return null
+        val segments = parsed.pathSegments
+        // /art/<capability>/<rest...> -> key solely on <rest...> so loopback port/capability
+        // rotation across background suspend/resume still hits memory & disk caches.
+        if (segments.size >= 3 && segments[0] == "art" && segments[1].isNotBlank()) {
+            val rest = segments.drop(2).joinToString("/")
+            val query = parsed.encodedQuery?.let { "?$it" }.orEmpty()
+            return "nagare-art:$rest$query"
+        }
+        return null
     }
 
     // ---------- Internal HTTP Machinery ----------

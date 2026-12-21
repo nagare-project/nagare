@@ -96,7 +96,9 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Extract jniLibs (including libnagare_source.so) into executable nativeLibraryDir
+            // so the embedded Go core can exec the bundled Nagare Source engine on Android 10+.
+            useLegacyPackaging = true
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

@@ -8,7 +8,9 @@ package androidsources
 import (
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/nagare-project/nagare/internal/api/sources"
@@ -17,6 +19,7 @@ import (
 	"github.com/nagare-project/nagare/internal/rules"
 	"github.com/nagare-project/nagare/internal/rulesync"
 	"github.com/nagare-project/nagare/internal/sourceplugin"
+	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
 )
 
@@ -86,6 +89,11 @@ func installExtension(deps mobile.ExtraDeps) error {
 	}
 
 	pluginService := sources.NewSourcePluginService(deps.Store, sourceplugin.NewManager(), deps.Version)
+	if bundled, ok := resolveBundledPlugin(deps.BundledSourceExecutable, deps.BundledSourceRoot); ok {
+		pluginService.SetBundled(bundled, true)
+		refreshStaleBundledExecutable(deps.Store, bundled)
+		log.Printf("androidsources: 检测到安装包捆绑的 Nagare Source（%s）", bundled.Executable)
+	}
 	if err := pluginService.StartConfigured(); err != nil {
 		log.Printf("androidsources: 来源插件未能启动（不影响本地播放）：%v", err)
 	}
@@ -149,4 +157,55 @@ func installExtension(deps mobile.ExtraDeps) error {
 	}
 
 	return nil
+}
+
+func resolveBundledPlugin(executable, root string) (sourceplugin.Bundled, bool) {
+	if executable == "" || root == "" {
+		return sourceplugin.Bundled{}, false
+	}
+	if !filepath.IsAbs(executable) || !filepath.IsAbs(root) {
+		return sourceplugin.Bundled{}, false
+	}
+	info, err := os.Stat(executable)
+	if err != nil || !info.Mode().IsRegular() {
+		return sourceplugin.Bundled{}, false
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		return sourceplugin.Bundled{}, false
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil || !rootInfo.IsDir() {
+		return sourceplugin.Bundled{}, false
+	}
+	schemaInfo, err := os.Stat(filepath.Join(root, "schema", "source-v1.schema.json"))
+	if err != nil || !schemaInfo.Mode().IsRegular() {
+		return sourceplugin.Bundled{}, false
+	}
+	return sourceplugin.Bundled{
+		Executable: filepath.Clean(executable),
+		Root:       filepath.Clean(root),
+	}, true
+}
+
+// refreshStaleBundledExecutable handles Android app upgrades where the OS
+// changes applicationInfo.nativeLibraryDir (e.g. /data/app/~~random==/.../lib/arm64)
+// while state.json still points at the previous bundled executable path.
+func refreshStaleBundledExecutable(st *store.Store, bundled sourceplugin.Bundled) {
+	if st == nil {
+		return
+	}
+	cfg := st.SourcePluginConfig()
+	if !cfg.Enabled || cfg.Executable == bundled.Executable {
+		return
+	}
+	if filepath.Base(cfg.Executable) != filepath.Base(bundled.Executable) {
+		return
+	}
+	if _, err := os.Stat(cfg.Executable); err == nil {
+		return
+	}
+	cfg.Executable = bundled.Executable
+	if err := st.SetSourcePluginConfig(cfg); err != nil {
+		log.Printf("androidsources: 更新捆绑插件路径失败：%v", err)
+	}
 }

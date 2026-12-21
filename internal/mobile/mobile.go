@@ -64,6 +64,10 @@ type Config struct {
 	// MemoryLimitMiB configures runtime/debug.SetMemoryLimit in MiB.
 	// Zero uses DefaultMemoryLimitMiB (256); negative disables changing the limit.
 	MemoryLimitMiB int64 `json:"memoryLimitMiB,omitempty"`
+	// BundledSourceExecutable and BundledSourceRoot optionally point to the
+	// app-bundled Nagare Source engine binary and BT-only rules repository.
+	BundledSourceExecutable string `json:"bundledSourceExecutable,omitempty"`
+	BundledSourceRoot       string `json:"bundledSourceRoot,omitempty"`
 }
 
 // Endpoint describes the active loopback HTTP endpoint exposed to the mobile host.
@@ -231,14 +235,16 @@ func (c *Core) Start(cfg Config) (Endpoint, error) {
 	c.remoteStreamRT = newRemoteStreamTransport()
 
 	extraDeps := ExtraDeps{
-		Store:      st,
-		Player:     mobilePlayer,
-		APIHandler: apiHandler,
-		Lib:        lib,
-		DataDir:    norm.DataDir,
-		CacheDir:   norm.CacheDir,
-		Version:    norm.Version,
-		StreamBase: c.streamBase,
+		Store:                   st,
+		Player:                  mobilePlayer,
+		APIHandler:              apiHandler,
+		Lib:                     lib,
+		DataDir:                 norm.DataDir,
+		CacheDir:                norm.CacheDir,
+		Version:                 norm.Version,
+		BundledSourceExecutable: norm.BundledSourceExecutable,
+		BundledSourceRoot:       norm.BundledSourceRoot,
+		StreamBase:              c.streamBase,
 		RegisterRoutes: func(fn func(*http.ServeMux)) {
 			if fn != nil {
 				c.extraRoutes = append(c.extraRoutes, fn)
@@ -528,6 +534,14 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.MemoryLimitMiB == 0 {
 		cfg.MemoryLimitMiB = DefaultMemoryLimitMiB
+	}
+	cfg.BundledSourceExecutable = strings.TrimSpace(cfg.BundledSourceExecutable)
+	if cfg.BundledSourceExecutable != "" {
+		cfg.BundledSourceExecutable = filepath.Clean(cfg.BundledSourceExecutable)
+	}
+	cfg.BundledSourceRoot = strings.TrimSpace(cfg.BundledSourceRoot)
+	if cfg.BundledSourceRoot != "" {
+		cfg.BundledSourceRoot = filepath.Clean(cfg.BundledSourceRoot)
 	}
 	return cfg, nil
 }

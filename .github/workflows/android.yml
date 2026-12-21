@@ -9,6 +9,7 @@ on:
       - tools/gentokens/**
       - design/tokens.json
       - scripts/android/**
+      - scripts/release/**
       - scripts/ci/check-api-deps.sh
       - go.mod
       - go.sum
@@ -20,6 +21,7 @@ on:
       - tools/gentokens/**
       - design/tokens.json
       - scripts/android/**
+      - scripts/release/**
       - scripts/ci/check-api-deps.sh
       - go.mod
       - go.sum
