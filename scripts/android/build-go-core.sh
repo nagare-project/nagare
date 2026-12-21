@@ -81,8 +81,13 @@ for abi in "${ABIS[@]}"; do
 	esac
 
 	cc_path="$TOOLCHAIN_BIN/$clang_prefix"
+	cxx_path="${cc_path}++"
 	if [ ! -x "$cc_path" ]; then
 		echo "error: NDK compiler not found or not executable: $cc_path" >&2
+		exit 1
+	fi
+	if [ ! -x "$cxx_path" ]; then
+		echo "error: NDK C++ compiler not found or not executable: $cxx_path" >&2
 		exit 1
 	fi
 
@@ -97,12 +102,14 @@ for abi in "${ABIS[@]}"; do
 			GOARCH="$goarch" \
 			GOARM="$goarm" \
 			CC="$cc_path" \
+			CXX="$cxx_path" \
 			go build -buildmode=c-shared -trimpath -ldflags "-s -w -checklinkname=0" -o "$out_so" ./internal/mobile/cshared
 	else
 		CGO_ENABLED=1 \
 			GOOS=android \
 			GOARCH="$goarch" \
 			CC="$cc_path" \
+			CXX="$cxx_path" \
 			go build -buildmode=c-shared -trimpath -ldflags "-s -w -checklinkname=0" -o "$out_so" ./internal/mobile/cshared
 	fi
 
