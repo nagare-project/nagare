@@ -109,7 +109,7 @@ object Formatters {
     }
 
     fun formatFreshnessMessage(freshness: FreshnessInfo?, fetchedAtSec: Long? = null): String? {
-        if (freshness == null || (!freshness.offline && !freshness.stale)) return null
+        if (freshness == null || !freshness.offline) return null
         val epochMs = parseIsoTimestampMs(freshness.fetchedAt)
             ?: fetchedAtSec?.takeIf { it > 0L }?.times(1000L)
         if (epochMs == null || epochMs <= 0L) {

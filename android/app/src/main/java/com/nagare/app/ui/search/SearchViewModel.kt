@@ -110,6 +110,7 @@ class SearchViewModel(
 
     private var catalogSearchJob: Job? = null
     private var magnetSearchJob: Job? = null
+    private var magnetPlayJob: Job? = null
     private var nextSnackbarId = 1L
 
     init {
@@ -306,7 +307,8 @@ class SearchViewModel(
         onPlayFile: (fileId: String, title: String, episode: Int, startPosSec: Double) -> Unit,
     ) {
         if (_uiState.value.startingMagnet != null) return
-        viewModelScope.launch {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = viewModelScope.launch {
             _uiState.update { it.copy(startingMagnet = item.magnet) }
             try {
                 val res = apiClient.startTorrentPlay(
@@ -334,6 +336,8 @@ class SearchViewModel(
                         emitSnackbar("未找到可播放的视频文件")
                     }
                 }
+            } catch (err: kotlinx.coroutines.CancellationException) {
+                throw err
             } catch (err: Exception) {
                 val unavailable = err is NagareApiException && err.statusCode == HTTP_SERVICE_UNAVAILABLE
                 _uiState.update {
@@ -348,6 +352,16 @@ class SearchViewModel(
                 )
             }
         }
+    }
+
+    fun cancelMagnetPlay() {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = null
+        _uiState.update { it.copy(startingMagnet = null) }
+        viewModelScope.launch {
+            runCatching { apiClient.stopTorrent() }
+        }
+        emitSnackbar("已取消边下边播")
     }
 
     fun selectTorrentFile(
@@ -399,6 +413,8 @@ class SearchViewModel(
     }
 
     fun cancelTorrentSelection() {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = null
         _uiState.update { it.copy(pendingSelection = null, startingMagnet = null) }
         viewModelScope.launch {
             runCatching { apiClient.stopTorrent() }

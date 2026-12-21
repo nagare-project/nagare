@@ -1059,11 +1059,33 @@ private fun TorrentConfigBottomSheet(
         if (torrent == null || torrent.downloadDirIsDefault) "" else torrent.downloadDir
     }
     var downloadDir by remember(torrent) { mutableStateOf(initialCustomDir) }
+    var pickerHint by remember { mutableStateOf<String?>(null) }
     var seeding by remember(torrent) { mutableStateOf(torrent?.seeding ?: false) }
     var useDefaultTrackers by remember(torrent) { mutableStateOf(torrent?.useDefaultTrackers ?: true) }
     var portForwarding by remember(torrent) { mutableStateOf(torrent?.portForwarding ?: false) }
     var trackersText by remember(torrent) { mutableStateOf(torrent?.trackers?.joinToString("\n").orEmpty()) }
     var listenPortText by remember(torrent) { mutableStateOf((torrent?.listenPort ?: 0).toString()) }
+
+    val context = LocalContext.current
+    val downloadDirPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            val resolved = resolveDocumentTreePath(treeUri)
+            if (!resolved.isNullOrBlank()) {
+                downloadDir = resolved
+                pickerHint = null
+            } else {
+                pickerHint = "该目录提供者暂不支持直接路径映射，请手动输入本机存储路径"
+            }
+        }
+    }
 
     val engineEnabled = torrent?.enabled == true
     val controlsEnabled = engineEnabled && !saving && !clearingCache
@@ -1106,23 +1128,45 @@ private fun TorrentConfigBottomSheet(
                 )
             }
 
-            OutlinedTextField(
-                value = downloadDir,
-                onValueChange = { downloadDir = it },
-                enabled = controlsEnabled,
-                singleLine = true,
-                label = { Text("下载目录（绝对路径）") },
-                placeholder = {
-                    Text(
-                        text = torrent?.downloadDir?.takeIf { it.isNotBlank() } ?: "留空使用默认下载目录",
-                        style = NagareTextStyles.monoCaption,
-                        color = NagareColor.textTertiary,
-                    )
-                },
-                textStyle = NagareTextStyles.monoCaption,
-                colors = darkFieldColors(),
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = downloadDir,
+                    onValueChange = {
+                        downloadDir = it
+                        pickerHint = null
+                    },
+                    enabled = controlsEnabled,
+                    singleLine = true,
+                    label = { Text("下载目录（绝对路径）") },
+                    placeholder = {
+                        Text(
+                            text = torrent?.downloadDir?.takeIf { it.isNotBlank() } ?: "留空使用默认下载目录",
+                            style = NagareTextStyles.monoCaption,
+                            color = NagareColor.textTertiary,
+                        )
+                    },
+                    textStyle = NagareTextStyles.monoCaption,
+                    colors = darkFieldColors(),
+                    modifier = Modifier.weight(1f),
+                )
+                NagareOutlinedButton(
+                    text = "选择",
+                    leadingIcon = Icons.Rounded.FolderOpen,
+                    enabled = controlsEnabled,
+                    onClick = { downloadDirPicker.launch(null) },
+                )
+            }
+            if (!pickerHint.isNullOrBlank()) {
+                Text(
+                    text = pickerHint!!,
+                    style = NagareTextStyles.caption,
+                    color = NagareColor.warning,
+                )
+            }
             Text(
                 text = "留空使用默认目录；未完成的下载放在 .nagare-incomplete 子目录，完成后自动加入媒体库。",
                 style = NagareTextStyles.caption,

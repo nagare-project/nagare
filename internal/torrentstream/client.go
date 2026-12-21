@@ -208,6 +208,14 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 	tc.NoDefaultPortForwarding = !cfg.PortForwarding
 	tc.ListenPort = cfg.ListenPort
 	tc.MaxUnverifiedBytes = maxUnverifiedBytes
+	// 边下边播在国内网络下经常遇到不可达海外节点，缩短拨号/握手超时并扩大半开槽位，
+	// 避免死节点占满默认 25 槽长达 20 秒拖慢 metadata 与起播缓冲。
+	tc.EstablishedConnsPerTorrent = 80
+	tc.HalfOpenConnsPerTorrent = 40
+	tc.TotalHalfOpenConns = 80
+	tc.NominalDialTimeout = 8 * time.Second
+	tc.MinDialTimeout = 3 * time.Second
+	tc.HandshakesTimeout = 4 * time.Second
 	// DHT 与 PEX 保持默认开启：本体不内置 tracker，peer 发现全靠这两者。
 	//
 	// ⚠️ 私有种子（BEP 27）：anacrolix 从 v1.62.0 起会在【拿到 info 之后】对私有种子

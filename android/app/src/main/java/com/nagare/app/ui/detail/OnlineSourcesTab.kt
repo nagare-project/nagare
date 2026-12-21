@@ -99,6 +99,7 @@ fun OnlineSourcesTab(
     onResolveEpisode: (Int) -> Unit,
     onStopSearch: () -> Unit,
     onPlayCandidate: (SourceCandidate) -> Unit,
+    onCancelPlay: () -> Unit = {},
     onSelectTorrentFile: (TorrentFile) -> Unit,
     onDismissTorrentSelection: () -> Unit,
     onOpenSources: () -> Unit,
@@ -277,6 +278,7 @@ fun OnlineSourcesTab(
                 onToggleErrors = { errorsExpanded = !errorsExpanded },
                 onStopSearch = onStopSearch,
                 onPlayCandidate = onPlayCandidate,
+                onCancelPlay = onCancelPlay,
                 onOpenSources = onOpenSources,
             )
         }
@@ -482,6 +484,7 @@ private fun OnlineCandidateResultsCard(
     onToggleErrors: () -> Unit,
     onStopSearch: () -> Unit,
     onPlayCandidate: (SourceCandidate) -> Unit,
+    onCancelPlay: () -> Unit,
     onOpenSources: () -> Unit,
 ) {
     NagareCard {
@@ -620,6 +623,7 @@ private fun OnlineCandidateResultsCard(
                             starting = state.startingCandidateId == candidate.id,
                             busyAny = state.startingCandidateId != null,
                             onPlay = { onPlayCandidate(candidate) },
+                            onCancelPlay = onCancelPlay,
                         )
                     }
                 }
@@ -642,6 +646,7 @@ private fun OnlineCandidateRow(
     starting: Boolean,
     busyAny: Boolean,
     onPlay: () -> Unit,
+    onCancelPlay: () -> Unit,
 ) {
     val isTorrent = candidate.transport.type.equals("torrent", ignoreCase = true)
     val sourceName = pluginSources.firstOrNull { it.id == candidate.sourceId }?.name ?: candidate.sourceId
@@ -724,15 +729,15 @@ private fun OnlineCandidateRow(
         }
 
         Button(
-            onClick = onPlay,
-            enabled = !busyAny,
+            onClick = if (starting) onCancelPlay else onPlay,
+            enabled = starting || !busyAny,
             modifier = Modifier
                 .defaultMinSize(minHeight = NagareLayout.touchMin)
                 .alpha(if (!busyAny || starting) 1f else 0.45f),
             shape = RoundedCornerShape(NagareRadius.sm),
             colors = ButtonDefaults.buttonColors(
-                containerColor = NagareColor.accentFill,
-                contentColor = NagareColor.text,
+                containerColor = if (starting) NagareColor.bgFill else NagareColor.accentFill,
+                contentColor = if (starting) NagareColor.error else NagareColor.text,
                 disabledContainerColor = NagareColor.accentFill,
                 disabledContentColor = NagareColor.text,
             ),
@@ -740,9 +745,9 @@ private fun OnlineCandidateRow(
         ) {
             if (starting) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(15.dp),
                     strokeWidth = 2.dp,
-                    color = NagareColor.text,
+                    color = NagareColor.error,
                 )
             } else {
                 Icon(
@@ -753,7 +758,7 @@ private fun OnlineCandidateRow(
             }
             Spacer(Modifier.width(4.dp))
             Text(
-                text = if (starting) "启动中" else "播放",
+                text = if (starting) "取消" else "播放",
                 style = NagareTextStyles.label,
             )
         }

@@ -627,6 +627,7 @@ fun DetailScreen(
                                 onPlayCandidate = { candidate ->
                                     vm.playOnlineCandidate(candidate, onPlayEpisode)
                                 },
+                                onCancelPlay = { vm.cancelOnlinePlay() },
                                 onSelectTorrentFile = { file ->
                                     vm.selectOnlineTorrentFile(file, onPlayEpisode)
                                 },
@@ -870,6 +871,7 @@ fun DetailScreen(
                     onPlayEpisode(fileId, title, ep, pos)
                 }
             },
+            onCancelPlayMagnet = { vm.cancelMagnetPlay() },
             onSelectTorrentFile = { file ->
                 vm.selectMagnetTorrentFile(file) { fileId, title, ep, pos ->
                     showMagnetSheet = false

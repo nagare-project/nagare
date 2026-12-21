@@ -221,6 +221,7 @@ fun SearchScreen(
                         onRetrySearch = { vm.retryActiveSearch() },
                         onOpenTorrents = onOpenTorrents,
                         onPlayMagnet = { item -> vm.playMagnet(item, onPlayFile) },
+                        onCancelPlayMagnet = { vm.cancelMagnetPlay() },
                         onDownloadMagnet = { item -> vm.downloadMagnet(item) },
                         onCopyMagnet = { item ->
                             clipboardManager.setText(AnnotatedString(item.magnet))
@@ -588,6 +589,7 @@ private fun MagnetSearchContent(
     onRetrySearch: () -> Unit,
     onOpenTorrents: () -> Unit,
     onPlayMagnet: (MagnetSearchItem) -> Unit,
+    onCancelPlayMagnet: () -> Unit,
     onDownloadMagnet: (MagnetSearchItem) -> Unit,
     onCopyMagnet: (MagnetSearchItem) -> Unit,
 ) {
@@ -712,6 +714,7 @@ private fun MagnetSearchContent(
                         isDownloading = isDownloading,
                         isDownloaded = isDownloaded,
                         onPlay = { onPlayMagnet(item) },
+                        onCancelPlay = onCancelPlayMagnet,
                         onDownload = { onDownloadMagnet(item) },
                         onCopy = { onCopyMagnet(item) },
                         modifier = Modifier.padding(horizontal = NagareSpacing.md),
@@ -951,6 +954,7 @@ private fun MagnetResultCard(
     isDownloading: Boolean,
     isDownloaded: Boolean,
     onPlay: () -> Unit,
+    onCancelPlay: () -> Unit,
     onDownload: () -> Unit,
     onCopy: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1019,16 +1023,16 @@ private fun MagnetResultCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
-                    onClick = onPlay,
-                    enabled = playEnabled,
+                    onClick = if (isStartingThis) onCancelPlay else onPlay,
+                    enabled = isStartingThis || playEnabled,
                     modifier = Modifier
                         .weight(1f)
                         .defaultMinSize(minHeight = NagareLayout.touchMin)
-                        .alpha(if (playEnabled) 1f else 0.35f),
+                        .alpha(if (isStartingThis || playEnabled) 1f else 0.35f),
                     shape = RoundedCornerShape(NagareRadius.sm),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = NagareColor.accentFill,
-                        contentColor = NagareColor.text,
+                        containerColor = if (isStartingThis) NagareColor.bgFill else NagareColor.accentFill,
+                        contentColor = if (isStartingThis) NagareColor.error else NagareColor.text,
                         disabledContainerColor = NagareColor.accentFill,
                         disabledContentColor = NagareColor.text,
                     ),
@@ -1038,7 +1042,7 @@ private fun MagnetResultCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = NagareColor.text,
+                            color = NagareColor.error,
                         )
                     } else {
                         Icon(
@@ -1049,7 +1053,7 @@ private fun MagnetResultCard(
                     }
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (isStartingThis) "准备中…" else "边下边播",
+                        text = if (isStartingThis) "取消准备" else "边下边播",
                         style = NagareTextStyles.label,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

@@ -213,6 +213,8 @@ class DetailViewModel(
     private var onlineSearchJob: Job? = null
     private var magnetLocalJob: Job? = null
     private var magnetPluginJob: Job? = null
+    private var onlinePlayJob: Job? = null
+    private var magnetPlayJob: Job? = null
 
     init {
         refresh()
@@ -614,7 +616,8 @@ class DetailViewModel(
             .filter { it.isNotEmpty() && !it.equals(displayTitle, ignoreCase = true) }
             .distinct()
 
-        viewModelScope.launch {
+        onlinePlayJob?.cancel()
+        onlinePlayJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(onlineSources = it.onlineSources.copy(startingCandidateId = candidate.id))
             }
@@ -697,7 +700,8 @@ class DetailViewModel(
             .filter { it.isNotEmpty() && !it.equals(displayTitle, ignoreCase = true) }
             .distinct()
 
-        viewModelScope.launch {
+        onlinePlayJob?.cancel()
+        onlinePlayJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(onlineSources = it.onlineSources.copy(startingCandidateId = candidate.id))
             }
@@ -743,10 +747,23 @@ class DetailViewModel(
         }
     }
 
+    fun cancelOnlinePlay() {
+        onlinePlayJob?.cancel()
+        onlinePlayJob = null
+        _uiState.update {
+            it.copy(onlineSources = it.onlineSources.copy(startingCandidateId = null))
+        }
+        viewModelScope.launch { runCatching { apiClient.stopTorrent() } }
+        showToast("已取消播放准备")
+    }
+
     fun dismissOnlineTorrentSelection() {
+        onlinePlayJob?.cancel()
+        onlinePlayJob = null
         _uiState.update {
             it.copy(
                 onlineSources = it.onlineSources.copy(
+                    startingCandidateId = null,
                     pendingTorrentCandidate = null,
                     pendingTorrentFiles = emptyList(),
                 ),
@@ -1041,7 +1058,8 @@ class DetailViewModel(
         ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val episodeHint = if (item.kind == "batch") null else item.episode
 
-        viewModelScope.launch {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(magnetSheet = it.magnetSheet.copy(startingMagnetKey = row.key))
             }
@@ -1108,7 +1126,8 @@ class DetailViewModel(
             .distinct()
         val episodeHint = file.episode ?: item.episode
 
-        viewModelScope.launch {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(magnetSheet = it.magnetSheet.copy(startingMagnetKey = releaseKey(item)))
             }
@@ -1150,7 +1169,19 @@ class DetailViewModel(
         }
     }
 
+    fun cancelMagnetPlay() {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = null
+        _uiState.update {
+            it.copy(magnetSheet = it.magnetSheet.copy(startingMagnetKey = null))
+        }
+        viewModelScope.launch { runCatching { apiClient.stopTorrent() } }
+        showToast("已取消边下边播")
+    }
+
     fun cancelMagnetTorrentSelection() {
+        magnetPlayJob?.cancel()
+        magnetPlayJob = null
         _uiState.update {
             it.copy(
                 magnetSheet = it.magnetSheet.copy(

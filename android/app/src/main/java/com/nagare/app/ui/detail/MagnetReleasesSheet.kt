@@ -91,6 +91,7 @@ fun MagnetReleasesSheet(
     onSelectSubtitleFilter: (MagnetSubtitleFilter) -> Unit,
     onSelectFansub: (String?) -> Unit,
     onPlayMagnet: (MagnetRowItem) -> Unit,
+    onCancelPlayMagnet: () -> Unit = {},
     onSelectTorrentFile: (TorrentFile) -> Unit,
     onCancelTorrentSelection: () -> Unit,
     onDownloadMagnet: (MagnetRowItem) -> Unit,
@@ -442,6 +443,7 @@ fun MagnetReleasesSheet(
                                     isDownloading = isDownloading,
                                     isDownloaded = isDownloaded,
                                     onPlay = { onPlayMagnet(row) },
+                                    onCancelPlay = onCancelPlayMagnet,
                                     onDownload = { onDownloadMagnet(row) },
                                     onCopy = {
                                         val link = row.item.magnet.ifBlank { row.item.torrentUrl.orEmpty() }
@@ -503,6 +505,7 @@ private fun MagnetReleaseCard(
     isDownloading: Boolean,
     isDownloaded: Boolean,
     onPlay: () -> Unit,
+    onCancelPlay: () -> Unit,
     onDownload: () -> Unit,
     onCopy: () -> Unit,
 ) {
@@ -583,16 +586,16 @@ private fun MagnetReleaseCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
-                    onClick = onPlay,
-                    enabled = playEnabled,
+                    onClick = if (isStarting) onCancelPlay else onPlay,
+                    enabled = isStarting || playEnabled,
                     modifier = Modifier
                         .weight(1f)
                         .defaultMinSize(minHeight = NagareLayout.touchMin)
                         .alpha(if (playEnabled || isStarting) 1f else 0.45f),
                     shape = RoundedCornerShape(NagareRadius.sm),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = NagareColor.accentFill,
-                        contentColor = NagareColor.text,
+                        containerColor = if (isStarting) NagareColor.bgFill else NagareColor.accentFill,
+                        contentColor = if (isStarting) NagareColor.error else NagareColor.text,
                         disabledContainerColor = NagareColor.accentFill,
                         disabledContentColor = NagareColor.text,
                     ),
@@ -602,7 +605,7 @@ private fun MagnetReleaseCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = NagareColor.text,
+                            color = NagareColor.error,
                         )
                     } else {
                         Icon(
@@ -613,7 +616,7 @@ private fun MagnetReleaseCard(
                     }
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (isStarting) "准备中…" else "边下边播",
+                        text = if (isStarting) "取消准备" else "边下边播",
                         style = NagareTextStyles.label,
                         maxLines = 1,
                     )
