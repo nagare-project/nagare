@@ -279,3 +279,36 @@ func isSafePublicTrackerURL(raw string) bool {
 		return false
 	}
 }
+
+// TrackerSyncer manages cached async refreshes of public trackers outside the
+// torrent piece cache directory.
+type TrackerSyncer struct {
+	inner *trackerSyncer
+}
+
+// NewTrackerSyncer creates a public tracker syncer backed by cacheDir.
+func NewTrackerSyncer(ctx context.Context, cacheDir string) *TrackerSyncer {
+	return &TrackerSyncer{inner: newTrackerSyncer(ctx, cacheDir)}
+}
+
+// EnsureFresh triggers a non-blocking refresh when the cache is missing or stale.
+func (t *TrackerSyncer) EnsureFresh() {
+	if t != nil {
+		t.inner.EnsureFresh()
+	}
+}
+
+// Trackers returns cached/fetched public trackers or DefaultTrackers as fallback.
+func (t *TrackerSyncer) Trackers() []string {
+	if t == nil {
+		return append([]string(nil), DefaultTrackers...)
+	}
+	return t.inner.Trackers()
+}
+
+// Wait blocks until any in-flight refresh goroutine exits.
+func (t *TrackerSyncer) Wait() {
+	if t != nil {
+		t.inner.Wait()
+	}
+}

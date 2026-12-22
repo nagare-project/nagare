@@ -244,3 +244,60 @@ func TestBackendSetConfigAndRestartRequired(t *testing.T) {
 	assert.False(t, restart)
 	assert.False(t, b.RestartRequired())
 }
+
+func TestBackendMergesSyncedTrackers(t *testing.T) {
+	const cachedTracker = "udp://cached-sync.example:6969/announce"
+	writeTrackerCache := func(t *testing.T, cacheDir string) {
+		t.Helper()
+		dir := filepath.Join(filepath.Dir(cacheDir), "torrent-trackers")
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		payload := `{"fetchedAt":"` + time.Now().UTC().Format(time.RFC3339) + `","trackers":["` + cachedTracker + `"]}`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "best.json"), []byte(payload), 0o600))
+	}
+
+	t.Run("autoUpdateTrackers enabled", func(t *testing.T) {
+		tw := newRQBitTwin(t, testInfohash, "Show - 01", []twinFile{
+			{path: "Show - 01.mkv", data: deterministicBytes(64*1024, 3)},
+		})
+		b, cacheDir, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{AutoUpdateTrackers: false})
+		writeTrackerCache(t, cacheDir)
+
+		// Recreate trackerSync over the pre-populated cache, then enable AutoUpdateTrackers.
+		b.trackerSync = torrentstream.NewTrackerSyncer(b.rootCtx, filepath.Join(filepath.Dir(cacheDir), "torrent-trackers"))
+		_, err := b.SetConfig(torrentstream.Config{AutoUpdateTrackers: true})
+		require.NoError(t, err)
+
+		_, err = b.Prepare(context.Background(), torrentstream.PrepareRequest{
+			Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+			FileIndex: -1,
+		})
+		require.NoError(t, err)
+
+		tw.mu.Lock()
+		magnets := append([]string(nil), tw.addedMagnets...)
+		tw.mu.Unlock()
+		require.NotEmpty(t, magnets)
+		assert.Contains(t, magnets[len(magnets)-1], "cached-sync.example")
+	})
+
+	t.Run("autoUpdateTrackers disabled", func(t *testing.T) {
+		tw := newRQBitTwin(t, testInfohash, "Show - 01", []twinFile{
+			{path: "Show - 01.mkv", data: deterministicBytes(64*1024, 4)},
+		})
+		b, cacheDir, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{AutoUpdateTrackers: false})
+		writeTrackerCache(t, cacheDir)
+		b.trackerSync = torrentstream.NewTrackerSyncer(b.rootCtx, filepath.Join(filepath.Dir(cacheDir), "torrent-trackers"))
+
+		_, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+			Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+			FileIndex: -1,
+		})
+		require.NoError(t, err)
+
+		tw.mu.Lock()
+		magnets := append([]string(nil), tw.addedMagnets...)
+		tw.mu.Unlock()
+		require.NotEmpty(t, magnets)
+		assert.NotContains(t, magnets[len(magnets)-1], "cached-sync.example")
+	})
+}

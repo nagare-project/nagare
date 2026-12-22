@@ -25,10 +25,11 @@ const cacheStatInterval = 2 * time.Second
 
 // Backend implements torrentstream.Runtime using a managed rqbit sidecar process.
 type Backend struct {
-	cacheDir   string
-	streamBase func() string
-	api        *apiClient
-	proc       *processManager
+	cacheDir    string
+	streamBase  func() string
+	api         *apiClient
+	proc        *processManager
+	trackerSync *torrentstream.TrackerSyncer
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -86,12 +87,18 @@ func New(opts Options) (*Backend, error) {
 	api := newAPIClient()
 	pm := newProcessManager(binPath, opts.CacheDir, runtimeDir, opts.ExtraArgs, opts.StartupTimeout, defaultProbeReady)
 	rootCtx, rootCancel := context.WithCancel(context.Background())
+	trackerDir := filepath.Join(filepath.Dir(opts.CacheDir), "torrent-trackers")
+	trackerSync := torrentstream.NewTrackerSyncer(rootCtx, trackerDir)
+	if cfg.AutoUpdateTrackers {
+		trackerSync.EnsureFresh()
+	}
 
 	b := &Backend{
 		cacheDir:     opts.CacheDir,
 		streamBase:   base,
 		api:          api,
 		proc:         pm,
+		trackerSync:  trackerSync,
 		rootCtx:      rootCtx,
 		rootCancel:   rootCancel,
 		cfg:          cfg,
@@ -100,6 +107,7 @@ func New(opts Options) (*Backend, error) {
 
 	if err := b.purgeCache(); err != nil {
 		rootCancel()
+		trackerSync.Wait()
 		return nil, err
 	}
 	return b, nil
@@ -220,7 +228,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		entries = entriesFromMetaInfo(&info)
 	} else {
 		// List-only inspect on magnet first to obtain file list & infohash.
-		magnetWithTrackers := appendTrackersToMagnet(cleanMagnet, cfg.Trackers)
+		magnetWithTrackers := appendTrackersToMagnet(cleanMagnet, b.effectiveTrackers(cfg))
 		listResp, err := b.api.AddTorrent(ctx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
 			IsURL:     true,
 			ListOnly:  true,
@@ -282,7 +290,7 @@ func (b *Backend) finishPrepare(ctx context.Context, s *session, baseURL string,
 		body = s.torrentBytes
 		isURL = false
 	} else {
-		body = []byte(appendTrackersToMagnet(s.cleanMagnet, cfg.Trackers))
+		body = []byte(appendTrackersToMagnet(s.cleanMagnet, b.effectiveTrackers(cfg)))
 		isURL = true
 	}
 
@@ -513,6 +521,10 @@ func (b *Backend) SetConfig(c torrentstream.Config) (bool, error) {
 	active := b.sess != nil
 	b.mu.Unlock()
 
+	if c.AutoUpdateTrackers && b.trackerSync != nil {
+		b.trackerSync.EnsureFresh()
+	}
+
 	if !configNeedsSidecarRestart(c, old) {
 		return b.RestartRequired(), nil
 	}
@@ -569,6 +581,7 @@ func (b *Backend) Close() error {
 	if b.rootCancel != nil {
 		b.rootCancel()
 	}
+	b.trackerSync.Wait()
 
 	b.prepMu.Lock()
 	defer b.prepMu.Unlock()
@@ -586,6 +599,15 @@ func (b *Backend) isClosed() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.closed
+}
+
+func (b *Backend) effectiveTrackers(cfg torrentstream.Config) []string {
+	merged := append([]string(nil), cfg.Trackers...)
+	if cfg.AutoUpdateTrackers && b.trackerSync != nil {
+		merged = append(merged, b.trackerSync.Trackers()...)
+	}
+	normalized, _ := torrentstream.NormalizeTrackers(merged)
+	return normalized
 }
 
 func (b *Backend) snapshotConfig() torrentstream.Config {

@@ -5,6 +5,8 @@ package rqbit
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -24,16 +26,16 @@ import (
 
 const (
 	opSwitch            = "torrentstream.switch"
-	bufferStartBytes    = 8 * 1024 * 1024
 	statusPollInterval  = 200 * time.Millisecond
 	pendingGateCap      = 0.99
-	hash16MTimeout      = 20 * time.Second
+	hash16MTimeout      = 45 * time.Second
 	deleteActionTimeout = 3 * time.Second
 )
 
 var (
-	awaitingTTL   = 10 * time.Minute
-	bufferTimeout = 120 * time.Second
+	bufferStartBytes = 8 * 1024 * 1024
+	awaitingTTL      = 10 * time.Minute
+	bufferTimeout    = 120 * time.Second
 )
 
 type retiredFile struct {
@@ -80,6 +82,7 @@ type session struct {
 	awaitTimer *time.Timer
 	writeErr   string
 	closed     bool
+	prefetch   *headPrefetch
 
 	peers    int
 	seeders  int
@@ -113,22 +116,49 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 	if fileSize <= 0 {
 		sum, err := library.Hash16MFrom(bytes.NewReader(nil))
 		if err != nil {
+			log.Printf("rqbit: Hash16M 失败（%s/%d）：%v", infohash, index, err)
 			return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 				"无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配", err)
 		}
 		return sum, nil
 	}
 
-	limit := min(int64(library.Hash16MBytes), fileSize)
-	rangeHdr := fmt.Sprintf("bytes=0-%d", limit-1)
-
 	hCtx, cancel := context.WithTimeout(ctx, hash16MTimeout)
 	defer cancel()
 	stopWatch := context.AfterFunc(s.ctx, cancel)
 	defer stopWatch()
 
+	if hp := s.activePrefetch(infohash, index); hp != nil {
+		select {
+		case <-hp.doneCh:
+			hp.mu.Lock()
+			sum, hashErr := hp.hash, hp.hashErr
+			hp.mu.Unlock()
+			if hashErr == nil && sum != "" {
+				return sum, nil
+			}
+			if hashErr != nil && hCtx.Err() == nil && !s.isClosed() {
+				log.Printf("rqbit: 预取 Hash16M 失败，尝试重新拉取头部（%s/%d）：%v", infohash, index, hashErr)
+			}
+		case <-hCtx.Done():
+			log.Printf("rqbit: Hash16M 等待预取超时（%s/%d）：%v", infohash, index, hCtx.Err())
+			return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
+				"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", hCtx.Err())
+		}
+	}
+
+	if hCtx.Err() != nil {
+		log.Printf("rqbit: Hash16M 上下文已结束（%s/%d）：%v", infohash, index, hCtx.Err())
+		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
+			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", hCtx.Err())
+	}
+
+	limit := min(int64(library.Hash16MBytes), fileSize)
+	rangeHdr := fmt.Sprintf("bytes=0-%d", limit-1)
+
 	resp, err := s.backend.api.OpenStream(hCtx, baseURL, tid, fileIdx, rangeHdr)
 	if err != nil {
+		log.Printf("rqbit: Hash16M 打开流失败（%s/%d）：%v", infohash, index, err)
 		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
 	}
@@ -136,12 +166,15 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAPIErrorBodyBytes))
+		err := fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
+		log.Printf("rqbit: Hash16M 失败（%s/%d）：%v", infohash, index, err)
 		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
 			"无法读取头部数据", "弹幕会退回按文件名匹配")
 	}
 
-	sum, err := library.Hash16MFrom(io.LimitReader(resp.Body, int64(library.Hash16MBytes)))
+	sum, err := hashExactPrefix(resp.Body, limit)
 	if err != nil {
+		log.Printf("rqbit: Hash16M 读取失败（%s/%d）：%v", infohash, index, err)
 		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
 	}
@@ -244,10 +277,201 @@ func (s *session) close() (baseURL string, tid int, hasTorrent bool) {
 	baseURL, tid, hasTorrent = s.baseURL, s.torrentID, s.hasTorrent
 	s.retired = nil
 	s.phase = torrentstream.PhaseIdle
+	prev := s.prefetch
+	s.prefetch = nil
 	s.mu.Unlock()
 
+	if prev != nil {
+		prev.cancel()
+	}
 	s.cancel()
 	return baseURL, tid, hasTorrent
+}
+
+type headPrefetch struct {
+	infohash string
+	index    int
+	cancel   context.CancelFunc
+	gateCh   chan struct{}
+	doneCh   chan struct{}
+	gateOnce sync.Once
+	doneOnce sync.Once
+
+	mu      sync.Mutex
+	read    int64
+	gateErr error
+	hash    string
+	hashErr error
+}
+
+func (hp *headPrefetch) closeGate(err error) {
+	hp.gateOnce.Do(func() {
+		if err != nil {
+			hp.mu.Lock()
+			if hp.gateErr == nil {
+				hp.gateErr = err
+			}
+			hp.mu.Unlock()
+		}
+		close(hp.gateCh)
+	})
+}
+
+func (hp *headPrefetch) finish(hash string, err error) {
+	hp.closeGate(err)
+	hp.doneOnce.Do(func() {
+		hp.mu.Lock()
+		hp.hash = hash
+		hp.hashErr = err
+		hp.mu.Unlock()
+		close(hp.doneCh)
+	})
+}
+
+func (hp *headPrefetch) bufferedRatio(gate int64) float64 {
+	if gate <= 0 {
+		return 1
+	}
+	hp.mu.Lock()
+	read := hp.read
+	hp.mu.Unlock()
+	if read >= gate {
+		return 1
+	}
+	return min(float64(read)/float64(gate), pendingGateCap)
+}
+
+func (s *session) clearPrefetch() {
+	s.mu.Lock()
+	prev := s.prefetch
+	s.prefetch = nil
+	s.mu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
+}
+
+func (s *session) activePrefetch(infohash string, index int) *headPrefetch {
+	s.mu.Lock()
+	hp := s.prefetch
+	s.mu.Unlock()
+	if hp == nil || !strings.EqualFold(hp.infohash, infohash) || hp.index != index {
+		return nil
+	}
+	return hp
+}
+
+func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
+	s.mu.Lock()
+	prev := s.prefetch
+	infohash := s.infohash
+	index := s.index
+	baseURL := s.baseURL
+	tid := s.torrentID
+	fileSize := s.fileSize
+	closed := s.closed || !s.hasTorrent || baseURL == "" || index < 0
+	if prev != nil {
+		s.prefetch = nil
+	}
+	if closed {
+		s.mu.Unlock()
+		if prev != nil {
+			prev.cancel()
+		}
+		return nil, 0
+	}
+
+	gate := int64(bufferStartBytes)
+	if fileSize > 0 && fileSize < gate {
+		gate = fileSize
+	}
+
+	pCtx, cancel := context.WithCancel(s.ctx)
+	hp := &headPrefetch{
+		infohash: infohash,
+		index:    index,
+		cancel:   cancel,
+		gateCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+	}
+	s.prefetch = hp
+	s.mu.Unlock()
+
+	if prev != nil {
+		prev.cancel()
+	}
+
+	if fileSize <= 0 {
+		sum, err := library.Hash16MFrom(bytes.NewReader(nil))
+		hp.finish(sum, err)
+		return hp, 0
+	}
+
+	go s.runHeadPrefetch(pCtx, hp, baseURL, tid, index, fileSize, gate)
+	return hp, gate
+}
+
+func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL string, tid, fileIdx int, fileSize, gate int64) {
+	limit := min(int64(library.Hash16MBytes), fileSize)
+	rangeHdr := fmt.Sprintf("bytes=0-%d", limit-1)
+
+	resp, err := s.backend.api.OpenStream(ctx, baseURL, tid, fileIdx, rangeHdr)
+	if err != nil {
+		hp.finish("", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAPIErrorBodyBytes))
+		hp.finish("", fmt.Errorf("unexpected HTTP %d", resp.StatusCode))
+		return
+	}
+
+	h := md5.New()
+	buf := make([]byte, 32*1024)
+	var total int64
+	for total < limit {
+		toRead := int64(len(buf))
+		if rem := limit - total; rem < toRead {
+			toRead = rem
+		}
+		n, readErr := resp.Body.Read(buf[:toRead])
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			total += int64(n)
+			hp.mu.Lock()
+			hp.read = total
+			hp.mu.Unlock()
+			if total >= gate {
+				hp.closeGate(nil)
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF && total >= limit {
+				break
+			}
+			if readErr == io.EOF {
+				hp.finish("", io.ErrUnexpectedEOF)
+				return
+			}
+			hp.finish("", readErr)
+			return
+		}
+	}
+	hp.finish(hex.EncodeToString(h.Sum(nil)), nil)
+}
+
+func hashExactPrefix(r io.Reader, limit int64) (string, error) {
+	h := md5.New()
+	n, err := io.Copy(h, io.LimitReader(r, limit))
+	if err != nil {
+		return "", err
+	}
+	if n < limit {
+		return "", io.ErrUnexpectedEOF
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *session) isClosed() bool {
@@ -340,27 +564,79 @@ func (s *session) waitBuffered(ctx context.Context) error {
 	tick := time.NewTicker(statusPollInterval)
 	defer tick.Stop()
 
-	for {
-		if err := s.refresh(ctx); err == nil {
-			s.mu.Lock()
-			errMsg := s.writeErr
-			buffered := s.buffered
-			s.mu.Unlock()
-			if errMsg != "" {
-				return errs.New(errs.CategoryTorrent, "torrentstream.buffer", errMsg, "换一条资源或稍后重试")
-			}
-			if buffered >= 1.0 {
-				return nil
-			}
-		}
+	hp, gate := s.startHeadPrefetch()
+	if hp == nil {
+		return errSessionStopped()
+	}
 
+	abortPrefetch := func() {
+		s.mu.Lock()
+		if s.prefetch == hp {
+			s.prefetch = nil
+		}
+		s.mu.Unlock()
+		hp.cancel()
+	}
+
+	updateStats := func() (string, error) {
+		_ = s.refresh(ctx)
+		ratio := hp.bufferedRatio(gate)
+		s.mu.Lock()
+		errMsg := s.writeErr
+		if !s.closed && s.prefetch == hp {
+			s.buffered = ratio
+		}
+		s.mu.Unlock()
+		if errMsg != "" {
+			abortPrefetch()
+			return "", errs.New(errs.CategoryTorrent, "torrentstream.buffer", errMsg, "换一条资源或稍后重试")
+		}
+		return "", nil
+	}
+
+	if _, err := updateStats(); err != nil {
+		return err
+	}
+
+	for {
 		select {
+		case <-hp.gateCh:
+			hp.mu.Lock()
+			gateErr := hp.gateErr
+			hp.mu.Unlock()
+			if gateErr != nil {
+				abortPrefetch()
+				if ctx.Err() != nil {
+					return errRequestCanceled(ctx.Err())
+				}
+				if s.ctx.Err() != nil || s.isClosed() {
+					return errSessionStopped()
+				}
+				return errs.Wrap(errs.CategoryTorrent, "torrentstream.buffer",
+					"起播缓冲读取失败", "换一条资源或稍后重试", gateErr)
+			}
+			s.mu.Lock()
+			if !s.closed {
+				s.buffered = 1
+			}
+			s.mu.Unlock()
+			return nil
+
 		case <-tick.C:
+			if _, err := updateStats(); err != nil {
+				return err
+			}
+
 		case <-ctx.Done():
+			abortPrefetch()
 			return errRequestCanceled(ctx.Err())
+
 		case <-s.ctx.Done():
+			abortPrefetch()
 			return errSessionStopped()
+
 		case <-timeout.C:
+			abortPrefetch()
 			return errs.New(errs.CategoryTorrent, "torrentstream.buffer",
 				"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
 		}
@@ -502,6 +778,7 @@ func (b *Backend) switchFile(ctx context.Context, from *torrentstream.Source, di
 	}
 
 	if before.index != target.Index {
+		s.clearPrefetch()
 		item := target.Item
 		item.FileID = torrentstream.TorrentFileID(infohash, target.Index)
 
@@ -606,6 +883,8 @@ func (s *session) restore(before fileSnapshot) {
 		s.mu.Unlock()
 		return
 	}
+	prev := s.prefetch
+	s.prefetch = nil
 	baseURL := s.baseURL
 	tid := s.torrentID
 	s.index = before.index
@@ -613,6 +892,10 @@ func (s *session) restore(before fileSnapshot) {
 	s.fileSize = before.size
 	s.retired = before.retired
 	s.mu.Unlock()
+
+	if prev != nil {
+		prev.cancel()
+	}
 
 	if baseURL != "" {
 		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)

@@ -50,6 +50,8 @@ type rqbitTwin struct {
 	deletedIDs      []int
 	streamDelay     time.Duration
 	streamHangHead  bool
+	streamHangAfter int64
+	streamHeadCalls int
 	nextID          int
 	activeID        int
 	activeOnlyFiles []int
@@ -218,10 +220,30 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		data := tw.files[idx].data
 		delay := tw.streamDelay
-		hang := tw.streamHangHead && strings.HasPrefix(r.Header.Get("Range"), "bytes=0-")
+		isHead := strings.HasPrefix(r.Header.Get("Range"), "bytes=0-")
+		if isHead {
+			tw.streamHeadCalls++
+		}
+		hang := tw.streamHangHead && isHead
+		hangAfter := int64(-1)
+		if isHead && tw.streamHangAfter > 0 {
+			hangAfter = tw.streamHangAfter
+		}
 		tw.mu.Unlock()
 
 		if hang {
+			<-r.Context().Done()
+			return
+		}
+		if hangAfter > 0 && hangAfter < int64(len(data)) {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[:hangAfter])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
 			<-r.Context().Done()
 			return
 		}
@@ -554,9 +576,15 @@ func TestContractMultiFileSelectionSubtitlesAndEpisodeSwitching(t *testing.T) {
 }
 
 func TestContractHash16MTimeoutFallback(t *testing.T) {
+	prevGate := bufferStartBytes
+	bufferStartBytes = 64 * 1024
+	t.Cleanup(func() { bufferStartBytes = prevGate })
+
 	tw := newRQBitTwin(t, testInfohash, "Show - 01", []twinFile{
-		{path: "Show - 01.mkv", data: deterministicBytes(64*1024, 9)},
+		{path: "Show - 01.mkv", data: deterministicBytes(256*1024, 9)},
 	})
+	tw.streamHangAfter = 64 * 1024
+
 	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
 
 	res, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
@@ -564,10 +592,7 @@ func TestContractHash16MTimeoutFallback(t *testing.T) {
 		FileIndex: -1,
 	})
 	require.NoError(t, err)
-
-	tw.mu.Lock()
-	tw.streamHangHead = true
-	tw.mu.Unlock()
+	require.NotNil(t, res.Source)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -577,6 +602,37 @@ func TestContractHash16MTimeoutFallback(t *testing.T) {
 	require.ErrorAs(t, err, &ce)
 	assert.Equal(t, errs.CategoryTorrent, ce.Category)
 	assert.Contains(t, ce.Recovery, "弹幕")
+}
+
+func TestContractPreparePrefetchesHeadAndReusesHash16M(t *testing.T) {
+	prevGate := bufferStartBytes
+	bufferStartBytes = 64 * 1024
+	t.Cleanup(func() { bufferStartBytes = prevGate })
+
+	payload := deterministicBytes(256*1024, 11)
+	tw := newRQBitTwin(t, testInfohash, "Show - 01", []twinFile{
+		{path: "Show - 01.mkv", data: payload},
+	})
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	res, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+		Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+		FileIndex: -1,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res.Source)
+
+	got, err := res.Source.Hash16M(context.Background())
+	require.NoError(t, err)
+
+	want, err := library.Hash16MFrom(bytes.NewReader(payload))
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	tw.mu.Lock()
+	headCalls := tw.streamHeadCalls
+	tw.mu.Unlock()
+	assert.Equal(t, 1, headCalls, "Prepare head prefetch and Hash16M should share a single stream")
 }
 
 func TestContractStreamContextCancellationPropagates(t *testing.T) {
