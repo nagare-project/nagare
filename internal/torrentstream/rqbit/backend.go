@@ -241,11 +241,11 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		torrentName = info.BestName()
 		entries = entriesFromMetaInfo(&info)
 	} else {
-		// List-only inspect on magnet first to obtain file list & infohash.
+		// Single-pass magnet add keeps hot peer connections alive instead of discarding
+		// them via a separate list_only lookup.
 		magnetWithTrackers := appendTrackersToMagnet(cleanMagnet, b.effectiveTrackers(cfg))
-		listResp, err := b.api.AddTorrent(prepCtx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
+		addResp, err := b.api.AddTorrent(prepCtx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
 			IsURL:     true,
-			ListOnly:  true,
 			Overwrite: true,
 		})
 		if err != nil {
@@ -256,13 +256,53 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.metadata",
 				"找不到可用的分享者", "换一条资源试试，或稍后重试", err)
 		}
-		if listResp.Details.InfoHash != "" {
-			infohash = strings.ToLower(listResp.Details.InfoHash)
+		var tid int
+		switch {
+		case addResp.ID != nil:
+			tid = *addResp.ID
+		case addResp.Details.ID != nil:
+			tid = *addResp.Details.ID
+		default:
+			b.Stop()
+			return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.prepare",
+				"磁力引擎未返回有效的任务标识", "换一条资源后重试")
 		}
-		if listResp.Details.Name != "" {
-			torrentName = listResp.Details.Name
+		if addResp.Details.InfoHash != "" {
+			infohash = strings.ToLower(addResp.Details.InfoHash)
 		}
-		entries = entriesFromDetails(listResp.Details.Files)
+		if addResp.Details.Name != "" {
+			torrentName = addResp.Details.Name
+		}
+		entries = entriesFromDetails(addResp.Details.Files)
+
+		// BEP 27 private check immediately after metadata resolution so private torrents
+		// are removed before selection or buffering.
+		metaCtx, metaCancel := context.WithTimeout(prepCtx, 3*time.Second)
+		rawMeta, status, metaErr := b.api.TorrentMetadata(metaCtx, baseURL, tid)
+		metaCancel()
+		if metaErr == nil && status == http.StatusOK && len(rawMeta) > 0 {
+			if _, priv, parseErr := torrentstream.ParseTorrentBytes(rawMeta); parseErr == nil && priv {
+				delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
+				_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
+				delCancel()
+				b.Stop()
+				return torrentstream.PrepareResult{}, errPrivateTorrent()
+			}
+		}
+
+		sess.mu.Lock()
+		if sess.closed {
+			sess.mu.Unlock()
+			delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
+			_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
+			delCancel()
+			b.Stop()
+			return torrentstream.PrepareResult{}, errSessionStopped()
+		}
+		sess.baseURL = baseURL
+		sess.torrentID = tid
+		sess.hasTorrent = true
+		sess.mu.Unlock()
 	}
 
 	sess.mu.Lock()
@@ -295,6 +335,8 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 	s.mu.Lock()
 	entries := s.entries
 	infohash := s.infohash
+	hasTorrent := s.hasTorrent
+	tid := s.torrentID
 	s.mu.Unlock()
 
 	sel, err := torrentstream.SelectFile(entries, req)
@@ -307,68 +349,77 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 	s.mu.Unlock()
 
 	if sel.Need {
+		if hasTorrent {
+			_ = b.api.PauseTorrent(waitCtx, baseURL, tid)
+		}
 		s.markAwaiting()
 		return torrentstream.PrepareResult{NeedSelection: true, Files: sel.Files}, nil
 	}
 
-	// Add the torrent to rqbit focusing solely on the selected file first.
-	cfg := b.snapshotConfig()
-	var (
-		body  []byte
-		isURL bool
-	)
-	if len(s.torrentBytes) > 0 {
-		body = s.torrentBytes
-		isURL = false
-	} else {
-		body = []byte(appendTrackersToMagnet(s.cleanMagnet, b.effectiveTrackers(cfg)))
-		isURL = true
-	}
-
-	addResp, err := b.api.AddTorrent(waitCtx, baseURL, body, addTorrentOpts{
-		IsURL:     isURL,
-		Overwrite: true,
-		OnlyFiles: []int{sel.Index},
-	})
-	if err != nil {
-		if parentCtx.Err() != nil {
-			return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
-		}
-		if waitCtx.Err() != nil {
-			return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.buffer",
-				"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
-		}
-		return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.prepare",
-			"无法加载种子", "换一条资源后重试", err)
-	}
-
-	var tid int
-	switch {
-	case addResp.ID != nil:
-		tid = *addResp.ID
-	case addResp.Details.ID != nil:
-		tid = *addResp.Details.ID
-	default:
-		return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.prepare",
-			"磁力引擎未返回有效的任务标识", "换一条资源后重试")
-	}
-
-	if addResp.Details.InfoHash != "" {
-		infohash = strings.ToLower(addResp.Details.InfoHash)
-	}
-
-	// BEP 27 private check on magnet path via /metadata when supported by rqbit.
-	if isURL {
-		metaCtx, metaCancel := context.WithTimeout(waitCtx, 3*time.Second)
-		rawMeta, status, metaErr := b.api.TorrentMetadata(metaCtx, baseURL, tid)
-		metaCancel()
-		if metaErr == nil && status == http.StatusOK && len(rawMeta) > 0 {
-			if _, priv, parseErr := torrentstream.ParseTorrentBytes(rawMeta); parseErr == nil && priv {
-				delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
-				_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
-				delCancel()
-				return torrentstream.PrepareResult{}, errPrivateTorrent()
+	if hasTorrent {
+		if len(entries) > 1 {
+			if err := b.api.UpdateOnlyFiles(waitCtx, baseURL, tid, []int{sel.Index}); err != nil {
+				if parentCtx.Err() != nil {
+					return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
+				}
+				return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.prepare",
+					"无法选定种子文件", "换一条资源后重试", err)
 			}
+		}
+		if err := b.api.StartTorrent(waitCtx, baseURL, tid); err != nil {
+			if parentCtx.Err() != nil {
+				return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
+			}
+		}
+	} else {
+		// .torrent path: add directly focusing solely on the selected file.
+		cfg := b.snapshotConfig()
+		var (
+			body  []byte
+			isURL bool
+		)
+		if len(s.torrentBytes) > 0 {
+			body = s.torrentBytes
+			isURL = false
+		} else {
+			body = []byte(appendTrackersToMagnet(s.cleanMagnet, b.effectiveTrackers(cfg)))
+			isURL = true
+		}
+
+		addResp, err := b.api.AddTorrent(waitCtx, baseURL, body, addTorrentOpts{
+			IsURL:     isURL,
+			Overwrite: true,
+			OnlyFiles: []int{sel.Index},
+		})
+		if err != nil {
+			if parentCtx.Err() != nil {
+				return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
+			}
+			if waitCtx.Err() != nil {
+				return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.buffer",
+					"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
+			}
+			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.prepare",
+				"无法加载种子", "换一条资源后重试", err)
+		}
+
+		switch {
+		case addResp.ID != nil:
+			tid = *addResp.ID
+		case addResp.Details.ID != nil:
+			tid = *addResp.Details.ID
+		default:
+			return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.prepare",
+				"磁力引擎未返回有效的任务标识", "换一条资源后重试")
+		}
+
+		if addResp.Details.InfoHash != "" {
+			infohash = strings.ToLower(addResp.Details.InfoHash)
+		}
+		if addResp.Details.Name != "" {
+			s.mu.Lock()
+			s.name = addResp.Details.Name
+			s.mu.Unlock()
 		}
 	}
 
@@ -384,9 +435,6 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 	s.torrentID = tid
 	s.hasTorrent = true
 	s.infohash = infohash
-	if addResp.Details.Name != "" {
-		s.name = addResp.Details.Name
-	}
 	s.index = sel.Index
 	s.item = item
 	s.fileSize = sel.Item.Size

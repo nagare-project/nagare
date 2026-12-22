@@ -53,6 +53,10 @@ type rqbitTwin struct {
 	streamHangAfter int64
 	streamHeadCalls int
 	fetchedBytes    *uint64
+	zeroLivePeers   bool
+	paused          bool
+	pauseCalls      int
+	startCalls      int
 	listOnlyGate    chan struct{}
 	listOnlyEntered chan struct{}
 	nextID          int
@@ -99,9 +103,6 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		defer tw.mu.Unlock()
 		if isURL {
 			tw.addedMagnets = append(tw.addedMagnets, string(body))
-		}
-		if listOnly {
-			tw.listOnlyCalls++
 			gate := tw.listOnlyGate
 			entered := tw.listOnlyEntered
 			if gate != nil {
@@ -120,6 +121,9 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				tw.mu.Lock()
 			}
+		}
+		if listOnly {
+			tw.listOnlyCalls++
 			writeJSON(w, http.StatusOK, addTorrentResponse{
 				ID:      nil,
 				Details: tw.detailsLocked(nil, nil),
@@ -129,6 +133,7 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		id := tw.nextID
 		tw.nextID++
 		tw.activeID = id
+		tw.paused = false
 		tw.activeOnlyFiles = append([]int(nil), onlyFiles...)
 		tw.addedOnlyFiles = append(tw.addedOnlyFiles, append([]int(nil), onlyFiles...))
 		writeJSON(w, http.StatusOK, addTorrentResponse{
@@ -192,22 +197,48 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if tw.fetchedBytes != nil {
 			fetched = *tw.fetchedBytes
 		}
+		livePeers := uint32(5)
+		liveSeeders := uint32(3)
+		downMbps := 2.5
+		if tw.zeroLivePeers {
+			livePeers = 0
+			liveSeeders = 0
+			downMbps = 0
+			for i := range prog {
+				prog[i] = 0
+			}
+			total = 0
+		}
 		tw.mu.Unlock()
 		writeJSON(w, http.StatusOK, torrentStats{
 			State:         "live",
 			FileProgress:  prog,
 			ProgressBytes: total,
 			TotalBytes:    total,
-			Finished:      true,
+			Finished:      !tw.zeroLivePeers,
 			Live: &liveStats{
 				Snapshot: statsSnapshot{
 					FetchedBytes: fetched,
-					PeerStats:    aggregatePeerStats{Live: 5, LiveSeeders: 3},
+					PeerStats:    aggregatePeerStats{Live: livePeers, LiveSeeders: liveSeeders},
 				},
-				DownloadSpeed: speedStat{Mbps: 2.5},
+				DownloadSpeed: speedStat{Mbps: downMbps},
 				UploadSpeed:   speedStat{Mbps: 0.5},
 			},
 		})
+
+	case len(parts) == 2 && parts[1] == "pause" && r.Method == http.MethodPost:
+		tw.mu.Lock()
+		tw.paused = true
+		tw.pauseCalls++
+		tw.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{})
+
+	case len(parts) == 2 && parts[1] == "start" && r.Method == http.MethodPost:
+		tw.mu.Lock()
+		tw.paused = false
+		tw.startCalls++
+		tw.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{})
 
 	case len(parts) == 2 && parts[1] == "update_only_files" && r.Method == http.MethodPost:
 		var req struct {
@@ -423,9 +454,9 @@ func TestContractSingleFileMagnetSSRFAndStreaming(t *testing.T) {
 	require.False(t, res.NeedSelection)
 	require.NotNil(t, res.Source)
 
-	// Verify SSRF parameters were stripped and configured public tracker was appended.
+	// Verify SSRF parameters were stripped and configured public tracker was appended in one AddTorrent call.
 	tw.mu.Lock()
-	require.GreaterOrEqual(t, len(tw.addedMagnets), 2)
+	require.Len(t, tw.addedMagnets, 1)
 	sentMagnet := tw.addedMagnets[0]
 	tw.mu.Unlock()
 	u, err := url.Parse(sentMagnet)
@@ -559,7 +590,9 @@ func TestContractMultiFileSelectionSubtitlesAndEpisodeSwitching(t *testing.T) {
 	require.NotNil(t, playRes.Source)
 
 	tw.mu.Lock()
-	assert.Equal(t, 1, tw.listOnlyCalls, "second Prepare must reuse awaiting list_only metadata")
+	assert.Len(t, tw.addedMagnets, 1, "second Prepare must reuse awaiting torrent without re-adding")
+	assert.Equal(t, 1, tw.pauseCalls, "multi-file awaiting selection must pause torrent while waiting for user")
+	assert.GreaterOrEqual(t, tw.startCalls, 1, "selecting a file must resume torrent")
 	tw.mu.Unlock()
 
 	// Verify sidecar subtitles downloaded with 0600 perms in SC->TC order.
@@ -749,6 +782,7 @@ func TestContractPrepareWallTimeoutReturnsCleanBufferError(t *testing.T) {
 		{path: "Show - 01.mkv", data: deterministicBytes(256*1024, 8)},
 	})
 	tw.streamHangHead = true
+	tw.zeroLivePeers = true
 
 	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
 
@@ -761,6 +795,37 @@ func TestContractPrepareWallTimeoutReturnsCleanBufferError(t *testing.T) {
 	require.ErrorAs(t, err, &ce)
 	assert.Equal(t, errs.CategoryTorrent, ce.Category)
 	assert.Contains(t, ce.UserMsg, "缓冲超时")
+}
+
+func TestContractWaitBufferedHandsOffHealthySlowPieceDownload(t *testing.T) {
+	prevDelay := activeDownloadHandoffDelay
+	prevWall := prepareWallTimeout
+	activeDownloadHandoffDelay = 80 * time.Millisecond
+	prepareWallTimeout = 800 * time.Millisecond
+	t.Cleanup(func() {
+		activeDownloadHandoffDelay = prevDelay
+		prepareWallTimeout = prevWall
+	})
+
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(1024*1024, 17)},
+	})
+	tw.streamHangHead = true
+	fetched := uint64(1024 * 1024)
+	tw.fetchedBytes = &fetched
+
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	res, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+		Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+		FileIndex: -1,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res.Source)
+	st := b.Status()
+	assert.True(t, st.Active)
+	assert.Equal(t, torrentstream.PhaseReady, st.Phase)
+	assert.InDelta(t, 1.0, st.Buffered, 0.001)
 }
 
 func TestContractStatusBufferedSurfacesLiveFetchedBytesForLargeMKVPiece(t *testing.T) {

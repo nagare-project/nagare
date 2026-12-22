@@ -359,6 +359,7 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
     const label = candidateLabelByID(session, watched.candidateID)
     if (!session.auto) {
       session.torrent = undefined
+      session.activeCandidateID = undefined
       session.sourceErrors.push(`${label}：${reason}`)
       publish(session, 'ready', '这条 BT 没能起播，可以在 BT 栏换一条')
       return

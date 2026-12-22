@@ -246,6 +246,24 @@ func (c *apiClient) UpdateOnlyFiles(ctx context.Context, baseURL string, id int,
 	return c.doJSON(req, nil)
 }
 
+func (c *apiClient) PauseTorrent(ctx context.Context, baseURL string, id int) error {
+	endpoint := fmt.Sprintf("%s/torrents/%d/pause", strings.TrimSuffix(baseURL, "/"), id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(req, nil)
+}
+
+func (c *apiClient) StartTorrent(ctx context.Context, baseURL string, id int) error {
+	endpoint := fmt.Sprintf("%s/torrents/%d/start", strings.TrimSuffix(baseURL, "/"), id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(req, nil)
+}
+
 func (c *apiClient) DeleteTorrent(ctx context.Context, baseURL string, id int) error {
 	endpoint := fmt.Sprintf("%s/torrents/%d/delete", strings.TrimSuffix(baseURL, "/"), id)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)

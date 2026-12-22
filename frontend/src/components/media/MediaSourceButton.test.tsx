@@ -441,4 +441,22 @@ describe('BT 回退：mpv 打开前没人分享、起播失败就换下一条', 
     expect(mounted.container.textContent).toContain('这条 BT 没能起播，可以在 BT 栏换一条')
     await mounted.unmount()
   })
+
+  it('手动点的 BT 起播超时失败：按钮退出「正在播放」恢复为「重试」', async () => {
+    onlyBT([bt('a', '字幕组 A', { seeders: 3 }), bt('b', '字幕组 B', { seeders: 1 })])
+    const mounted = await start()
+    // 停止自动播放后切到 BT 栏点第一条
+    await step(mounted, { phase: 'error', magnet: started(0), title: '测试动画', message: '找不到分享者' })
+    await step(mounted, { phase: 'error', magnet: started(1), title: '测试动画', message: '找不到分享者' })
+    const buttons = mounted.container.querySelectorAll<HTMLButtonElement>('.media-resource-list li button')
+    expect(buttons[0]?.textContent).toBe('重试')
+    await act(async () => buttons[0]!.click())
+    expect(mounted.container.querySelectorAll<HTMLButtonElement>('.media-resource-list li button')[0]?.textContent).toBe('正在播放')
+
+    await step(mounted, { phase: 'error', magnet: started(2), title: '测试动画', message: '缓冲超时，分享者太少' })
+    expect(mounted.container.textContent).toContain('这条 BT 没能起播，可以在 BT 栏换一条')
+    const afterButtons = mounted.container.querySelectorAll<HTMLButtonElement>('.media-resource-list li button')
+    expect(afterButtons[0]?.textContent).toBe('重试')
+    await mounted.unmount()
+  })
 })
