@@ -156,6 +156,10 @@ Section "nagare" SecMain
   File /r "${SRCDIR}\mpv"
   ; 捆绑的 Nagare Source 插件（引擎 + 只含 BT 规则的 repo），同样按相对位置查找
   File /r "${SRCDIR}\nagare-source"
+  ; 捆绑的 rqbit 磁力引擎（未钉版本时省略）
+!if /FileExists "${SRCDIR}\rqbit.exe"
+  File "${SRCDIR}\rqbit.exe"
+!endif
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -194,6 +198,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  Delete "$INSTDIR\rqbit.exe"
   RMDir /r "$INSTDIR\mpv"
   RMDir /r "$INSTDIR\nagare-source"
   Delete "$INSTDIR\uninstall.exe"

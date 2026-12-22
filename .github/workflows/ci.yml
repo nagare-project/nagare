@@ -108,7 +108,7 @@ jobs:
           if match '^(frontend/|tools/uismoke/|design/|testdata/api/|internal/(httpserver|random)/|go\.(mod|sum)$|\.github/workflows/ci\.yml$)'; then
             ui_smoke=true
           fi
-          if match '^([^/]+\.go$|go\.(mod|sum)$|internal/|tools/|testdata/|design/|DESIGN\.md$|ios/|frontend/src/styles/tokens\.css$|web/\.gitkeep$|packaging/|scripts/ci/|scripts/windows/gen-winres\.sh$|scripts/macos/build-app\.sh$|rsrc_windows_.*\.syso$|\.goreleaser\.yaml$|\.github/workflows/ci\.yml$)'; then
+          if match '^([^/]+\.go$|go\.(mod|sum)$|internal/|tools/|testdata/|design/|DESIGN\.md$|ios/|frontend/src/styles/tokens\.css$|web/\.gitkeep$|packaging/|scripts/ci/|scripts/windows/gen-winres\.sh$|scripts/macos/build-app\.sh$|scripts/release/(fetch-rqbit\.sh|rqbit\.lock)$|rsrc_windows_.*\.syso$|\.goreleaser\.yaml$|\.github/workflows/ci\.yml$)'; then
             go_test=true
           fi
           if match '^(go\.(mod|sum)$|main\.go$|desktop.*\.go$|winres.*\.go$|stderr_windows\.go$|rsrc_windows_.*\.syso$|internal/(mpv|tray|selfupdate|desktop|webview2)/|packaging/windows/|scripts/windows/|\.github/workflows/ci\.yml$)'; then
@@ -276,6 +276,20 @@ jobs:
           for f in internal/mpv/ui/scripts/*.lua internal/mpv/ui/scripts/nagare/*.lua; do luajit -bl "$f" > /dev/null; done
       - name: go test
         run: go test ./...
+      - name: 缓存 rqbit 边车二进制（rqbitsmoke 集成测试用）
+        uses: actions/cache@v4
+        with:
+          path: .build-cache/rqbit
+          key: rqbit-${{ runner.os }}-${{ hashFiles('scripts/release/rqbit.lock', 'scripts/release/fetch-rqbit.sh') }}
+      - name: 拉取锁定版本 rqbit 并运行真实边车冒烟测试（-tags rqbitsmoke）
+        run: |
+          NAGARE_RQBIT_CACHE_DIR=.build-cache/rqbit scripts/release/fetch-rqbit.sh linux amd64
+          if [ -x "$PWD/dist/rqbit/Linux_x86_64/rqbit" ]; then
+            NAGARE_RQBIT_BIN="$PWD/dist/rqbit/Linux_x86_64/rqbit" go test -count=1 -race -v -tags rqbitsmoke ./internal/torrentstream/rqbit/...
+          else
+            echo "rqbit.lock 未钉版本，跳过 rqbitsmoke"
+          fi
+          rm -rf dist/rqbit
       - name: govulncheck 漏洞扫描
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
       - name: goreleaser 配置检查
@@ -473,6 +487,7 @@ jobs:
           Copy-Item THIRD_PARTY_NOTICES.md $stage
           Set-Content "$stage/mpv/mpv.exe" 'placeholder'
           Set-Content "$stage/nagare-source/README.txt" 'placeholder'
+          Set-Content "$stage/rqbit.exe" 'placeholder'
           $out = Join-Path $env:RUNNER_TEMP 'nagare-ci_Windows_x86_64-setup.exe'
           & $makensis /V2 /INPUTCHARSET UTF8 /DVERSION=0.0.0-ci /DVERSION_NUMERIC=0.0.0.0 "/DSRCDIR=$stage" "/DICON=$PWD/packaging/icon/nagare.ico" "/DOUTFILE=$out" scripts/windows/nagare.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis 失败（$LASTEXITCODE）" }
@@ -480,13 +495,14 @@ jobs:
           $p = Start-Process $out -ArgumentList '/S' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "静默安装失败（$($p.ExitCode)）" }
           $dir = Join-Path $env:LOCALAPPDATA 'Programs/nagare'
-          foreach ($f in 'nagare.exe', 'uninstall.exe', 'mpv/mpv.exe') { if (-not (Test-Path (Join-Path $dir $f))) { throw "安装后缺少 $f" } }
+          foreach ($f in 'nagare.exe', 'uninstall.exe', 'mpv/mpv.exe', 'rqbit.exe') { if (-not (Test-Path (Join-Path $dir $f))) { throw "安装后缺少 $f" } }
           if (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nagare' -ErrorAction SilentlyContinue)) { throw '没写卸载项' }
           # _?=<目录>：卸载程序就地跑（不先把自己拷到临时目录再起一个），-Wait 等的就是真正的卸载；
           # 代价是它删不掉自己，卸完再手动删 uninstall.exe 与空目录
           $u = Start-Process (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "静默卸载失败（$($u.ExitCode)）" }
           if (Test-Path (Join-Path $dir 'nagare.exe')) { throw '卸载后 nagare.exe 还在' }
+          if (Test-Path (Join-Path $dir 'rqbit.exe')) { throw '卸载后 rqbit.exe 还在' }
           if (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nagare' -ErrorAction SilentlyContinue) { throw '卸载后卸载项还在' }
           Remove-Item -LiteralPath (Join-Path $dir 'uninstall.exe') -Force
           Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue

@@ -12,6 +12,7 @@
 # 包里的布局：
 #   Contents/MacOS/nagare                主程序；唯一的 LC_RPATH 是 @executable_path/../Frameworks
 #   Contents/MacOS/mpv                   命令行 mpv（thumbfast 生成缩略图、--no-window 浏览器模式）
+#   Contents/MacOS/rqbit                 捆绑的 rqbit 磁力加速引擎（universal，未钉版本时省略）
 #   Contents/MacOS/nagare-source-<arch>  捆绑的 Nagare Source 引擎（单架构，运行时按 GOARCH 挑）
 #   Contents/Frameworks/*.dylib          libmpv 与它的全部非系统依赖，真实文件（自更新拒绝符号链接）
 #   Contents/Resources/libmpv/           各组件许可证原文与构建清单（GPL 要随二进制给）
@@ -149,6 +150,12 @@ if [ -d "$plugin_src" ]; then
       *) cp -R "$entry" "$app/Contents/Resources/nagare-source/" ;;
     esac
   done
+fi
+
+rqbit_bin="$root/dist/rqbit/MacOS_universal/rqbit"
+if [ -f "$rqbit_bin" ]; then
+  cp "$rqbit_bin" "$app/Contents/MacOS/rqbit"
+  chmod 755 "$app/Contents/MacOS/rqbit"
 fi
 
 # 签名由里到外：每个 dylib、每个嵌套的可执行文件先各自 ad-hoc 签名，最后签 app（连同主程序）。

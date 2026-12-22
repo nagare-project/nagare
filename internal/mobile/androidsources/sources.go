@@ -40,17 +40,22 @@ func init() {
 func installExtension(deps mobile.ExtraDeps) error {
 	rulesDir := filepath.Join(deps.DataDir, "rules")
 	torrentCacheDir := filepath.Join(deps.CacheDir, "torrent")
+	dhtCacheDir := filepath.Join(deps.CacheDir, "torrent-dht")
 	defaultDownloadDir := filepath.Join(deps.DataDir, "downloads")
 
 	torrentCfg := deps.Store.TorrentConfig()
 	engine, err := newTorrentEngine(torrentstream.Options{
-		CacheDir:   torrentCacheDir,
-		StreamBase: deps.StreamBase,
+		CacheDir:    torrentCacheDir,
+		DHTCacheDir: dhtCacheDir,
+		Version:     deps.Version,
+		StreamBase:  deps.StreamBase,
 		Config: torrentstream.Config{
-			Seeding:        torrentCfg.Seeding,
-			Trackers:       torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
-			PortForwarding: torrentCfg.PortForwarding,
-			ListenPort:     torrentCfg.ListenPort,
+			Seeding:            torrentCfg.Seeding,
+			Trackers:           torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
+			AutoUpdateTrackers: !torrentCfg.DisableAutoUpdateTrackers,
+			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+			PortForwarding:     torrentCfg.PortForwarding,
+			ListenPort:         torrentCfg.ListenPort,
 		},
 	})
 
@@ -75,6 +80,10 @@ func installExtension(deps mobile.ExtraDeps) error {
 					deps.Lib.IncludeDownloads(root)
 				}
 			},
+			Version:            deps.Version,
+			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+			CacheDir:           deps.CacheDir,
+			AutoUpdateTrackers: func() bool { return !deps.Store.TorrentConfig().DisableAutoUpdateTrackers },
 		}
 		downloads = newManagedDownloads(dlOpts)
 	}

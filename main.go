@@ -437,8 +437,12 @@ func buildServices(configDir string, window bool) (*services, error) {
 				c := st.TorrentConfig()
 				return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
 			},
-			PortForwarding: func() bool { return st.TorrentConfig().PortForwarding },
-			OnComplete:     lib.IncludeDownloads,
+			PortForwarding:     func() bool { return st.TorrentConfig().PortForwarding },
+			OnComplete:         lib.IncludeDownloads,
+			Version:            version,
+			PeerFilterRuleURL:  st.TorrentConfig().PeerFilterRuleURL,
+			CacheDir:           filepath.Join(configDir, "cache"),
+			AutoUpdateTrackers: func() bool { return !st.TorrentConfig().DisableAutoUpdateTrackers },
 		})
 		downloads.Resume()
 	}
