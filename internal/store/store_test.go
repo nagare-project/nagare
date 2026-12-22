@@ -121,6 +121,8 @@ func TestTorrentConfigDefaultsWhenNeverSet(t *testing.T) {
 	c := s.TorrentConfig()
 	assert.True(t, c.PortForwarding, "未配置时端口映射应为默认开")
 	assert.False(t, c.Seeding, "持续做种默认关")
+	assert.False(t, c.DisableAutoUpdateTrackers, "自动更新 tracker 默认开启")
+	assert.Empty(t, c.PeerFilterRuleURL)
 	assert.Equal(t, defaultListenPort, c.ListenPort)
 	assert.Empty(t, c.Trackers, "本体不内置任何 tracker")
 }
@@ -133,6 +135,8 @@ func TestTorrentConfigExplicitFalseSurvivesReload(t *testing.T) {
 		c.Seeding = true
 		c.ListenPort = 51413
 		c.Trackers = []string{"udp://tracker.example:6969"}
+		c.DisableAutoUpdateTrackers = true
+		c.PeerFilterRuleURL = "https://example.com/peers.txt"
 	})
 	require.NoError(t, err)
 	assert.False(t, got.PortForwarding)
@@ -144,6 +148,8 @@ func TestTorrentConfigExplicitFalseSurvivesReload(t *testing.T) {
 	assert.True(t, c.Seeding)
 	assert.Equal(t, 51413, c.ListenPort)
 	assert.Equal(t, []string{"udp://tracker.example:6969"}, c.Trackers)
+	assert.True(t, c.DisableAutoUpdateTrackers)
+	assert.Equal(t, "https://example.com/peers.txt", c.PeerFilterRuleURL)
 }
 
 // 读出来的 Trackers 是副本：调用方改它不能影响 store 里的状态。

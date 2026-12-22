@@ -2,8 +2,13 @@
 package torrentstream
 
 import (
+	"bytes"
+	"strings"
+
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
+
+	errs "github.com/nagare-project/nagare/internal/errors"
 )
 
 // withoutDirectEndpoints 返回一份去掉了「让 client 直接去碰某个指定地址」的字段的副本。
@@ -47,4 +52,53 @@ func metaInfoSpec(mi *metainfo.MetaInfo) (*torrent.TorrentSpec, error) {
 		return nil, err
 	}
 	return withoutDirectEndpoints(spec), nil
+}
+
+// SanitizeMagnetURI parses raw via magnetSpec (stripping ws=/xs=/as=/x.pe) and
+// rebuilds a clean magnet URI containing only xt, dn, and tr parameters.
+func SanitizeMagnetURI(raw string) (cleanURI string, infohash string, displayName string, trackers []string, err error) {
+	spec, err := magnetSpec(strings.TrimSpace(raw))
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	if spec.InfoHash.IsZero() {
+		return "", "", "", nil, errs.New(errs.CategoryInput, "torrentstream.magnet",
+			"磁力链接缺少有效的 infohash", "复制完整的 magnet: 链接后重试")
+	}
+	for _, tier := range spec.Trackers {
+		for _, tr := range tier {
+			if tr != "" {
+				trackers = append(trackers, tr)
+			}
+		}
+	}
+	clean := metainfo.Magnet{
+		InfoHash:    spec.InfoHash,
+		DisplayName: spec.DisplayName,
+		Trackers:    trackers,
+	}
+	return clean.String(), spec.InfoHash.HexString(), spec.DisplayName, trackers, nil
+}
+
+// ParseTorrentBytes validates raw .torrent bytes and reports whether the BEP 27 private flag is set.
+func ParseTorrentBytes(raw []byte) (mi *metainfo.MetaInfo, priv bool, err error) {
+	if len(raw) == 0 {
+		return nil, false, errs.New(errs.CategoryInput, "torrentstream.metainfo",
+			"种子文件内容为空", "换一条资源后重试")
+	}
+	mi, err = metainfo.Load(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false, errs.Wrap(errs.CategoryInput, "torrentstream.metainfo",
+			"种子文件内容无效", "换一条资源后重试", err)
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return nil, false, errs.Wrap(errs.CategoryInput, "torrentstream.metainfo",
+			"种子文件内容无效", "换一条资源后重试", err)
+	}
+	if info.PieceLength <= 0 {
+		return nil, false, errs.New(errs.CategoryInput, "torrentstream.metainfo",
+			"种子文件内容无效", "换一条资源后重试")
+	}
+	return mi, isPrivate(&info), nil
 }

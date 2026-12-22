@@ -467,7 +467,7 @@ func (s *session) startFile(tor *torrent.Torrent, sel selection) error {
 
 	item := sel.Item
 	// FileID 稳定且跨会话可续播：同一条磁力的同一个文件永远是同一个 id。
-	item.FileID = torrentFileID(tor.InfoHash().HexString(), sel.Index)
+	item.FileID = TorrentFileID(tor.InfoHash().HexString(), sel.Index)
 
 	s.mu.Lock()
 	if s.closed { // 刚被并发 Stop 掉：别把文件挂回一个已经收掉的会话上

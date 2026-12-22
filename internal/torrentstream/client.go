@@ -92,6 +92,10 @@ type Config struct {
 	Seeding bool
 	// Trackers 只对【公开】种子补充，默认空、不硬编码。
 	Trackers []string
+	// AutoUpdateTrackers enables automatic public tracker updates when supported by the backend.
+	AutoUpdateTrackers bool
+	// PeerFilterRuleURL specifies an optional remote peer-filter rule list URL.
+	PeerFilterRuleURL string
 	// PortForwarding：UPnP/NAT-PMP 自动端口映射。
 	PortForwarding bool
 	// ListenPort 是 BT 监听端口；0 表示交由系统分配。
@@ -119,11 +123,37 @@ type Options struct {
 	// CacheDir 是分片落盘目录，调用方给 <配置目录>/cache/torrent。
 	// 不用系统临时目录：那里可能被系统在播放中途清理掉。
 	CacheDir string
+	// DHTCacheDir is the directory for persisted DHT routing state when supported.
+	DHTCacheDir string
+	// Version is the application version string exposed to torrent user agents.
+	Version string
 	// StreamBase 返回 "http://127.0.0.1:<port>/stream/<capability>"（不带尾斜杠）。
 	// 用函数而不是字符串：能力段每进程轮换，取值必须是调用时的最新值。
 	StreamBase func() string
 	Config     Config
 }
+
+// BackendInfo identifies the active torrent runtime implementation.
+type BackendInfo struct {
+	Engine         string `json:"engine"`                   // "rqbit" or "anacrolix"
+	FallbackReason string `json:"fallbackReason,omitempty"` // populated if rqbit fell back to anacrolix
+}
+
+// Runtime is the common interface implemented by torrentstream engines.
+type Runtime interface {
+	Prepare(ctx context.Context, req PrepareRequest) (PrepareResult, error)
+	Stop()
+	Status() Status
+	CacheBytes() int64
+	ClearCache() error
+	SetConfig(c Config) (bool, error)
+	RestartRequired() bool
+	Handler() http.Handler
+	Close() error
+	BackendInfo() BackendInfo
+}
+
+var _ Runtime = (*Engine)(nil)
 
 // Engine 是磁力播放引擎。方法可并发调用。
 type Engine struct {
@@ -246,6 +276,11 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 
 // Handler 返回流端点处理器，由 httpserver 在校验完能力段后转发进来。
 func (e *Engine) Handler() http.Handler { return streamHandler{src: e} }
+
+// BackendInfo returns metadata describing the active torrent engine.
+func (e *Engine) BackendInfo() BackendInfo {
+	return BackendInfo{Engine: "anacrolix"}
+}
 
 // SetConfig 更新配置。
 //
@@ -482,9 +517,9 @@ func removeAllRetrying(dir string) error {
 	}
 }
 
-// dirSize 累加目录下所有普通文件的大小。读不到的条目跳过 —— 这是给界面看的
-// 占用估计，不值得为一个瞬时消失的临时文件整体失败。
-func dirSize(dir string) int64 {
+// DirBytes returns the total size in bytes of all regular files under dir.
+// Unreadable entries are skipped.
+func DirBytes(dir string) int64 {
 	var total int64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -496,6 +531,12 @@ func dirSize(dir string) int64 {
 		return nil
 	})
 	return total
+}
+
+// dirSize 累加目录下所有普通文件的大小。读不到的条目跳过 —— 这是给界面看的
+// 占用估计，不值得为一个瞬时消失的临时文件整体失败。
+func dirSize(dir string) int64 {
+	return DirBytes(dir)
 }
 
 // activeClient 取当前可用的 client，取不到时给出分类错误而不是返回 nil。

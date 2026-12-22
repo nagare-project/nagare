@@ -289,3 +289,22 @@ func TestSelectFileAltEpisodeHintForContinuousNumbering(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, got.Need)
 }
+
+func TestSelectFileExportedAndCandidates(t *testing.T) {
+	list := []FileEntry{
+		{Index: 0, Path: yuruCamp(1), Size: 1 << 20},
+		{Index: 1, Path: yuruCampNCOP, Size: 1 << 20},
+		{Index: 2, Path: yuruCamp(2), Size: 2 << 20},
+	}
+	got, err := SelectFile(list, PrepareRequest{EpisodeHint: 2, FileIndex: -1})
+	require.NoError(t, err)
+	assert.False(t, got.Need)
+	assert.Equal(t, 2, got.Index)
+	cands := got.Candidates()
+	require.Len(t, cands, 2)
+	assert.Equal(t, 0, cands[0].Index)
+	assert.Equal(t, 2, cands[1].Index)
+	// Verify returned slice is a copy
+	cands[0].Index = 99
+	assert.Equal(t, 0, got.Candidates()[0].Index)
+}

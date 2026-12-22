@@ -132,6 +132,44 @@ type subtitleCandidate struct {
 	typePrio     int // 0=ass, 1=ssa, 2=srt, 3=vtt
 }
 
+// PickSidecarSubtitles selects matching sidecar subtitle indices for videoIndex
+// in mpv mount priority order (SC, TC, then generic ZH or neutral fallback).
+func PickSidecarSubtitles(entries []FileEntry, videoIndex int) []int {
+	var target *FileEntry
+	for i := range entries {
+		if entries[i].Index == videoIndex {
+			target = &entries[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil
+	}
+	var videoItem library.Item
+	if items := library.BuildItems([]library.SourceFile{{RelPath: target.Path, Size: target.Size}}); len(items) == 1 {
+		videoItem = items[0]
+	} else {
+		norm := normalizeTorrentPath(target.Path)
+		base := path.Base(norm)
+		videoItem = library.Item{
+			RelativePath: target.Path,
+			FileName:     base,
+			Size:         target.Size,
+			Episode:      library.ParseEpisodeNumber(base),
+			ParsedKind:   library.ParseEpisodeKind(base),
+		}
+	}
+	picked := selectSidecarSubtitles(entries, videoIndex, videoItem)
+	if len(picked) == 0 {
+		return nil
+	}
+	indices := make([]int, len(picked))
+	for i, e := range picked {
+		indices[i] = e.Index
+	}
+	return indices
+}
+
 // selectSidecarSubtitles 从种子文件列表里挑出与当前视频匹配的外挂字幕。
 // 返回顺序即 mpv 挂载优先级：若存在简/繁字幕，简体在前、繁体在后；
 // 若均不存在，退回到最佳通用中文或语言中性字幕；永不返回显式外语字幕。
