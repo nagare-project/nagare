@@ -150,11 +150,10 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
   async function findReleases(searchQuery: string, allTitles: boolean): Promise<void> {
     lastSearch.current = { query: searchQuery, allTitles }
     const version = ++requestVersion.current
-    pluginRequest.current += 1
-    pluginAbort.current?.abort()
     pluginInterrupted.current = false
     setLocal({ phase: 'searching' })
-    setPlugin(null)
+    // 并行发起本机规则与插件搜索，取消两段串行加载，等两边收齐后统一展示完整列表
+    void searchPlugin(searchQuery, allTitles)
     const variants = allTitles
       ? (catalogIdentity(media).titles ?? []).filter((title) => title.toLowerCase() !== searchQuery.toLowerCase())
       : []
@@ -182,9 +181,7 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
           message: errorText(err, '搜索磁力资源失败'),
         })
       }
-      return
     }
-    void searchPlugin(searchQuery, allTitles)
   }
 
   function pickVariant(kind: TitleVariantKind, value: string): void {
@@ -230,9 +227,13 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
     dialog.current?.focus({ preventScroll: true })
     if (local.phase === 'idle') {
       void findReleases(defaultSearchTerm, true)
-    } else if (pluginInterrupted.current && local.phase === 'ready') {
+    } else if (pluginInterrupted.current) {
       pluginInterrupted.current = false
-      void searchPlugin(local.query, local.allTitles)
+      if (local.phase === 'ready') {
+        void searchPlugin(local.query, local.allTitles)
+      } else {
+        void findReleases(lastSearch.current.query, lastSearch.current.allTitles)
+      }
     }
   }
 
@@ -285,8 +286,14 @@ export function MediaTorrentButton({ media, onOpenChange, inline = false, drawer
     )
   }
 
-  const items = local.phase === 'ready' ? [...local.result.items, ...(plugin?.items ?? [])] : []
-  const outcomes = local.phase === 'ready' ? [...local.result.sources, ...(plugin?.outcomes ?? [])] : []
+  const items = [
+    ...(local.phase === 'ready' ? local.result.items : []),
+    ...(plugin?.items ?? []),
+  ]
+  const outcomes = [
+    ...(local.phase === 'ready' ? local.result.sources : []),
+    ...(plugin?.outcomes ?? []),
+  ]
   const sources = local.phase === 'ready' ? local.sources : EMPTY_SOURCES
   const engineDown = local.phase === 'ready' ? local.engineDown : false
   const toneStyle = magnetToneVars(media.posterTones?.hue ?? null) as CSSProperties

@@ -104,7 +104,7 @@ func TestIOSLibmpvSpecGolden(t *testing.T) {
 						libStr("demuxer-readahead-secs", "60"),
 						libStr("demuxer-max-bytes", "64MiB"),
 						libStr("cache-pause-initial", "yes"),
-						libStr("cache-pause-wait", "5"),
+						libStr("cache-pause-wait", "2"),
 					},
 					ios,
 					[]LibmpvOption{libStr("demuxer-max-back-bytes", "16MiB"), libStr("idle", "once")},

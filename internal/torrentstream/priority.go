@@ -30,12 +30,14 @@ import (
 // 读位置前后各档窗口的宽度（字节）。
 //
 // 当前读位置所在的单一片独享 Now，避免 anacrolix 在 Now 档内按稀有度/随机顺序把 seek
-// 目标片饿死在相邻分片后面；紧随其后的 Next 与 Readahead 按字节计，分片再大每档也至少占
-// minBandPieces 片。
+// 目标片饿死在相邻分片后面；紧随其后的 Next 保持很小（2MB），只覆盖紧邻的 1~几片，
+// 其余 58MB 交给 Readahead —— 因为 anacrolix 只有 Readahead 档按文件顺序请求，
+// 弱网下把 30MB 放进随机序的 Next 会让紧挨 seek 目标片的第 2、3 片被 20MB 后的随机片饿死。
+// 分片再大每档也至少占 minBandPieces 片。
 const (
 	highBeforeBytes = 2 << 20
-	nextBytes       = 30 << 20
-	readaheadBytes  = 30 << 20
+	nextBytes       = 2 << 20
+	readaheadBytes  = 58 << 20
 
 	// minBandPieces：每档至少比上一档多占这么多片。分片比档宽还大时，
 	// 按字节算出的终点可能落进上一档已占的分片里，这一档就会消失。
@@ -146,14 +148,27 @@ func (w *windowBuilder) raiseBytes(lo, hi int64, prio torrent.PiecePriority) {
 
 // addReader 画一个 reader 的四档窗口。
 //
-// 只有当前读位置 pos 所在的【单一片】给 Now：anacrolix 在 Now 档内按稀有度加随机顺序排请求，
-// 把前后多片一起放进 Now 会让 seek 目标片被前面（更小下标）或随机片饿死。
+// 有上界的 reader（r.end > 0，即后台弹幕指纹 openHead）最高只给 Readahead：绝不和 mpv 的
+// 播放/seek 抢 Now 与 Next，慢网下拖进度条不会被 16MB 头部指纹拖死；Readahead 按文件顺序
+// 请求，带宽空闲时照样快速补齐头部。
+//
+// 播放 reader（r.end <= 0）只有当前读位置 pos 所在的【单一片】给 Now：anacrolix 在 Now 档内
+// 按稀有度加随机顺序排请求，把前后多片一起放进 Now 会让 seek 目标片被前面或随机片饿死。
 // 字幕回退（subtitleClusterBack）与 pos 之后的缓冲给 Next，更远段给 Readahead（顺序）。
 func (w *windowBuilder) addReader(r readerSpan) {
 	length := w.in.fileLength
 	limit := length
-	if r.end > 0 && r.end < limit {
+	isBackground := r.end > 0
+	if isBackground && r.end < limit {
 		limit = r.end
+	}
+	if isBackground {
+		if r.pos >= limit {
+			return
+		}
+		curPos := clampOffset(r.pos, limit)
+		w.raisePieces(w.in.pieceAt(curPos), w.in.pieceAt(limit-1)+1, torrent.PiecePriorityReadahead)
+		return
 	}
 	start := clampOffset(r.pos-subtitleClusterBack, length)
 	if start >= limit {

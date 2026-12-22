@@ -58,9 +58,8 @@ func TestComputeWindowFourTiers(t *testing.T) {
 		{"回退容错窗口的最后一片", 48, torrent.PiecePriorityHigh},
 		{"字幕回退片（position-1MB）给 Next，不抢 Now", 49, torrent.PiecePriorityNext},
 		{"当前读位置单一片独享 Now", 50, torrent.PiecePriorityNow},
-		{"读位置之后紧跟 Next 起点", 51, torrent.PiecePriorityNext},
-		{"Next 窗口终点", 79, torrent.PiecePriorityNext},
-		{"Readahead 窗口起点", 80, torrent.PiecePriorityReadahead},
+		{"读位置之后紧跟 Next 起点与终点（2MB 宽）", 51, torrent.PiecePriorityNext},
+		{"Readahead 顺序预读起点", 52, torrent.PiecePriorityReadahead},
 		{"Readahead 窗口终点", 99, torrent.PiecePriorityReadahead},
 	}
 	for _, tc := range tests {
@@ -92,8 +91,10 @@ func TestComputeWindowClampsAtFileStart(t *testing.T) {
 	}
 	assert.Equal(t, torrent.PiecePriorityNow, got[0])
 	assert.Equal(t, torrent.PiecePriorityNext, got[1])
-	assert.Equal(t, torrent.PiecePriorityNext, got[29])
-	assert.Equal(t, torrent.PiecePriorityReadahead, got[30])
+	assert.Equal(t, torrent.PiecePriorityReadahead, got[2])
+	assert.Equal(t, torrent.PiecePriorityReadahead, got[59])
+	_, ok := got[60]
+	assert.False(t, ok, "60MB 窗口之外不该被抬高")
 }
 
 func TestComputeWindowClampsAtFileEnd(t *testing.T) {
@@ -227,13 +228,14 @@ func TestComputeWindowMultipleReadersTakeUnionMax(t *testing.T) {
 	assert.Equal(t, torrent.PiecePriorityNow, got[50], "reader B 的 Now 单片")
 	assert.Equal(t, torrent.PiecePriorityNext, got[49], "reader B 的字幕回退片为 Next")
 
-	// 第 50 片同时落在 A 的 Readahead（30..59）与 B 的 Now 里，取高的那个。
+	// 第 50 片同时落在 A 的 Readahead（2..59）与 B 的 Now 里，取高的那个。
 	fromAOnly := computeWindow(baseInput([]int64{0}, false))
 	require.Equal(t, torrent.PiecePriorityReadahead, fromAOnly[50])
 	assert.Equal(t, torrent.PiecePriorityNow, got[50], "同一分片取最高优先级")
 
-	// 第 10 片只有 A 覆盖（Next），B 不覆盖，结果应保留 A 的。
-	assert.Equal(t, torrent.PiecePriorityNext, got[10])
+	// 第 1 片只有 A 覆盖（Next），第 10 片只有 A 覆盖（Readahead），B 不覆盖，结果应保留 A 的。
+	assert.Equal(t, torrent.PiecePriorityNext, got[1])
+	assert.Equal(t, torrent.PiecePriorityReadahead, got[10])
 }
 
 // 窗口按字节量，分片再大每档也至少占一片；且 Now 永远只有当前读位置所在的 1 片。
@@ -245,10 +247,10 @@ func TestComputeWindowBandsScaleWithPieceSize(t *testing.T) {
 		wantNext  int
 		wantAhead int
 	}{
-		{256 << 10, 1, 123, 120}, // lookback 4 + forward 119 = 123
-		{1 << 20, 1, 30, 30},     // lookback 1 + forward 29 = 30
-		{8 << 20, 1, 4, 3},       // cur=87, next=88..91, ahead=92..94
-		{16 << 20, 1, 2, 2},      // cur=43, next=44..45, ahead=46..47
+		{256 << 10, 1, 11, 232}, // lookback 4 + forward 7 = 11, readahead 232
+		{1 << 20, 1, 2, 58},     // lookback 1 + forward 1 = 2, readahead 58
+		{8 << 20, 1, 1, 6},      // cur=87, next=88, ahead=89..94
+		{16 << 20, 1, 1, 3},     // cur=43, next=44, ahead=45..47
 	}
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%dKB 分片", tc.pieceLen>>10), func(t *testing.T) {
@@ -277,21 +279,39 @@ func TestComputeWindowBoundedReaderStopsAtItsEnd(t *testing.T) {
 		t.Run(fmt.Sprintf("%dKB 分片", pieceLen>>10), func(t *testing.T) {
 			in := fileInput(pieceLen, 0, 1400<<20)
 			headLast := in.pieceAt(startupHeadBytes - 1)
-			for _, pos := range []int64{0, 6 << 20, startupHeadBytes - 1, startupHeadBytes} {
+			for _, pos := range []int64{0, 6 << 20, startupHeadBytes - 1} {
 				in.readers = []readerSpan{{pos: pos, end: startupHeadBytes}}
 				got := computeWindow(in)
 				require.NotEmpty(t, got)
-				var nowCount int
 				for idx, prio := range got {
 					assert.LessOrEqual(t, idx, headLast, "读位置 %d：第 %d 片在 16MB 之外", pos, idx)
-					if prio == torrent.PiecePriorityNow {
-						nowCount++
-					}
+					assert.Equal(t, torrent.PiecePriorityReadahead, prio,
+						"后台有上界 reader 只应使用 Readahead，不与播放/seek 抢 Now/Next")
 				}
-				assert.Equal(t, 1, nowCount, "有上界 reader 的 Now 也应只占单一片")
 			}
+			in.readers = []readerSpan{{pos: startupHeadBytes, end: startupHeadBytes}}
+			assert.Empty(t, computeWindow(in), "读到上界之后不应再抬高任何分片")
 		})
 	}
+}
+
+func TestComputeWindowSeekNowBeatsBackgroundHashReader(t *testing.T) {
+	in := fileInput(512<<10, 0, 400<<20)
+	seekPos := int64(200 << 20)
+	in.readers = []readerSpan{
+		{pos: 8 << 20, end: startupHeadBytes},
+		{pos: seekPos},
+	}
+	got := computeWindow(in)
+	assert.Equal(t, torrent.PiecePriorityNow, got[in.pieceAt(seekPos)], "seek 目标片应独享 Now")
+	assert.Equal(t, torrent.PiecePriorityReadahead, got[in.pieceAt(8<<20)], "后台弹幕指纹只用 Readahead")
+	nowCount := 0
+	for _, prio := range got {
+		if prio == torrent.PiecePriorityNow {
+			nowCount++
+		}
+	}
+	assert.Equal(t, 1, nowCount, "全窗口只有 seek 目标片为 Now")
 }
 
 // 抬高的分片总量必须装得进 anacrolix 的未校验预算：预算按档位从高到低累计，装不下的

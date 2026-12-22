@@ -71,3 +71,7 @@ todos.md
 # Playwright 冒烟测试的产物（frontend/e2e）
 frontend/test-results/
 frontend/playwright-report/
+
+# Android 构建产物（由 scripts/android/build-go-core.sh 生成，不进仓库）
+android/app/src/main/jniLibs/
+android/app/src/main/assets/nagare-source/

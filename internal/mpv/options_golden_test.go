@@ -15,7 +15,7 @@ func TestBuildArgsGolden(t *testing.T) {
 	volume := 70
 	zero := 0
 	head := []string{"--input-ipc-server=" + sock, "--no-terminal", "--force-window", "--keep-open=no"}
-	cache := []string{"--cache=yes", "--demuxer-readahead-secs=60", "--demuxer-max-bytes=256MiB", "--cache-pause-initial=yes", "--cache-pause-wait=5"}
+	cache := []string{"--cache=yes", "--demuxer-readahead-secs=60", "--demuxer-max-bytes=256MiB", "--cache-pause-initial=yes", "--cache-pause-wait=2"}
 	join := func(parts ...[]string) []string {
 		var out []string
 		for _, p := range parts {

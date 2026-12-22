@@ -247,8 +247,71 @@ func (s *session) target(infohash string, index int) *streamTarget {
 			return openReader(ctx, file, pm, startAt, 0), nil
 		},
 		openHead: func(ctx context.Context, n int64) (io.ReadSeekCloser, error) {
-			return openReader(ctx, file, pm, 0, n), nil
+			return openHeadReader(ctx, file, pm, n)
 		},
+	}
+}
+
+// openHeadReader 等待文件前 n 字节对应分片全部下载完成后再开 torrent.Reader 读取本地数据。
+//
+// 不在分片就绪前直接调用 torrent.Reader.Read：anacrolix 的 readerPiecePriorities() 会无条件
+// 把正在读的分片抬到 readerNowPieces（Now 档），压过 priorityManager 设的 Readahead，导致后台
+// 弹幕指纹在慢网下和用户拖进度条（seek）抢同一最高档带宽。这里先由 priorityManager 以 Readahead
+// 驱动下载，分片全部到位后再读本地磁盘，零网络抢占。
+func openHeadReader(ctx context.Context, file *torrent.File, pm *priorityManager, n int64) (io.ReadSeekCloser, error) {
+	limit := min(n, file.Length())
+	var id int
+	if pm != nil && limit > 0 {
+		id = pm.addReaderUpTo(0, limit)
+	}
+	if err := waitHeadPiecesComplete(ctx, file, limit); err != nil {
+		if pm != nil && id != 0 {
+			pm.removeReader(id)
+		}
+		return nil, err
+	}
+	r := file.NewReader()
+	r.SetContext(ctx)
+	r.SetReadahead(0)
+	return &trackedReader{inner: r, pm: pm, id: id}, nil
+}
+
+func waitHeadPiecesComplete(ctx context.Context, file *torrent.File, limit int64) error {
+	if limit <= 0 {
+		return nil
+	}
+	tor := file.Torrent()
+	info := tor.Info()
+	if info == nil || info.PieceLength <= 0 {
+		return nil
+	}
+	pieceLen := info.PieceLength
+	begin := file.Offset()
+	end := begin + limit
+	first := int(begin / pieceLen)
+	last := min(int((end-1)/pieceLen), tor.NumPieces()-1)
+	ready := func() bool {
+		for idx := first; idx <= last; idx++ {
+			if tor.PieceBytesMissing(idx) != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	if ready() {
+		return nil
+	}
+	tick := time.NewTicker(statusPollInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			if ready() {
+				return nil
+			}
+		}
 	}
 }
 

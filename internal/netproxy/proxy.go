@@ -19,6 +19,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 var allowedProxySchemes = map[string]bool{
@@ -28,7 +29,7 @@ var allowedProxySchemes = map[string]bool{
 	"socks5h": true,
 }
 
-var urlUserinfoRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
+var urlUserinfoRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#]+)@`)
 
 var (
 	envProxyFunc      = http.ProxyFromEnvironment
@@ -199,4 +200,76 @@ func SanitizeError(err error, proxyURL *url.URL) error {
 	}
 	msg = urlUserinfoRe.ReplaceAllString(msg, "${1}<redacted>@")
 	return errors.New(msg)
+}
+
+// NewSanitizingTransport 返回克隆自 http.DefaultTransport、支持环境变量与系统代理的
+// RoundTripper。每跳只解析一次代理并路由到对应 Transport，出站失败时用同一 proxyURL
+// 剥离错误文本中的代理地址与账号密码（保留 context.Canceled / context.DeadlineExceeded）。
+func NewSanitizingTransport() http.RoundTripper {
+	direct := cloneDefaultTransport()
+	direct.Proxy = nil
+	return &sanitizingTransport{
+		direct:          direct,
+		proxyTransports: map[string]*http.Transport{},
+	}
+}
+
+func cloneDefaultTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		return dt.Clone()
+	}
+	return &http.Transport{}
+}
+
+type sanitizingTransport struct {
+	direct *http.Transport
+
+	mu              sync.Mutex
+	proxyTransports map[string]*http.Transport
+}
+
+func (t *sanitizingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxyURL, err := ProxyForRequest(req)
+	if err != nil {
+		return nil, SanitizeError(err, nil)
+	}
+	if proxyURL == nil {
+		resp, err := t.direct.RoundTrip(req)
+		if err != nil {
+			return nil, SanitizeError(err, nil)
+		}
+		return resp, nil
+	}
+	resp, err := t.transportForProxy(proxyURL).RoundTrip(req)
+	if err != nil {
+		return nil, SanitizeError(err, proxyURL)
+	}
+	return resp, nil
+}
+
+func (t *sanitizingTransport) transportForProxy(proxyURL *url.URL) *http.Transport {
+	key := proxyURL.String()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if existing, ok := t.proxyTransports[key]; ok {
+		return existing
+	}
+	cloned := *proxyURL
+	tr := cloneDefaultTransport()
+	tr.Proxy = http.ProxyURL(&cloned)
+	t.proxyTransports[key] = tr
+	return tr
+}
+
+func (t *sanitizingTransport) CloseIdleConnections() {
+	t.direct.CloseIdleConnections()
+	t.mu.Lock()
+	transports := make([]*http.Transport, 0, len(t.proxyTransports))
+	for _, tr := range t.proxyTransports {
+		transports = append(transports, tr)
+	}
+	t.mu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
 }

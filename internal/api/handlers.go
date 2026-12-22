@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nagare-project/nagare/internal/animego"
 	errs "github.com/nagare-project/nagare/internal/errors"
@@ -95,8 +96,24 @@ type Handler struct {
 	episodes  *episodeMetadataService
 	// coverCache 是封面缓存（cover_cache.go），启动时注入
 	coverCache coverCacheSlot
+	// torrentSettings 是设置载荷里 torrent 一项的运行时注入槽位（供移动端按需挂载）。
+	torrentSettings atomic.Value
 	// pickDirMu 限制同一时刻最多打开一个系统原生文件夹选择框。
 	pickDirMu sync.Mutex
+}
+
+type torrentSettingsBox struct{ fn func() map[string]any }
+
+// SetTorrentSettings 注入设置载荷中的 torrent 视图构造器；nil 表示清空。
+func (h *Handler) SetTorrentSettings(fn func() map[string]any) {
+	h.torrentSettings.Store(torrentSettingsBox{fn: fn})
+}
+
+func (h *Handler) torrentSettingsFn() func() map[string]any {
+	if box, ok := h.torrentSettings.Load().(torrentSettingsBox); ok {
+		return box.fn
+	}
+	return h.deps.TorrentSettings
 }
 
 // New 构造 Handler。
@@ -114,7 +131,11 @@ func New(deps Deps) *Handler {
 			catalog.useDisk(disk)
 		}
 	}
-	return &Handler{deps: deps, catalog: catalog, lists: NewListsService(deps.Lists, catalog), remoteArt: art, episodes: newEpisodeMetadataService(art)}
+	h := &Handler{deps: deps, catalog: catalog, lists: NewListsService(deps.Lists, catalog), remoteArt: art, episodes: newEpisodeMetadataService(art)}
+	if deps.TorrentSettings != nil {
+		h.SetTorrentSettings(deps.TorrentSettings)
+	}
+	return h
 }
 
 // Register 把业务路由注册进 /api/* 的鉴权链（httpserver.Options.RegisterAPI 的挂载点）。

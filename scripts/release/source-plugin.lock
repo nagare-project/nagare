@@ -3,14 +3,15 @@
 #
 # 钉死步骤（Nagare_Source 发新版后）：
 #   1. version=<tag 去掉 v>
-#   2. 从该 release 的 SHA256SUMS 里逐条抄五个归档的 sha256 到下面
+#   2. 从该 release 的 SHA256SUMS 里逐条抄五个二进制归档与源码归档（Android 交叉编译用）的 sha256 到下面
 #   3. 本机跑 scripts/release/fetch-source-plugin.sh darwin arm64 验证一次
 #
 # version 为空 = 本次构建不捆插件：fetch 脚本只放一个说明文件，安装后用户仍可自行安装插件。
 # sha256 缺失或不符一律构建失败，不会降级成「跳过校验」。
-version=0.3.1
-sha256_MacOS_arm64=be9943891ba5f182027dd09d1e3d72bdc3b92b60113644a5cfc6862b215530cc
-sha256_MacOS_x86_64=269970305236caecbd784fcc86d298383e603e3dffd3e921e63bc24a3d0eaaff
-sha256_Linux_x86_64=7f6c24a1819449a211bec77da2ba6409564eeb16268404fc61f9c5441c8a165f
-sha256_Linux_arm64=dec5a2b82a718a678b9b59cb92b03927c37bac86e12dd7ab4190a0537b09085a
-sha256_Windows_x86_64=e00a3dfd9b7981e97b085ae4b8feef2f3d235cac252dd2fbe538f6dc9c1143d9
+version=0.3.2
+sha256_MacOS_arm64=31337b12c163262cc59b69afe023790d676c9014a67c613250052af8f84e30ed
+sha256_MacOS_x86_64=60ceb68124146c2776f101ae229b8ca2819e72814489a3dda6c68baafcdfee84
+sha256_Linux_x86_64=cd2036e04ecbcc3da3833928589f1adfed2f0eaeb8e26d55a1c35cd967a0cb80
+sha256_Linux_arm64=029e5fa485ceedad4d0fc32deab0c415dc19be6df51d36c547989beef7f01ee5
+sha256_Windows_x86_64=98022720c3305038efff73795296bdc6943f58455253414de994022fa050df02
+sha256_source=4c862baa1494407ff9251e52422f64619fad607bc846f692199b3fb497d1107a

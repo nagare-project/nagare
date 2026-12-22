@@ -21,6 +21,7 @@ import (
 	"time"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
+	"github.com/nagare-project/nagare/internal/netproxy"
 	"github.com/nagare-project/nagare/internal/selfupdate"
 	"golang.org/x/mod/semver"
 )
@@ -146,10 +147,12 @@ func New(opts Options) (*Checker, error) {
 // newClient 给客户端套上「拒绝重定向」：latest 端点不该 3xx，一旦跟随就有被引到别处的风险，
 // 让 3xx 原样返回、按响应异常处理（与 animego 客户端同一做法）。不改动调用方传入的对象。
 func newClient(base *http.Client) *http.Client {
-	hc := &http.Client{Timeout: defaultTimeout}
+	var hc *http.Client
 	if base != nil {
 		cp := *base
 		hc = &cp
+	} else {
+		hc = &http.Client{Timeout: defaultTimeout, Transport: netproxy.NewSanitizingTransport()}
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return hc

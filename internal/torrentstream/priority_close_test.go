@@ -117,9 +117,11 @@ func TestPriorityManagerTracksReadersAddedAfterClose(t *testing.T) {
 	pm.reopen()
 	assert.Equal(t, torrent.PiecePriorityNow, rec.state[30], "按停用后才登记的 reader 的最新位置（30MB）画 Now 单片")
 	assert.Equal(t, torrent.PiecePriorityNext, rec.state[29], "字幕回退片（30MB-1MB）为 Next")
-	assert.Equal(t, torrent.PiecePriorityNext, rec.state[40])
-	assert.Equal(t, torrent.PiecePriorityNow, rec.state[4], "有上界的 reader 按当前位置（4MB）画 Now 单片")
-	assert.Equal(t, torrent.PiecePriorityNext, rec.state[3], "有上界 reader 的字幕回退片为 Next")
+	assert.Equal(t, torrent.PiecePriorityNext, rec.state[31], "紧随当前片的 Next 窗口")
+	assert.Equal(t, torrent.PiecePriorityReadahead, rec.state[40], "更远段走顺序 Readahead")
+	assert.Equal(t, torrent.PiecePriorityReadahead, rec.state[4], "有上界的后台 reader 按当前位置（4MB）只用 Readahead")
+	assert.Equal(t, torrent.PiecePriorityReadahead, rec.state[15], "有上界的后台 reader 覆盖到 16MB 上界")
+	assert.Equal(t, torrent.PiecePriorityNone, rec.state[3], "有上界的后台 reader 不画字幕回退片")
 	assert.NotContains(t, rec.state, 20, "登记时的旧位置（10MB 之后的 Next 档）不留窗口")
 }
 

@@ -114,8 +114,8 @@ func TestSwitchRevertFollowsReaderOnRetiredFile(t *testing.T) {
 	require.Same(t, pmEp1, currentPM(p.engine), "回到第 1 集原来的窗口")
 	require.False(t, pmClosed(pmEp1))
 
-	// 窗口从 pos-1MB 起：Now 5MB，其后 Next 一直画到文件尾。anacrolix 自己的 reader 只把 [pos, pos+5MB)
-	// 抬到 Readahead，所以 pos+5MB 之后那一段要是 Next 以上，只可能是这个窗口画的。
+	// anacrolix 自己的 reader 只把 [pos, pos+5MB) 抬到 Readahead，所以 pos+5MB 之后那一段
+	// 要是 Readahead 及以上（由本窗口的 58MB 顺序 Readahead 覆盖到文件尾），只可能是这个窗口画的。
 	tor, file := currentFile(p.engine)
 	require.NotNil(t, file)
 	pieceLen := tor.Info().PieceLength
@@ -128,7 +128,7 @@ func TestSwitchRevertFollowsReaderOnRetiredFile(t *testing.T) {
 			continue
 		}
 		windowed++
-		assert.True(t, ps.Priority >= torrent.PiecePriorityNext, "片 %d 要在 mpv 读位置之后的窗口里，实际 %+v", idx, ps)
+		assert.True(t, ps.Priority >= torrent.PiecePriorityReadahead, "片 %d 要在 mpv 读位置之后的窗口里，实际 %+v", idx, ps)
 	}
 	require.Positive(t, windowed, "读位置之后还得有没下完的分片，断言才有意义")
 

@@ -164,6 +164,8 @@ func newDownloadClientConfig(portForwarding bool) *torrent.ClientConfig {
 	tc.TorrentPeersLowWater = downloadPeersLowWater
 	tc.TorrentPeersHighWater = downloadPeersHighWater
 	tc.DialRateLimiter = rate.NewLimiter(downloadDialRateLimit, downloadDialRateBurst)
+	tc.NominalDialTimeout = 8 * time.Second
+	tc.MinDialTimeout = 3 * time.Second
 	tc.HandshakesTimeout = downloadHandshakesTimeout
 	tc.StealRequestGrace = 0
 	tc.PieceHashersPerTorrent = downloadPieceHashers

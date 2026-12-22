@@ -30,6 +30,7 @@ import { BATCH_SIZE, useBatchedRows } from './useBatchedRows'
 
 const UNGROUPED = '未分类'
 const COPIED_MS = 2000
+const SOFT_WAIT_MS = 1500
 const STAGGER_MS = 22
 const STAGGER_ROWS = 12
 const SKELETON_ROWS = 6
@@ -240,6 +241,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
   const [subFilter, setSubFilter] = useState<SubFilter>('all')
   const [fansub, setFansub] = useState<string | null>(null)
   const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null)
+  const [softWaitElapsed, setSoftWaitElapsed] = useState(false)
 
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const endRef = useRef<HTMLDivElement | null>(null)
@@ -248,8 +250,19 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
   useEffect(() => () => window.clearTimeout(copiedTimer.current), [])
 
   const rows = useMemo(() => toMagnetRows(items), [items])
-  const cells = useMemo(() => fansubCells(rows, subFilter, fansub), [rows, subFilter, fansub])
-  const shown = useMemo(() => visibleRows(rows, subFilter, fansub), [rows, subFilter, fansub])
+  const stillSearching = searching || pluginPending
+
+  // 软等待窗口：从搜索开始计 1.5 秒；1.5 秒内全部源回来则一次切入，超过 1.5 秒只要
+  // 已拿到快源结果（如 AniBT / Anime Garden）就立刻展示，慢源后续静默合并。
+  useEffect(() => {
+    if (!stillSearching) {
+      setSoftWaitElapsed(false)
+      return
+    }
+    setSoftWaitElapsed(false)
+    const timer = window.setTimeout(() => setSoftWaitElapsed(true), SOFT_WAIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [stillSearching])
 
   const unconfigured =
     !searching &&
@@ -260,12 +273,15 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     sources.sources.length === 0 &&
     outcomes.length === 0
 
-  const isInitialLoading =
-    !searchError && !unconfigured && (searching || (pluginPending && rows.length === 0))
+  const isInitialLoading = !unconfigured && stillSearching && !(softWaitElapsed && rows.length > 0)
+
+  const displayRows = isInitialLoading ? [] : rows
+  const cells = useMemo(() => fansubCells(displayRows, subFilter, fansub), [displayRows, subFilter, fansub])
+  const shown = useMemo(() => visibleRows(displayRows, subFilter, fansub), [displayRows, subFilter, fansub])
 
   const { limit, more } = useBatchedRows(
     shown.length,
-    `${searching ? '1' : '0'}|${pluginPending ? '1' : '0'}|${subFilter}|${fansub ?? '\u0000'}|${rows.length}`,
+    `${subFilter}|${fansub ?? '\u0000'}`,
     bodyRef,
     endRef,
   )
@@ -324,7 +340,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     sourceNames.get(row.sourceId) ??
     (row.item.provider?.trim() || row.sourceId)
 
-  // 只在整轮搜索失败或 0 条时流中断才报整块错误；单源超时（如 ACG.RIP）而其余源有结果时静默容忍。
+  // 只在整轮搜索结束且 0 条时才报整块错误；单边或单源失败而其余源有结果时静默容忍。
   const allOutcomesFailed =
     !searching &&
     !pluginPending &&
@@ -332,13 +348,15 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
     outcomes.length > 0 &&
     outcomes.every((o) => o.state === 'failed' || o.state === 'dead')
 
-  const fullFailure = searchError
-    ? { message: searchError, retry: onRetrySearch ?? onRetryPlugin }
-    : rows.length === 0 && pluginError !== null
-      ? { message: pluginError, retry: onRetryPlugin }
-      : allOutcomesFailed
-        ? { message: '搜索失败，请稍后重试', retry: onRetrySearch ?? onRetryPlugin }
-        : null
+  const fullFailure = isInitialLoading
+    ? null
+    : rows.length === 0 && searchError
+      ? { message: searchError, retry: onRetrySearch ?? onRetryPlugin }
+      : rows.length === 0 && pluginError !== null
+        ? { message: pluginError, retry: onRetryPlugin }
+        : allOutcomesFailed
+          ? { message: '搜索失败，请稍后重试', retry: onRetrySearch ?? onRetryPlugin }
+          : null
 
   const filtered = subFilter !== 'all' || fansub !== null
   const showCount = !isInitialLoading && fullFailure === null && !unconfigured
@@ -457,7 +475,7 @@ export function TorrentReleaseResults(props: ReleaseResultsProps) {
               {showCount ? (
                 <>
                   {' '}
-                  <b>{shown.length}</b> / {rows.length} 条{pluginPending ? ' · 搜索中…' : ''}
+                  <b>{shown.length}</b> / {rows.length} 条{stillSearching ? ' · 同步更多源…' : ''}
                 </>
               ) : null}
             </div>

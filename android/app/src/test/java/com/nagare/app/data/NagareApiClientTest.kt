@@ -2,6 +2,7 @@ package com.nagare.app.data
 
 import com.nagare.app.core.CoreEndpoint
 import java.net.Proxy
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -296,5 +297,282 @@ class NagareApiClientTest {
             assertEquals(0, err.statusCode)
             assertTrue(err.message.contains("not running"))
         }
+    }
+
+    @Test
+    fun episodesOffsetTopYearsAndAssociationEndpointsWork() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":[{"episode":1,"title":"旅途的终点"}]}"""),
+        )
+        val eps = client.getEpisodeMetadata(154587)
+        assertEquals(1, eps.size)
+        assertEquals("旅途的终点", eps.first().title)
+        val epsReq = server.takeRequest()
+        assertEquals("GET", epsReq.method)
+        assertEquals("/api/anime/154587/episodes", epsReq.path)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"known":true,"offset":28,"ruleOffsets":[12]}}"""),
+        )
+        val offset = client.getEpisodeOffset(180003)
+        assertTrue(offset.known)
+        assertEquals(28, offset.offset)
+        assertEquals(listOf(12), offset.ruleOffsets)
+        assertEquals("/api/anime/180003/episode-offset", server.takeRequest().path)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"years":[{"year":2026,"count":120}],"fetchedAt":1792065600}}"""),
+        )
+        val years = client.getTopYears()
+        assertEquals(1, years.years.size)
+        assertEquals("/api/top/years", server.takeRequest().path)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"association":{"mode":"manual","anilistId":130003,"title":"孤独摇滚！","setAt":1792065600000}}}"""),
+        )
+        val assoc = client.setAssociation(clusterKey = "ck-1", mode = "manual", anilistId = 130003)
+        assertEquals("manual", assoc?.mode)
+        assertEquals(130003, assoc?.anilistId)
+        val putReq = server.takeRequest()
+        assertEquals("PUT", putReq.method)
+        assertEquals("/api/library/association", putReq.path)
+        assertTrue(putReq.body.readUtf8().contains("\"clusterKey\":\"ck-1\""))
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"association":null}}"""),
+        )
+        val dismissed = client.dismissSyncedElsewhere(clusterKey = "ck-1", anilistId = 22)
+        assertNull(dismissed)
+        val dismissReq = server.takeRequest()
+        assertEquals("POST", dismissReq.method)
+        assertEquals("/api/library/association/dismiss-synced", dismissReq.path)
+    }
+
+    @Test
+    fun syncRetryMagnetSearchAndSourcesEndpointsWork() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"synced":2,"remaining":0}}"""),
+        )
+        val retry = client.retrySync()
+        assertEquals(2, retry.synced)
+        val retryReq = server.takeRequest()
+        assertEquals("POST", retryReq.method)
+        assertEquals("/api/player/sync/retry", retryReq.path)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "success": true,
+                      "data": {
+                        "query": "芙莉莲",
+                        "items": [
+                          {
+                            "title": "[ANi] Frieren - 01 [1080p]",
+                            "magnet": "magnet:?xt=urn:btih:0123",
+                            "size": "600 MB",
+                            "fansub": "ANi",
+                            "date": "2026-10-03",
+                            "source": "fake",
+                            "kind": "main",
+                            "episode": 1
+                          }
+                        ],
+                        "sources": [
+                          {"source":"fake","state":"ok","count":1,"rawCount":1,"dropped":0,"latencyMs":42}
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        val search = client.searchMagnets(
+            query = "芙莉莲",
+            episode = 1,
+            absolute = 29,
+            anilistId = 180003,
+            bgmId = 400602,
+            year = 2026,
+            altTitles = listOf("Sousou no Frieren", "Frieren"),
+        )
+        assertEquals(1, search.items.size)
+        val searchReq = server.takeRequest()
+        assertEquals("GET", searchReq.method)
+        assertEquals("/api/search", searchReq.requestUrl?.encodedPath)
+        assertEquals("芙莉莲", searchReq.requestUrl?.queryParameter("q"))
+        assertEquals("1", searchReq.requestUrl?.queryParameter("episode"))
+        assertEquals("29", searchReq.requestUrl?.queryParameter("absolute"))
+        assertEquals("180003", searchReq.requestUrl?.queryParameter("anilist"))
+        assertEquals("400602", searchReq.requestUrl?.queryParameter("bgm"))
+        assertEquals(listOf("Sousou no Frieren", "Frieren"), searchReq.requestUrl?.queryParameterValues("title"))
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{}}"""),
+        )
+        client.setSourceEnabled("fake/sub", true)
+        val enableReq = server.takeRequest()
+        assertEquals("POST", enableReq.method)
+        assertEquals("/api/sources/fake%2Fsub/enabled", enableReq.requestUrl?.encodedPath)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"source":"fake","state":"ok","count":3,"rawCount":3,"dropped":0,"latencyMs":15}}"""),
+        )
+        val check = client.selfCheckSource("fake")
+        assertEquals("ok", check.state)
+        assertEquals("/api/sources/fake/selfcheck", server.takeRequest().path)
+    }
+
+    @Test
+    fun streamPluginMagnetsAndSourceCandidatesParseNdjson() = runTest {
+        val pluginNdjson = """
+            {"event":"scope","scope":"all"}
+            {"event":"item","item":{"title":"[ANi] Frieren - 01","magnet":"magnet:?xt=urn:btih:abc","size":"500 MB","fansub":null,"date":null,"source":"plugin:mikan","kind":"main","episode":1}}
+            {"event":"item","outcome":{"source":"plugin:mikan","state":"ok","count":1,"rawCount":1,"dropped":0,"latencyMs":120}}
+            {"event":"done"}
+        """.trimIndent() + "\n"
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/x-ndjson; charset=utf-8")
+                .setBody(pluginNdjson),
+        )
+        val magnetEvents = client.streamPluginMagnets(
+            query = "芙莉莲",
+            episode = 1,
+            anilistId = 154587,
+            altTitles = listOf("Frieren"),
+        ).toList()
+        assertEquals(4, magnetEvents.size)
+        assertTrue(magnetEvents[0] is PluginSearchEvent.Scope)
+        assertEquals("all", (magnetEvents[0] as PluginSearchEvent.Scope).scope)
+        assertTrue(magnetEvents[1] is PluginSearchEvent.Item)
+        assertEquals("plugin:mikan", (magnetEvents[1] as PluginSearchEvent.Item).item.source)
+        assertTrue(magnetEvents[2] is PluginSearchEvent.Outcome)
+        assertEquals("ok", (magnetEvents[2] as PluginSearchEvent.Outcome).outcome.state)
+        assertEquals(PluginSearchEvent.Done, magnetEvents[3])
+
+        val streamReq = server.takeRequest()
+        assertEquals("GET", streamReq.method)
+        assertEquals("/api/search/plugin", streamReq.requestUrl?.encodedPath)
+        assertEquals("Bearer $testToken", streamReq.getHeader(NagareApiClient.HEADER_AUTHORIZATION))
+
+        val candidatesNdjson = """
+            {"event":"candidate","candidate":{"schema":"nagare-candidate/v1","id":"c1","sourceId":"src1","tier":1,"matchConfidence":0.95,"match":{"basis":["id"],"episodeNumber":1},"transport":{"type":"hls","url":"https://stream.example.test/1.m3u8"},"metadata":{"resolution":"1080p","episode":1}}}
+            {"event":"source_error","sourceId":"src2","category":"network","message":"timeout","retryable":true}
+            {"event":"done","queried":2,"succeeded":1,"failed":1,"durationMs":340}
+        """.trimIndent() + "\n"
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/x-ndjson; charset=utf-8")
+                .setBody(candidatesNdjson),
+        )
+        val candidateEvents = client.streamSourceCandidates(
+            SourceResolveRequest(
+                subject = SourceResolveSubject(
+                    ids = mapOf("anilist" to "154587"),
+                    titles = listOf("葬送的芙莉莲"),
+                ),
+                episode = SourceResolveEpisode(number = "1"),
+            ),
+        ).toList()
+        assertEquals(3, candidateEvents.size)
+        assertTrue(candidateEvents[0] is SourcePluginEvent.Candidate)
+        assertEquals("c1", (candidateEvents[0] as SourcePluginEvent.Candidate).candidate.id)
+        assertTrue(candidateEvents[1] is SourcePluginEvent.SourceError)
+        assertTrue((candidateEvents[1] as SourcePluginEvent.SourceError).retryable)
+        assertTrue(candidateEvents[2] is SourcePluginEvent.Done)
+        assertEquals(340L, (candidateEvents[2] as SourcePluginEvent.Done).durationMs)
+
+        val candReq = server.takeRequest()
+        assertEquals("POST", candReq.method)
+        assertEquals("/api/source-plugin/candidates", candReq.path)
+        val candBody = candReq.body.readUtf8()
+        assertTrue(candBody.contains("\"schema\":\"nagare-resolve-request/v1\""))
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"fileId":"remote|c1","title":"葬送的芙莉莲","danmaku":{"state":"none"}}}"""),
+        )
+        val candidate = (candidateEvents[0] as SourcePluginEvent.Candidate).candidate
+        val played = client.playSourceCandidate(
+            candidate = candidate,
+            title = "葬送的芙莉莲",
+            episode = 1,
+            anilistId = 154587,
+        )
+        assertEquals("remote|c1", played.fileId)
+        val playCandReq = server.takeRequest()
+        assertEquals("POST", playCandReq.method)
+        assertEquals("/api/source-plugin/play", playCandReq.path)
+        assertTrue(playCandReq.body.readUtf8().contains("\"schema\":\"nagare-candidate/v1\""))
+    }
+
+    @Test
+    fun torrentAndDownloadsEndpointsWork() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"needSelection":false,"fileId":"torrent:abc:0","playbackId":"pb-1","title":"Frieren","danmaku":{"state":"loading"}}}"""),
+        )
+        val play = client.startTorrentPlay(
+            TorrentPlayRequest(
+                magnet = "magnet:?xt=urn:btih:abc",
+                episodeHint = 1,
+                anilistId = 154587,
+                titles = listOf("葬送的芙莉莲"),
+            ),
+        )
+        assertFalse(play.needSelection)
+        assertEquals("torrent:abc:0", play.fileId)
+        val playReq = server.takeRequest()
+        assertEquals("POST", playReq.method)
+        assertEquals("/api/torrent/play", playReq.path)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"success":true,"data":{"download":{"id":"0123","title":"Frieren","root":"/dl","state":"metadata","addedAt":1,"bytesDone":0,"peers":0,"seeders":0,"downRate":0}}}"""),
+        )
+        val added = client.addDownload(magnet = "magnet:?xt=urn:btih:0123", title = "Frieren")
+        assertEquals("0123", added.id)
+        assertEquals("/api/downloads", server.takeRequest().path)
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"success":true,"data":{}}"""))
+        client.removeDownload("0123/abc")
+        val delReq = server.takeRequest()
+        assertEquals("DELETE", delReq.method)
+        assertEquals("/api/downloads/0123%2Fabc", delReq.requestUrl?.encodedPath)
+    }
+
+    @Test
+    fun stableArtworkCacheKeyIgnoresLoopbackPortAndCapabilityRotation() {
+        val key1 = client.stableArtworkCacheKey("http://127.0.0.1:41001/art/cap-aaa/remote/deadbeef")
+        val key2 = client.stableArtworkCacheKey("http://127.0.0.1:49999/art/cap-bbb/remote/deadbeef")
+        assertEquals("nagare-art:remote/deadbeef", key1)
+        assertEquals(key1, key2)
+        assertNull(client.stableArtworkCacheKey("https://s4.anilist.co/file/anilistcdn/media/anime/cover.jpg"))
+        assertNull(client.stableArtworkCacheKey("http://127.0.0.1:41001/api/library"))
     }
 }

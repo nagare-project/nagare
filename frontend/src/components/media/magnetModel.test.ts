@@ -290,6 +290,65 @@ describe('dedupeReleases & toMagnetRows', () => {
     expect(rows[3]!.title).toBe('Ep 01 [1080p][简体]')
     expect(releaseKey(rows[0]!.item)).toBe('dddd'.repeat(10))
   })
+
+  it('deduplicates hashless releases (e.g. ACG.RIP) against same-title releases without merging distinct infohashes', () => {
+    const title = '[ToonsHub] 冰之城墙 第二季 / The Ramparts of Ice Season 2 - 11 [DSNP][1080P]'
+    const hashA = '23ced33852b2e381991748e4ca97d9fe96356f3c'
+    const hashB = 'f46e3a20f470ad13c2bc32f95c6010fea338b687'
+
+    // acg (no hash) arrives BEFORE anibt (has hash): folds into one and keeps hashed anibt
+    const acgFirst = dedupeReleases([
+      item(title, {
+        magnet: '',
+        infohash: undefined,
+        torrentUrl: 'https://acg.rip/t/370272.torrent',
+        source: 'plugin:acg',
+        fansub: 'ToonsHub',
+      }),
+      item(title, {
+        magnet: `magnet:?xt=urn:btih:${hashA}`,
+        infohash: hashA,
+        torrentUrl: 'https://anibt.net/api/torrent/rel_1.torrent',
+        source: 'plugin:anibt',
+        fansub: 'ToonsHub',
+      }),
+    ])
+    expect(acgFirst).toHaveLength(1)
+    expect(acgFirst[0]!.source).toBe('plugin:anibt')
+    expect(acgFirst[0]!.infohash).toBe(hashA)
+
+    // anibt arrives BEFORE two duplicate hashless acg entries: all fold into one
+    const anibtFirst = dedupeReleases([
+      item(title, {
+        magnet: `magnet:?xt=urn:btih:${hashA}`,
+        infohash: hashA,
+        source: 'plugin:anibt',
+        fansub: 'ToonsHub',
+      }),
+      item(`  ${title}  `, {
+        magnet: '',
+        infohash: undefined,
+        torrentUrl: 'https://acg.rip/t/368060.torrent',
+        source: 'plugin:acg',
+      }),
+      item(title, {
+        magnet: '',
+        infohash: undefined,
+        torrentUrl: 'https://acg.rip/t/367548.torrent',
+        source: 'plugin:acg',
+      }),
+    ])
+    expect(anibtFirst).toHaveLength(1)
+    expect(anibtFirst[0]!.infohash).toBe(hashA)
+    expect(anibtFirst[0]!.torrentUrl).toBe('https://acg.rip/t/368060.torrent')
+
+    // Two releases with DISTINCT infohashes and identical title must NOT be merged
+    const distinctHashes = dedupeReleases([
+      item(title, { magnet: `magnet:?xt=urn:btih:${hashA}`, infohash: hashA, source: 'plugin:anibt' }),
+      item(title, { magnet: `magnet:?xt=urn:btih:${hashB}`, infohash: hashB, source: 'plugin:nyaa' }),
+    ])
+    expect(distinctHashes).toHaveLength(2)
+  })
 })
 
 describe('SUB_FILTERS, matchesSubFilter, fansubCells, visibleRows', () => {
@@ -438,6 +497,7 @@ describe('magnetToneVars, SOURCE_LABELS, subTagText', () => {
     expect(SOURCE_LABELS).toEqual({
       dmhy: '动漫花园',
       garden: 'Anime Garden',
+      anibt: 'AniBT',
       nyaa: 'Nyaa',
       mikan: '蜜柑',
       acg: 'ACG.RIP',

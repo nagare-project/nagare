@@ -40,7 +40,7 @@ func TestLibmpvKitchenSink(t *testing.T) {
 		libStr("demuxer-readahead-secs", "60"),
 		libStr("demuxer-max-bytes", "256MiB"),
 		libStr("cache-pause-initial", "yes"),
-		libStr("cache-pause-wait", "5"),
+		libStr("cache-pause-wait", "2"),
 		{Name: "glsl-shaders", Kind: OptionList, List: []string{"/s/a;b/1.glsl", "/s/c:d,e=f/2.glsl"}},
 		libStr("idle", "once"),
 	}, got.Init)

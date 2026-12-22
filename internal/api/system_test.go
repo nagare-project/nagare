@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nagare-project/nagare/internal/mpv"
+	"github.com/nagare-project/nagare/internal/store"
 )
 
 // settingsView 是 GET /api/settings 契约的测试侧映射（前端按同一契约渲染）。
@@ -232,6 +235,33 @@ func TestSettingsTorrentItemComesFromHook(t *testing.T) {
 	}))
 	assert.JSONEq(t, `{"enabled":true,"cacheDir":"/data/nagare/cache/torrent"}`, string(with["torrent"]))
 	assert.Equal(t, 1, calls, "每次请求现取一次（重启提示、缓存占用都是实时的）")
+
+	// 运行时注入 / 清空 SetTorrentSettings
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	require.NoError(t, err)
+	h := New(Deps{
+		Store:  st,
+		Lib:    NewLibraryService(st),
+		Player: &fakePlayer{},
+		Auth:   &fakeAuth{},
+	})
+	mux := http.NewServeMux()
+	h.Register(mux)
+	fetchSettingsKeys := func() map[string]json.RawMessage {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var keys map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(decode(t, rec).Data, &keys))
+		return keys
+	}
+	assert.NotContains(t, fetchSettingsKeys(), "torrent")
+	h.SetTorrentSettings(func() map[string]any {
+		return map[string]any{"enabled": false}
+	})
+	assert.JSONEq(t, `{"enabled":false}`, string(fetchSettingsKeys()["torrent"]))
+	h.SetTorrentSettings(nil)
+	assert.NotContains(t, fetchSettingsKeys(), "torrent")
 }
 
 // 不是桌面窗口时照旧：没有 embedded 字段，找不到就给安装指引。

@@ -242,6 +242,7 @@ export function formatSize(size: string | null | undefined): string {
 export const SOURCE_SCORE: ReadonlyMap<string, number> = new Map([
   ['tosho', 6],
   ['garden', 5],
+  ['anibt', 5],
   ['acg', 4],
   ['nyaa', 3],
   ['dmhy', 2],
@@ -251,6 +252,7 @@ export const SOURCE_SCORE: ReadonlyMap<string, number> = new Map([
 export const SOURCE_LABELS: Readonly<Record<string, string>> = {
   dmhy: '动漫花园',
   garden: 'Anime Garden',
+  anibt: 'AniBT',
   nyaa: 'Nyaa',
   mikan: '蜜柑',
   acg: 'ACG.RIP',
@@ -265,12 +267,20 @@ function sourceScore(item: Pick<SearchItem, 'source'>): number {
   return SOURCE_SCORE.get(sourceIdOf(item.source)) ?? 0
 }
 
-/** Stable deduplication and React key derived from infohash, btih magnet hash, or fallback URL/title. */
-export function releaseKey(item: SearchItem): string {
+function releaseHash(item: SearchItem): string | null {
   const hash =
     item.infohash?.trim().toLowerCase() ||
     /btih:([0-9a-z]{32,40})/i.exec(item.magnet)?.[1]?.toLowerCase()
-  return hash || (item.torrentUrl || item.magnet || item.title).toLowerCase()
+  return hash || null
+}
+
+function normalizedTitleKey(title: string): string {
+  return title.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/** Stable deduplication and React key derived from infohash, btih magnet hash, or fallback URL/title. */
+export function releaseKey(item: SearchItem): string {
+  return releaseHash(item) || (item.torrentUrl || item.magnet || item.title).toLowerCase()
 }
 
 function betterRelease(candidate: SearchItem, incumbent: SearchItem): boolean {
@@ -278,6 +288,9 @@ function betterRelease(candidate: SearchItem, incumbent: SearchItem): boolean {
   const b = typeof incumbent.seeders === 'number' && Number.isFinite(incumbent.seeders) ? incumbent.seeders : null
   if (a !== null && b !== null && a !== b) return a > b
   if ((a === null) !== (b === null)) return a !== null
+  const aHasHash = releaseHash(candidate) !== null
+  const bHasHash = releaseHash(incumbent) !== null
+  if (aHasHash !== bHasHash) return aHasHash
   return sourceScore(candidate) > sourceScore(incumbent)
 }
 
@@ -301,24 +314,47 @@ function mergeRelease(winner: SearchItem, loser: SearchItem): SearchItem {
 }
 
 /**
- * Fold duplicate releases by infohash/magnet using `seeders desc -> has seeders -> SOURCE_SCORE`,
- * preserving `group`, `fansub`, `fileIndex`, and `torrentUrl` from either copy when missing on the winner.
+ * Fold duplicate releases by infohash/magnet using `seeders desc -> has seeders -> has hash -> SOURCE_SCORE`,
+ * falling back to exact normalized title matching when at least one side lacks an infohash (e.g. ACG.RIP
+ * torrent-only entries), while never merging two releases that carry distinct infohashes.
  */
 export function dedupeReleases(items: readonly SearchItem[]): SearchItem[] {
-  const seen = new Map<string, number>()
+  const byKey = new Map<string, number>()
+  const byTitle = new Map<string, number>()
   const deduped: SearchItem[] = []
   for (const item of items) {
+    const hash = releaseHash(item)
     const key = releaseKey(item)
-    const index = seen.get(key)
+    const titleKey = normalizedTitleKey(item.title)
+
+    let index = byKey.get(key)
+    if (index === undefined && titleKey !== '') {
+      const candidateIndex = byTitle.get(titleKey)
+      if (candidateIndex !== undefined) {
+        const existingHash = releaseHash(deduped[candidateIndex]!)
+        if (hash === null || existingHash === null) {
+          index = candidateIndex
+        }
+      }
+    }
+
     if (index === undefined) {
-      seen.set(key, deduped.length)
+      const nextIndex = deduped.length
+      byKey.set(key, nextIndex)
+      if (titleKey !== '' && !byTitle.has(titleKey)) {
+        byTitle.set(titleKey, nextIndex)
+      }
       deduped.push(item)
       continue
     }
+
     const existing = deduped[index]!
     const winner = betterRelease(item, existing) ? item : existing
     const loser = winner === item ? existing : item
-    deduped[index] = mergeRelease(winner, loser)
+    const merged = mergeRelease(winner, loser)
+    deduped[index] = merged
+    byKey.set(key, index)
+    byKey.set(releaseKey(merged), index)
   }
   return deduped
 }

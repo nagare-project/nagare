@@ -395,27 +395,134 @@ describe('磁力抽屉与列表（1:1 MagnetPanel）', () => {
     await unmount()
   })
 
-  it('插件结果流式进入时实时更新；旧请求 / 切换作品后不串台', async () => {
+  it('本机规则与插件并行搜索，统一加载态直到两边完成再一次切入完整列表；切换作品不串台', async () => {
+    let resolveLocal!: (value: Awaited<ReturnType<typeof searchMagnets>>) => void
+    const localPending = new Promise<Awaited<ReturnType<typeof searchMagnets>>>((resolve) => {
+      resolveLocal = resolve
+    })
     const emits: Parameters<typeof streamPluginMagnets>[2][] = []
+    const finishPlugin: (() => void)[] = []
+    vi.mocked(searchMagnets).mockReturnValueOnce(localPending)
     vi.mocked(streamPluginMagnets).mockImplementation(async (_q, _c, onEvent) => {
       emits.push(onEvent)
-      await new Promise<void>(() => {})
+      await new Promise<void>((resolve) => {
+        finishPlugin.push(resolve)
+      })
     })
-    vi.mocked(searchMagnets).mockResolvedValue({ query: media.title, sources: [], items: [] })
+
     const { container, rerender, unmount } = await mount(<MediaTorrentButton media={media} inline />)
-    // 0 条且插件搜索中：展示来源胶囊与占位短横线
+    // 取消两段串行：本机规则尚未返回时，插件搜索已经并行发起
+    expect(searchMagnets).toHaveBeenCalledTimes(1)
+    expect(streamPluginMagnets).toHaveBeenCalledTimes(1)
     expect(fansubBtn(container, '全部')?.querySelector('span')?.textContent).toBe('–')
     expect(container.textContent).toContain('动漫花园')
 
-    await act(async () => emits[0]!({ event: 'item', item: release(2, '新组', 2, { source: 'plugin:nyaa' }) }))
-    expect(rows(container)).toHaveLength(1)
-    await act(async () => fansubBtn(container, '新组')!.click())
-    await act(async () => emits[0]!({ event: 'item', item: release(3, '另一组', 3, { source: 'plugin:mikan' }) }))
-    expect(fansubBtn(container, '新组')?.getAttribute('aria-pressed')).toBe('true')
+    // 本机规则先回、插件仍在搜索：保持统一骨架屏，列表与字幕组横条均不提前闪出不完整结果
+    await act(async () => {
+      resolveLocal({ query: media.title, sources: [], items: [release(1, '本机组', 1)] })
+      await localPending
+    })
+    expect(rows(container)).toHaveLength(0)
+    expect(fansubBtn(container, '本机组')).toBeNull()
+    expect(container.textContent).toContain('动漫花园')
 
+    // 插件回完并结束：一次性切入合并后的完整列表
+    await act(async () => {
+      emits[0]!({ event: 'item', item: release(2, '新组', 2, { source: 'plugin:nyaa' }) })
+      emits[0]!({ event: 'done' })
+      finishPlugin[0]!()
+    })
+    expect(rows(container)).toHaveLength(2)
+    expect(fansubBtn(container, '本机组')).not.toBeNull()
+    expect(fansubBtn(container, '新组')).not.toBeNull()
+
+    // 切换作品后，旧插件回调不会串入新作品
+    vi.mocked(searchMagnets).mockResolvedValue({ query: '另一部', sources: [], items: [] })
     await rerender(<MediaTorrentButton media={{ id: 9, title: '另一部', episodes: 12, watched: 0, genres: [] }} inline />)
-    await act(async () => emits[0]!({ event: 'item', item: release(4, '过期组', 1) }))
+    await act(async () => {
+      emits[0]!({ event: 'item', item: release(4, '过期组', 1) })
+      emits[1]?.({ event: 'done' })
+      finishPlugin[1]?.()
+    })
     expect(fansubBtn(container, '过期组')).toBeNull()
+    await unmount()
+  })
+
+  it('慢源超过 1.5s 软等待窗口时立刻展示快源结果，剩余源到达后静默合并', async () => {
+    vi.useFakeTimers()
+    const emits: Parameters<typeof streamPluginMagnets>[2][] = []
+    const finishPlugin: (() => void)[] = []
+    vi.mocked(searchMagnets).mockResolvedValue({ query: media.title, sources: [], items: [] })
+    vi.mocked(streamPluginMagnets).mockImplementation(async (_q, _c, onEvent) => {
+      emits.push(onEvent)
+      await new Promise<void>((resolve) => {
+        finishPlugin.push(resolve)
+      })
+    })
+
+    const { container, unmount } = await mount(<MediaTorrentButton media={media} inline />)
+    await act(async () => {
+      emits[0]!({ event: 'item', item: release(1, 'AniBT快组', 1, { source: 'plugin:anibt' }) })
+    })
+    // 1.5s 之前仍保持统一骨架屏
+    expect(rows(container)).toHaveLength(0)
+
+    // 到达 1.5s 软等待上限：立刻展示快源结果并提示同步更多源
+    await act(async () => vi.advanceTimersByTime(1500))
+    expect(rows(container)).toHaveLength(1)
+    expect(container.textContent).toContain('同步更多源')
+
+    // 慢源随后到达并结束：静默合并，清除提示
+    await act(async () => {
+      emits[0]!({ event: 'item', item: release(2, 'Mikan慢组', 2, { source: 'plugin:mikan' }) })
+      emits[0]!({ event: 'done' })
+      finishPlugin[0]!()
+    })
+    expect(rows(container)).toHaveLength(2)
+    expect(container.textContent).not.toContain('同步更多源')
+    await unmount()
+  })
+
+  it('本机规则失败但插件有结果时正常展示插件结果', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(searchMagnets).mockRejectedValueOnce(new Error('本机规则超时'))
+    vi.mocked(streamPluginMagnets).mockImplementationOnce(async (_q, _c, onEvent) => {
+      onEvent({ event: 'item', item: release(2, '插件组', 2, { source: 'plugin:nyaa' }) })
+      onEvent({ event: 'done' })
+    })
+    const { container, unmount } = await mount(<MediaTorrentButton media={media} inline />)
+    expect(rows(container)).toHaveLength(1)
+    expect(fansubBtn(container, '插件组')).not.toBeNull()
+    expect(queryByRole(container, 'alert', ALL)).toBeNull()
+    await unmount()
+  })
+
+  it('本机规则先失败且插件仍在搜索时关闭抽屉，重开后恢复完整搜索', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(searchMagnets).mockRejectedValueOnce(new Error('本机规则超时'))
+    let callCount = 0
+    vi.mocked(streamPluginMagnets).mockImplementation(async (_q, _c, onEvent, signal) => {
+      callCount += 1
+      if (callCount === 1) {
+        onEvent({ event: 'item', item: release(2, '半截组', 1, { source: 'plugin:nyaa' }) })
+        await new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+        })
+        return
+      }
+      onEvent({ event: 'item', item: release(3, '完整组', 2, { source: 'plugin:nyaa' }) })
+      onEvent({ event: 'done' })
+    })
+
+    const { container, unmount } = await mount(<MediaTorrentButton media={media} drawer />)
+    const trigger = getByRole(container, 'button', { name: '磁力：按字幕组查找这部作品的发布' })
+    await act(async () => trigger.click())
+    // 关闭中断中的抽屉
+    await act(async () => getByRole(dialogOf(container), 'button', { name: '关闭' }).click())
+    // 重开后应恢复搜索并拿到完整结果
+    await act(async () => trigger.click())
+    expect(callCount).toBe(2)
+    expect(fansubBtn(container, '完整组')).not.toBeNull()
     await unmount()
   })
 

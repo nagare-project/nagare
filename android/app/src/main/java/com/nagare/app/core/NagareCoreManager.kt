@@ -1,8 +1,10 @@
 package com.nagare.app.core
 
 import android.content.Context
+import android.content.res.AssetManager
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -88,15 +90,29 @@ class NagareCoreManager(
             attachToProcessLifecycle()
         }
 
-        start(
-            CoreStartConfig(
-                dataDir = dataDir.absolutePath,
-                cacheDir = cacheDir.absolutePath,
-                animegoBaseUrl = animegoBaseUrl,
-                version = version,
-                memoryLimitMiB = memoryLimitMiB,
-            ),
+        val baseConfig = CoreStartConfig(
+            dataDir = dataDir.absolutePath,
+            cacheDir = cacheDir.absolutePath,
+            animegoBaseUrl = animegoBaseUrl,
+            version = version,
+            memoryLimitMiB = memoryLimitMiB,
         )
+        scope.launch {
+            transitionMutex.withLock {
+                if (started) return@withLock
+                val bundled = prepareBundledSource(appContext, dataDir)
+                val resolvedConfig = if (bundled != null) {
+                    baseConfig.copy(
+                        bundledSourceExecutable = bundled.first,
+                        bundledSourceRoot = bundled.second,
+                    )
+                } else {
+                    baseConfig
+                }
+                lastConfig = resolvedConfig
+                startLocked(resolvedConfig)
+            }
+        }
     }
 
     /**
@@ -162,22 +178,27 @@ class NagareCoreManager(
 
     internal suspend fun startBlocking(config: CoreStartConfig) {
         transitionMutex.withLock {
-            _state.value = CoreState.Starting
-            val payload = json.encodeToString(config)
-            val resp = parseResponse(bridge.start(payload))
-            val endpoint = resp.endpoint
-            if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
-                started = true
-                _state.value = CoreState.Running(endpoint)
-                if (!desiredForeground.get()) {
-                    val suspResp = parseResponse(bridge.suspend())
-                    if (suspResp.ok) {
-                        _state.value = CoreState.Suspended
-                    }
+            lastConfig = config
+            startLocked(config)
+        }
+    }
+
+    private fun startLocked(config: CoreStartConfig) {
+        _state.value = CoreState.Starting
+        val payload = json.encodeToString(config)
+        val resp = parseResponse(bridge.start(payload))
+        val endpoint = resp.endpoint
+        if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
+            started = true
+            _state.value = CoreState.Running(endpoint)
+            if (!desiredForeground.get()) {
+                val suspResp = parseResponse(bridge.suspend())
+                if (suspResp.ok) {
+                    _state.value = CoreState.Suspended
                 }
-            } else {
-                _state.value = CoreState.Error(resp.error ?: "embedded core failed to start")
             }
+        } else {
+            _state.value = CoreState.Error(resp.error ?: "embedded core failed to start")
         }
     }
 
@@ -264,7 +285,97 @@ class NagareCoreManager(
         }
     }
 
+    private fun prepareBundledSource(appContext: Context, dataDir: File): Pair<String, String>? {
+        return try {
+            val nativeLibDir = appContext.applicationInfo?.nativeLibraryDir
+                ?.takeIf { it.isNotBlank() }
+                ?: return null
+            val executable = File(nativeLibDir, BUNDLED_SOURCE_BINARY_NAME)
+            if (!executable.isFile) {
+                return null
+            }
+
+            val assets = appContext.assets
+            val assetVersion = readAssetText(assets, "$BUNDLED_ASSET_PREFIX/version.txt")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return null
+
+            val bundledDir = File(dataDir, "bundled-source")
+            val repoDir = File(bundledDir, "repo")
+            val versionFile = File(bundledDir, "version.txt")
+            val schemaFile = File(repoDir, "schema/source-v1.schema.json")
+
+            val installedVersion = if (versionFile.isFile) {
+                versionFile.readText().trim()
+            } else {
+                ""
+            }
+            if (installedVersion != assetVersion || !schemaFile.isFile) {
+                bundledDir.mkdirs()
+                val stagingDir = File(bundledDir, "repo.tmp")
+                if (stagingDir.exists()) {
+                    stagingDir.deleteRecursively()
+                }
+                copyAssetDir(assets, "$BUNDLED_ASSET_PREFIX/repo", stagingDir)
+                if (!File(stagingDir, "schema/source-v1.schema.json").isFile) {
+                    stagingDir.deleteRecursively()
+                    return null
+                }
+                if (repoDir.exists()) {
+                    repoDir.deleteRecursively()
+                }
+                if (!stagingDir.renameTo(repoDir)) {
+                    stagingDir.copyRecursively(repoDir, overwrite = true)
+                    stagingDir.deleteRecursively()
+                }
+                versionFile.writeText("$assetVersion\n")
+            }
+            if (!schemaFile.isFile) {
+                return null
+            }
+            executable.absolutePath to repoDir.absolutePath
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed to prepare bundled Nagare Source assets; continuing without bundled plugin", err)
+            null
+        }
+    }
+
+    private fun readAssetText(assets: AssetManager, path: String): String? {
+        return try {
+            assets.open(path).bufferedReader().use { it.readText() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun copyAssetDir(assets: AssetManager, assetPath: String, destDir: File) {
+        val entries = assets.list(assetPath) ?: return
+        if (entries.isEmpty()) {
+            try {
+                assets.open(assetPath).use { input ->
+                    destDir.parentFile?.mkdirs()
+                    destDir.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } catch (_: java.io.FileNotFoundException) {
+                // Empty asset directory: AssetManager.list() also returns empty for empty dirs.
+                destDir.mkdirs()
+            }
+            return
+        }
+        destDir.mkdirs()
+        for (entry in entries) {
+            copyAssetDir(assets, "$assetPath/$entry", File(destDir, entry))
+        }
+    }
+
     companion object {
+        private const val TAG = "NagareCoreManager"
+        private const val BUNDLED_ASSET_PREFIX = "nagare-source"
+        private const val BUNDLED_SOURCE_BINARY_NAME = "libnagare_source.so"
+
         val shared: NagareCoreManager by lazy { NagareCoreManager() }
     }
 }

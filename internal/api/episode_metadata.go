@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nagare-project/nagare/internal/httpserver"
+	"github.com/nagare-project/nagare/internal/netproxy"
 )
 
 // EpisodeMetadata 只包含公开的逐集资料；图片仍经过本机登记与缓存。
@@ -33,7 +34,7 @@ type episodeMetadataService struct {
 
 func newEpisodeMetadataService(art *RemoteArt) *episodeMetadataService {
 	return &episodeMetadataService{
-		client:   &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
+		client:   &http.Client{Timeout: 10 * time.Second, Transport: netproxy.NewSanitizingTransport(), CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
 		endpoint: "https://api.ani.zip/v1/episodes?anilist_id=", art: art, cache: newReadCache(),
 	}
 }

@@ -208,6 +208,14 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 	tc.NoDefaultPortForwarding = !cfg.PortForwarding
 	tc.ListenPort = cfg.ListenPort
 	tc.MaxUnverifiedBytes = maxUnverifiedBytes
+	// 边下边播在国内网络下经常遇到不可达海外节点，缩短拨号/握手超时并扩大半开槽位，
+	// 避免死节点占满默认 25 槽长达 20 秒拖慢 metadata 与起播缓冲。
+	tc.EstablishedConnsPerTorrent = 80
+	tc.HalfOpenConnsPerTorrent = 40
+	tc.TotalHalfOpenConns = 80
+	tc.NominalDialTimeout = 8 * time.Second
+	tc.MinDialTimeout = 3 * time.Second
+	tc.HandshakesTimeout = 4 * time.Second
 	// DHT 与 PEX 保持默认开启：本体不内置 tracker，peer 发现全靠这两者。
 	//
 	// ⚠️ 私有种子（BEP 27）：anacrolix 从 v1.62.0 起会在【拿到 info 之后】对私有种子
@@ -218,8 +226,8 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 	// 告知用户（见 errPrivateTorrent）。
 	tc.DisableWebseeds = true   // 磁力的 ws= 参数会被当 webseed 执行：等于让用户粘的链接指使 nagare 对任意 URL 发 HTTP 请求
 	tc.DisableWebtorrent = true // WebRTC 对等体不在设计范围内，开着还会牵出 ICE/STUN 的第三方出站
-	// 每个 peer 只挂它 3 秒送得完的请求：做种的人少时，慢 peer 手上挂着的一大批请求里
-	// 只要有一块是播放位置的下一块，mpv 就要干等它整批发完（见 pacer.go）。
+	// 每个 peer 只挂它 1.5 秒送得完的请求：做种的人少或网络 QoS 突降时，慢 peer 手上挂着的
+	// 一大批请求里只要有一块是播放位置的下一块，mpv 就要干等它整批发完（见 pacer.go）。
 	installRequestPacer(tc)
 
 	// anacrolix 默认把大量调试日志刷到 stderr，会淹掉 nagare 自己的日志；

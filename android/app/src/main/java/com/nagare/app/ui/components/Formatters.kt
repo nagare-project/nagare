@@ -101,7 +101,7 @@ object Formatters {
 
     fun formatWatchlistStatus(status: String?): String = when (status?.lowercase(Locale.US)) {
         "watching", "current" -> "在看"
-        "planned", "planning" -> "想看"
+        "plan_to_watch", "planned", "planning" -> "想看"
         "completed" -> "看过"
         "dropped" -> "搁置"
         "paused" -> "暂停"
@@ -109,7 +109,7 @@ object Formatters {
     }
 
     fun formatFreshnessMessage(freshness: FreshnessInfo?, fetchedAtSec: Long? = null): String? {
-        if (freshness == null || (!freshness.offline && !freshness.stale)) return null
+        if (freshness == null || !freshness.offline) return null
         val epochMs = parseIsoTimestampMs(freshness.fetchedAt)
             ?: fetchedAtSec?.takeIf { it > 0L }?.times(1000L)
         if (epochMs == null || epochMs <= 0L) {
