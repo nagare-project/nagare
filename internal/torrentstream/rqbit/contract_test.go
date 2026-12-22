@@ -52,6 +52,7 @@ type rqbitTwin struct {
 	streamHangHead  bool
 	streamHangAfter int64
 	streamHeadCalls int
+	streamRanges    []string
 	fetchedBytes    *uint64
 	zeroLivePeers   bool
 	paused          bool
@@ -277,7 +278,11 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		data := tw.files[idx].data
 		delay := tw.streamDelay
-		isHead := strings.HasPrefix(r.Header.Get("Range"), "bytes=0-")
+		rng := r.Header.Get("Range")
+		if rng != "" {
+			tw.streamRanges = append(tw.streamRanges, rng)
+		}
+		isHead := strings.HasPrefix(rng, "bytes=0-")
 		if isHead {
 			tw.streamHeadCalls++
 		}
@@ -797,23 +802,15 @@ func TestContractPrepareWallTimeoutReturnsCleanBufferError(t *testing.T) {
 	assert.Contains(t, ce.UserMsg, "缓冲超时")
 }
 
-func TestContractWaitBufferedHandsOffHealthySlowPieceDownload(t *testing.T) {
-	prevDelay := activeDownloadHandoffDelay
-	prevWall := prepareWallTimeout
-	activeDownloadHandoffDelay = 80 * time.Millisecond
-	prepareWallTimeout = 800 * time.Millisecond
-	t.Cleanup(func() {
-		activeDownloadHandoffDelay = prevDelay
-		prepareWallTimeout = prevWall
-	})
+func TestContractPreparePrefetchesTailForLargeMedia(t *testing.T) {
+	prevGate := bufferStartBytes
+	bufferStartBytes = 64 * 1024
+	t.Cleanup(func() { bufferStartBytes = prevGate })
 
-	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{
-		{path: "Show - 01.mkv", data: deterministicBytes(1024*1024, 17)},
+	// 256 KiB > 2 * 64 KiB triggers parallel tail prefetch alongside head prefetch.
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mp4", []twinFile{
+		{path: "Show - 01.mp4", data: deterministicBytes(256*1024, 17)},
 	})
-	tw.streamHangHead = true
-	fetched := uint64(1024 * 1024)
-	tw.fetchedBytes = &fetched
-
 	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
 
 	res, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
@@ -822,10 +819,47 @@ func TestContractWaitBufferedHandsOffHealthySlowPieceDownload(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, res.Source)
-	st := b.Status()
-	assert.True(t, st.Active)
-	assert.Equal(t, torrentstream.PhaseReady, st.Phase)
-	assert.InDelta(t, 1.0, st.Buffered, 0.001)
+
+	require.Eventually(t, func() bool {
+		tw.mu.Lock()
+		defer tw.mu.Unlock()
+		var hasHead, hasTail bool
+		for _, r := range tw.streamRanges {
+			if strings.HasPrefix(r, "bytes=0-") {
+				hasHead = true
+			}
+			if strings.HasSuffix(r, "-262143") && !strings.HasPrefix(r, "bytes=0-") {
+				hasTail = true
+			}
+		}
+		return hasHead && hasTail
+	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestContractWaitBufferedDoesNotHandoffWhenHeadUnverified(t *testing.T) {
+	prevWall := prepareWallTimeout
+	prepareWallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { prepareWallTimeout = prevWall })
+
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(1024*1024, 17)},
+	})
+	// Even with live wire FetchedBytes > 0, never hand an unverified 0-byte head to mpv.
+	tw.streamHangHead = true
+	fetched := uint64(1024 * 1024)
+	tw.fetchedBytes = &fetched
+
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	_, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+		Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+		FileIndex: -1,
+	})
+	require.Error(t, err)
+	var ce *errs.E
+	require.ErrorAs(t, err, &ce)
+	assert.Equal(t, errs.CategoryTorrent, ce.Category)
+	assert.Contains(t, ce.UserMsg, "缓冲超时")
 }
 
 func TestContractStatusBufferedSurfacesLiveFetchedBytesForLargeMKVPiece(t *testing.T) {

@@ -25,19 +25,18 @@ import (
 )
 
 const (
-	opSwitch                   = "torrentstream.switch"
-	statusPollInterval         = 200 * time.Millisecond
-	pendingGateCap             = 0.99
-	hash16MTimeout             = 45 * time.Second
-	deleteActionTimeout        = 3 * time.Second
-	activeDownloadHandoffBytes = 512 * 1024
+	opSwitch            = "torrentstream.switch"
+	statusPollInterval  = 200 * time.Millisecond
+	pendingGateCap      = 0.99
+	hash16MTimeout      = 45 * time.Second
+	deleteActionTimeout = 3 * time.Second
+	tailPrefetchBytes   = 1 << 20
 )
 
 var (
-	bufferStartBytes           = 2 * 1024 * 1024
-	activeDownloadHandoffDelay = 12 * time.Second
-	awaitingTTL                = 10 * time.Minute
-	bufferTimeout              = 50 * time.Second
+	bufferStartBytes = 2 * 1024 * 1024
+	awaitingTTL      = 10 * time.Minute
+	bufferTimeout    = 50 * time.Second
 )
 
 type retiredFile struct {
@@ -86,14 +85,12 @@ type session struct {
 	closed     bool
 	prefetch   *headPrefetch
 
-	peers        int
-	seeders      int
-	downRate     int64
-	upRate       int64
-	fetchedBytes int64
-	fileDone     int64
-	buffered     float64
-	progress     float64
+	peers    int
+	seeders  int
+	downRate int64
+	upRate   int64
+	buffered float64
+	progress float64
 }
 
 var _ torrentstream.SourceBackend = (*session)(nil)
@@ -425,7 +422,27 @@ func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
 	}
 
 	go s.runHeadPrefetch(pCtx, hp, baseURL, tid, index, fileSize, gate)
+	if fileSize > int64(bufferStartBytes)*2 {
+		go s.runTailPrefetch(pCtx, baseURL, tid, index, fileSize)
+	}
 	return hp, gate
+}
+
+func (s *session) runTailPrefetch(ctx context.Context, baseURL string, tid, fileIdx int, fileSize int64) {
+	tailLen := int64(tailPrefetchBytes)
+	if fileSize <= tailLen*2 {
+		tailLen = fileSize / 4
+	}
+	if tailLen <= 0 || fileSize <= tailLen {
+		return
+	}
+	rangeHdr := fmt.Sprintf("bytes=%d-%d", fileSize-tailLen, fileSize-1)
+	resp, err := s.backend.api.OpenStream(ctx, baseURL, tid, fileIdx, rangeHdr)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, tailLen))
 }
 
 func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL string, tid, fileIdx int, fileSize, gate int64) {
@@ -586,7 +603,6 @@ func (s *session) refresh(ctx context.Context) error {
 	}
 	s.peers, s.seeders = peers, seeders
 	s.downRate, s.upRate = downRate, upRate
-	s.fetchedBytes, s.fileDone = fetchedBytes, fileDone
 	if s.phase == torrentstream.PhaseBuffering && s.prefetch != nil {
 		if hasPrefetchRatio && s.prefetch == hp {
 			if prefetchGateDone {
@@ -607,23 +623,11 @@ func (s *session) refresh(ctx context.Context) error {
 	return nil
 }
 
-func (s *session) isHealthyActiveDownload() (ok bool, peers int, downRate, downloaded int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return false, 0, 0, 0
-	}
-	downloaded = max(s.fetchedBytes, s.fileDone)
-	healthy := (s.peers > 0 || s.downRate > 0) && downloaded >= activeDownloadHandoffBytes
-	return healthy, s.peers, s.downRate, downloaded
-}
-
 func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 	timeout := time.NewTimer(bufferTimeout)
 	defer timeout.Stop()
 	tick := time.NewTicker(statusPollInterval)
 	defer tick.Stop()
-	startedAt := time.Now()
 
 	hp, gate := s.startHeadPrefetch()
 	if hp == nil {
@@ -693,18 +697,6 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 		case <-tick.C:
 			if _, err := updateStats(); err != nil {
 				return err
-			}
-			if time.Since(startedAt) >= activeDownloadHandoffDelay {
-				if healthy, peers, downRate, downloaded := s.isHealthyActiveDownload(); healthy {
-					s.mu.Lock()
-					if !s.closed {
-						s.buffered = 1
-					}
-					s.mu.Unlock()
-					log.Printf("rqbit: 头部首片仍在校验中，种子已稳定下载（peers=%d rate=%dB/s downloaded=%dB），提前交给播放器缓冲",
-						peers, downRate, downloaded)
-					return nil
-				}
 			}
 
 		case <-waitCtx.Done():
