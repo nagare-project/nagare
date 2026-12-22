@@ -33,9 +33,9 @@ const (
 )
 
 var (
-	bufferStartBytes = 8 * 1024 * 1024
+	bufferStartBytes = 2 * 1024 * 1024
 	awaitingTTL      = 10 * time.Minute
-	bufferTimeout    = 120 * time.Second
+	bufferTimeout    = 50 * time.Second
 )
 
 type retiredFile struct {
@@ -297,22 +297,25 @@ type headPrefetch struct {
 	gateOnce sync.Once
 	doneOnce sync.Once
 
-	mu      sync.Mutex
-	read    int64
-	gateErr error
-	hash    string
-	hashErr error
+	mu       sync.Mutex
+	read     int64
+	gateDone bool
+	gateErr  error
+	hash     string
+	hashErr  error
 }
 
 func (hp *headPrefetch) closeGate(err error) {
 	hp.gateOnce.Do(func() {
+		hp.mu.Lock()
 		if err != nil {
-			hp.mu.Lock()
 			if hp.gateErr == nil {
 				hp.gateErr = err
 			}
-			hp.mu.Unlock()
+		} else {
+			hp.gateDone = true
 		}
+		hp.mu.Unlock()
 		close(hp.gateCh)
 	})
 }
@@ -334,9 +337,13 @@ func (hp *headPrefetch) bufferedRatio(gate int64) float64 {
 	}
 	hp.mu.Lock()
 	read := hp.read
+	done := hp.gateDone
 	hp.mu.Unlock()
-	if read >= gate {
+	if done {
 		return 1
+	}
+	if read >= gate {
+		return pendingGateCap
 	}
 	return min(float64(read)/float64(gate), pendingGateCap)
 }
@@ -488,6 +495,8 @@ func (s *session) refresh(ctx context.Context) error {
 	tid := s.torrentID
 	idx := s.index
 	fileSize := s.fileSize
+	phase := s.phase
+	hp := s.prefetch
 	s.mu.Unlock()
 
 	if closed || !hasTorrent || baseURL == "" {
@@ -528,6 +537,13 @@ func (s *session) refresh(ctx context.Context) error {
 		}
 	}
 
+	prefetchRatio := 0.0
+	hasPrefetchRatio := false
+	if phase == torrentstream.PhaseBuffering && hp != nil {
+		prefetchRatio = hp.bufferedRatio(gate)
+		hasPrefetchRatio = true
+	}
+
 	var peers, seeders int
 	var downRate, upRate int64
 	if stats.Live != nil {
@@ -551,14 +567,23 @@ func (s *session) refresh(ctx context.Context) error {
 	}
 	s.peers, s.seeders = peers, seeders
 	s.downRate, s.upRate = downRate, upRate
-	s.buffered, s.progress = buffered, progress
+	if s.phase == torrentstream.PhaseBuffering && s.prefetch != nil {
+		if hasPrefetchRatio && s.prefetch == hp {
+			s.buffered = prefetchRatio
+		} else {
+			s.buffered = min(s.buffered, pendingGateCap)
+		}
+	} else {
+		s.buffered = buffered
+	}
+	s.progress = progress
 	if writeErr != "" && s.writeErr == "" {
 		s.writeErr = writeErr
 	}
 	return nil
 }
 
-func (s *session) waitBuffered(ctx context.Context) error {
+func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 	timeout := time.NewTimer(bufferTimeout)
 	defer timeout.Stop()
 	tick := time.NewTicker(statusPollInterval)
@@ -579,7 +604,7 @@ func (s *session) waitBuffered(ctx context.Context) error {
 	}
 
 	updateStats := func() (string, error) {
-		_ = s.refresh(ctx)
+		_ = s.refresh(waitCtx)
 		ratio := hp.bufferedRatio(gate)
 		s.mu.Lock()
 		errMsg := s.writeErr
@@ -606,8 +631,12 @@ func (s *session) waitBuffered(ctx context.Context) error {
 			hp.mu.Unlock()
 			if gateErr != nil {
 				abortPrefetch()
-				if ctx.Err() != nil {
-					return errRequestCanceled(ctx.Err())
+				if parentCtx.Err() != nil {
+					return errRequestCanceled(parentCtx.Err())
+				}
+				if waitCtx.Err() != nil {
+					return errs.New(errs.CategoryTorrent, "torrentstream.buffer",
+						"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
 				}
 				if s.ctx.Err() != nil || s.isClosed() {
 					return errSessionStopped()
@@ -627,9 +656,13 @@ func (s *session) waitBuffered(ctx context.Context) error {
 				return err
 			}
 
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			abortPrefetch()
-			return errRequestCanceled(ctx.Err())
+			if parentCtx.Err() != nil {
+				return errRequestCanceled(parentCtx.Err())
+			}
+			return errs.New(errs.CategoryTorrent, "torrentstream.buffer",
+				"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
 
 		case <-s.ctx.Done():
 			abortPrefetch()
@@ -810,7 +843,7 @@ func (b *Backend) switchFile(ctx context.Context, from *torrentstream.Source, di
 	}
 
 	s.setPhase(torrentstream.PhaseBuffering)
-	if err := s.waitBuffered(ctx); err != nil {
+	if err := s.waitBuffered(ctx, ctx); err != nil {
 		s.restore(back)
 		return nil, switchFailure(ctx, s, dir, err)
 	}

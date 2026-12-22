@@ -23,6 +23,11 @@ import (
 
 const cacheStatInterval = 2 * time.Second
 
+// prepareWallTimeout bounds a single blocking Prepare() HTTP request strictly below
+// macOS WKWebView's 60s NSURLSession response-header timeout so slow swarms return a
+// categorized timeout message rather than tripping a generic network disconnect error.
+var prepareWallTimeout = 50 * time.Second
+
 // Backend implements torrentstream.Runtime using a managed rqbit sidecar process.
 type Backend struct {
 	cacheDir    string
@@ -182,7 +187,10 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 	}
 
 	cfg := b.snapshotConfig()
-	baseURL, err := b.proc.ensureRunning(ctx, cfg)
+	prepCtx, prepCancel := context.WithTimeout(ctx, prepareWallTimeout)
+	defer prepCancel()
+
+	baseURL, err := b.proc.ensureRunning(prepCtx, cfg)
 	if err != nil {
 		return torrentstream.PrepareResult{}, err
 	}
@@ -190,7 +198,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 	// Reuse awaiting session if user is returning a file selection.
 	if reusable := b.reusableSession(locator); reusable != nil {
 		reusable.resume()
-		res, err := b.finishPrepare(ctx, reusable, baseURL, req)
+		res, err := b.finishPrepare(ctx, prepCtx, reusable, baseURL, req)
 		if err != nil {
 			b.Stop()
 			return torrentstream.PrepareResult{}, err
@@ -205,7 +213,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		if fetch == nil {
 			fetch = fetchTorrentBytes
 		}
-		raw, err := fetch(ctx, req.TorrentURL)
+		raw, err := fetch(prepCtx, req.TorrentURL)
 		if err != nil {
 			return torrentstream.PrepareResult{}, err
 		}
@@ -229,7 +237,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 	} else {
 		// List-only inspect on magnet first to obtain file list & infohash.
 		magnetWithTrackers := appendTrackersToMagnet(cleanMagnet, b.effectiveTrackers(cfg))
-		listResp, err := b.api.AddTorrent(ctx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
+		listResp, err := b.api.AddTorrent(prepCtx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
 			IsURL:     true,
 			ListOnly:  true,
 			Overwrite: true,
@@ -251,7 +259,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 	}
 
 	sess := b.newSession(locator, cleanMagnet, torrentBytes, meta, entries, baseURL, infohash, torrentName)
-	res, err := b.finishPrepare(ctx, sess, baseURL, req)
+	res, err := b.finishPrepare(ctx, prepCtx, sess, baseURL, req)
 	if err != nil {
 		b.Stop()
 		return torrentstream.PrepareResult{}, err
@@ -259,7 +267,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 	return res, nil
 }
 
-func (b *Backend) finishPrepare(ctx context.Context, s *session, baseURL string, req torrentstream.PrepareRequest) (torrentstream.PrepareResult, error) {
+func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, baseURL string, req torrentstream.PrepareRequest) (torrentstream.PrepareResult, error) {
 	s.setPhase(torrentstream.PhaseSelecting)
 	s.mu.Lock()
 	entries := s.entries
@@ -294,14 +302,18 @@ func (b *Backend) finishPrepare(ctx context.Context, s *session, baseURL string,
 		isURL = true
 	}
 
-	addResp, err := b.api.AddTorrent(ctx, baseURL, body, addTorrentOpts{
+	addResp, err := b.api.AddTorrent(waitCtx, baseURL, body, addTorrentOpts{
 		IsURL:     isURL,
 		Overwrite: true,
 		OnlyFiles: []int{sel.Index},
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			return torrentstream.PrepareResult{}, errRequestCanceled(ctx.Err())
+		if parentCtx.Err() != nil {
+			return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
+		}
+		if waitCtx.Err() != nil {
+			return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.buffer",
+				"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
 		}
 		return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.prepare",
 			"无法加载种子", "换一条资源后重试", err)
@@ -324,7 +336,7 @@ func (b *Backend) finishPrepare(ctx context.Context, s *session, baseURL string,
 
 	// BEP 27 private check on magnet path via /metadata when supported by rqbit.
 	if isURL {
-		metaCtx, metaCancel := context.WithTimeout(ctx, 3*time.Second)
+		metaCtx, metaCancel := context.WithTimeout(waitCtx, 3*time.Second)
 		rawMeta, status, metaErr := b.api.TorrentMetadata(metaCtx, baseURL, tid)
 		metaCancel()
 		if metaErr == nil && status == http.StatusOK && len(rawMeta) > 0 {
@@ -361,11 +373,11 @@ func (b *Backend) finishPrepare(ctx context.Context, s *session, baseURL string,
 	s.phase = torrentstream.PhaseBuffering
 	s.mu.Unlock()
 
-	if err := s.waitBuffered(ctx); err != nil {
+	if err := s.waitBuffered(parentCtx, waitCtx); err != nil {
 		return torrentstream.PrepareResult{}, err
 	}
 
-	subPaths := s.downloadSubtitles(ctx, sel.Index)
+	subPaths := s.downloadSubtitles(waitCtx, sel.Index)
 	s.setPhase(torrentstream.PhaseReady)
 	return torrentstream.PrepareResult{Source: s.newSource(subPaths...)}, nil
 }

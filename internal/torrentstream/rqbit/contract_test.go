@@ -676,3 +676,63 @@ func TestContractPublicTorrentFileSelection(t *testing.T) {
 	require.NotNil(t, res.Source)
 	assert.Equal(t, fmt.Sprintf("t:%s/0", pubHash), res.Source.Item().FileID)
 }
+
+func TestContractStatusBufferedReflectsHeadPrefetchNotTotalFileProgress(t *testing.T) {
+	prevGate := bufferStartBytes
+	bufferStartBytes = 64 * 1024
+	t.Cleanup(func() { bufferStartBytes = prevGate })
+
+	tw := newRQBitTwin(t, testInfohash, "Show - 01", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(256*1024, 6)},
+	})
+	// Deliver only half of the sequential start gate, even though stats/v1 reports finished=true.
+	tw.streamHangAfter = 32 * 1024
+
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	prepCtx, prepCancel := context.WithCancel(context.Background())
+	defer prepCancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.Prepare(prepCtx, torrentstream.PrepareRequest{
+			Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+			FileIndex: -1,
+		})
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		st := b.Status()
+		return st.Active && st.Phase == torrentstream.PhaseBuffering && st.Buffered >= 0.45
+	}, 2*time.Second, 20*time.Millisecond)
+
+	st := b.Status()
+	assert.Less(t, st.Buffered, 1.0, "Status().Buffered must not report 100% before sequential head gate completes")
+
+	prepCancel()
+	err := <-errCh
+	require.Error(t, err)
+}
+
+func TestContractPrepareWallTimeoutReturnsCleanBufferError(t *testing.T) {
+	prevWall := prepareWallTimeout
+	prepareWallTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { prepareWallTimeout = prevWall })
+
+	tw := newRQBitTwin(t, testInfohash, "Show - 01", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(256*1024, 8)},
+	})
+	tw.streamHangHead = true
+
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	_, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+		Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+		FileIndex: -1,
+	})
+	require.Error(t, err)
+	var ce *errs.E
+	require.ErrorAs(t, err, &ce)
+	assert.Equal(t, errs.CategoryTorrent, ce.Category)
+	assert.Contains(t, ce.UserMsg, "缓冲超时")
+}
