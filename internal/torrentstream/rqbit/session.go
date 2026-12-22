@@ -331,6 +331,12 @@ func (hp *headPrefetch) finish(hash string, err error) {
 	})
 }
 
+func (hp *headPrefetch) isGateDone() bool {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	return hp.gateDone
+}
+
 func (hp *headPrefetch) bufferedRatio(gate int64) float64 {
 	if gate <= 0 {
 		return 1
@@ -537,20 +543,29 @@ func (s *session) refresh(ctx context.Context) error {
 		}
 	}
 
-	prefetchRatio := 0.0
-	hasPrefetchRatio := false
-	if phase == torrentstream.PhaseBuffering && hp != nil {
-		prefetchRatio = hp.bufferedRatio(gate)
-		hasPrefetchRatio = true
-	}
-
 	var peers, seeders int
-	var downRate, upRate int64
+	var downRate, upRate, fetchedBytes int64
 	if stats.Live != nil {
 		peers = int(stats.Live.Snapshot.PeerStats.Live)
 		seeders = int(stats.Live.Snapshot.PeerStats.LiveSeeders)
 		downRate = int64(stats.Live.DownloadSpeed.Mbps * 1024 * 1024)
 		upRate = int64(stats.Live.UploadSpeed.Mbps * 1024 * 1024)
+		fetchedBytes = int64(stats.Live.Snapshot.FetchedBytes)
+	}
+
+	prefetchRatio := 0.0
+	prefetchGateDone := false
+	hasPrefetchRatio := false
+	if phase == torrentstream.PhaseBuffering && hp != nil {
+		prefetchRatio = hp.bufferedRatio(gate)
+		prefetchGateDone = hp.isGateDone()
+		if !prefetchGateDone && fetchedBytes > 0 && gate > 0 {
+			// Large MKV pieces keep verified sequential read at 0 until piece 0's SHA-1
+			// finishes; surface live wire bytes up to 95% so the UI doesn't sit at 0%.
+			estRatio := min(float64(fetchedBytes)/float64(gate), 0.95)
+			prefetchRatio = max(prefetchRatio, estRatio)
+		}
+		hasPrefetchRatio = true
 	}
 
 	var writeErr string
@@ -569,7 +584,11 @@ func (s *session) refresh(ctx context.Context) error {
 	s.downRate, s.upRate = downRate, upRate
 	if s.phase == torrentstream.PhaseBuffering && s.prefetch != nil {
 		if hasPrefetchRatio && s.prefetch == hp {
-			s.buffered = prefetchRatio
+			if prefetchGateDone {
+				s.buffered = 1
+			} else {
+				s.buffered = max(s.buffered, min(prefetchRatio, pendingGateCap))
+			}
 		} else {
 			s.buffered = min(s.buffered, pendingGateCap)
 		}
@@ -604,13 +623,16 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 	}
 
 	updateStats := func() (string, error) {
-		_ = s.refresh(waitCtx)
-		ratio := hp.bufferedRatio(gate)
+		if err := s.refresh(waitCtx); err != nil {
+			ratio := hp.bufferedRatio(gate)
+			s.mu.Lock()
+			if !s.closed && s.prefetch == hp {
+				s.buffered = max(s.buffered, ratio)
+			}
+			s.mu.Unlock()
+		}
 		s.mu.Lock()
 		errMsg := s.writeErr
-		if !s.closed && s.prefetch == hp {
-			s.buffered = ratio
-		}
 		s.mu.Unlock()
 		if errMsg != "" {
 			abortPrefetch()

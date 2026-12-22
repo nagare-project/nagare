@@ -306,6 +306,10 @@ func (pm *processManager) buildArgs(httpPort int, cfg torrentstream.Config) []st
 	args := []string{
 		"--http-api-listen-addr", fmt.Sprintf("127.0.0.1:%d", httpPort),
 		"--disable-dht-persistence",
+		"--peer-connect-timeout", "6s",
+		"--peer-read-write-timeout", "15s",
+		"--experimental-enable-utp-listen",
+		"-i", "30s",
 	}
 	if !cfg.PortForwarding {
 		args = append(args, "--disable-upnp-port-forward")

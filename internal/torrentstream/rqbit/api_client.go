@@ -34,14 +34,14 @@ func newAPIClient() *apiClient {
 		Proxy:                 nil,
 		DisableCompression:    true,
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConnsPerHost:   8,
 	}
 	controlTransport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: 55 * time.Second,
 		IdleConnTimeout:       30 * time.Second,
 	}
 	return &apiClient{

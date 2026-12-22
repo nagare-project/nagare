@@ -208,6 +208,8 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 
 	b.Stop()
 
+	sess := b.newSession(locator, cleanMagnet, nil, nil, nil, baseURL, infohash, torrentName)
+
 	if req.TorrentURL != "" {
 		fetch := b.fetchTorrent
 		if fetch == nil {
@@ -215,17 +217,21 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		}
 		raw, err := fetch(prepCtx, req.TorrentURL)
 		if err != nil {
+			b.Stop()
 			return torrentstream.PrepareResult{}, err
 		}
 		mi, priv, err := torrentstream.ParseTorrentBytes(raw)
 		if err != nil {
+			b.Stop()
 			return torrentstream.PrepareResult{}, err
 		}
 		if priv {
+			b.Stop()
 			return torrentstream.PrepareResult{}, errPrivateTorrent()
 		}
 		info, err := mi.UnmarshalInfo()
 		if err != nil {
+			b.Stop()
 			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryInput, "torrentstream.metainfo",
 				"种子文件内容无效", "换一条资源后重试", err)
 		}
@@ -243,6 +249,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 			Overwrite: true,
 		})
 		if err != nil {
+			b.Stop()
 			if ctx.Err() != nil {
 				return torrentstream.PrepareResult{}, errRequestCanceled(ctx.Err())
 			}
@@ -258,7 +265,23 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		entries = entriesFromDetails(listResp.Details.Files)
 	}
 
-	sess := b.newSession(locator, cleanMagnet, torrentBytes, meta, entries, baseURL, infohash, torrentName)
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		b.Stop()
+		return torrentstream.PrepareResult{}, errSessionStopped()
+	}
+	sess.torrentBytes = torrentBytes
+	sess.metaInfo = meta
+	sess.entries = entries
+	if infohash != "" {
+		sess.infohash = infohash
+	}
+	if torrentName != "" {
+		sess.name = torrentName
+	}
+	sess.mu.Unlock()
+
 	res, err := b.finishPrepare(ctx, prepCtx, sess, baseURL, req)
 	if err != nil {
 		b.Stop()

@@ -52,6 +52,9 @@ type rqbitTwin struct {
 	streamHangHead  bool
 	streamHangAfter int64
 	streamHeadCalls int
+	fetchedBytes    *uint64
+	listOnlyGate    chan struct{}
+	listOnlyEntered chan struct{}
 	nextID          int
 	activeID        int
 	activeOnlyFiles []int
@@ -99,6 +102,24 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if listOnly {
 			tw.listOnlyCalls++
+			gate := tw.listOnlyGate
+			entered := tw.listOnlyEntered
+			if gate != nil {
+				tw.mu.Unlock()
+				if entered != nil {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+				}
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					tw.mu.Lock()
+					return
+				}
+				tw.mu.Lock()
+			}
 			writeJSON(w, http.StatusOK, addTorrentResponse{
 				ID:      nil,
 				Details: tw.detailsLocked(nil, nil),
@@ -167,6 +188,10 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			prog[i] = uint64(len(f.data))
 			total += uint64(len(f.data))
 		}
+		var fetched uint64
+		if tw.fetchedBytes != nil {
+			fetched = *tw.fetchedBytes
+		}
 		tw.mu.Unlock()
 		writeJSON(w, http.StatusOK, torrentStats{
 			State:         "live",
@@ -176,7 +201,8 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Finished:      true,
 			Live: &liveStats{
 				Snapshot: statsSnapshot{
-					PeerStats: aggregatePeerStats{Live: 5, LiveSeeders: 3},
+					FetchedBytes: fetched,
+					PeerStats:    aggregatePeerStats{Live: 5, LiveSeeders: 3},
 				},
 				DownloadSpeed: speedStat{Mbps: 2.5},
 				UploadSpeed:   speedStat{Mbps: 0.5},
@@ -735,4 +761,84 @@ func TestContractPrepareWallTimeoutReturnsCleanBufferError(t *testing.T) {
 	require.ErrorAs(t, err, &ce)
 	assert.Equal(t, errs.CategoryTorrent, ce.Category)
 	assert.Contains(t, ce.UserMsg, "缓冲超时")
+}
+
+func TestContractStatusBufferedSurfacesLiveFetchedBytesForLargeMKVPiece(t *testing.T) {
+	prevGate := bufferStartBytes
+	bufferStartBytes = 64 * 1024
+	t.Cleanup(func() { bufferStartBytes = prevGate })
+
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(256*1024, 12)},
+	})
+	// Sequential stream hasn't delivered byte 0 yet (simulating large piece-0 MKV download),
+	// while live FetchedBytes reports wire progress across the swarm.
+	tw.streamHangHead = true
+	fetched := uint64(48 * 1024) // 75% of 64 KiB gate
+	tw.fetchedBytes = &fetched
+
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	prepCtx, prepCancel := context.WithCancel(context.Background())
+	defer prepCancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.Prepare(prepCtx, torrentstream.PrepareRequest{
+			Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+			FileIndex: -1,
+		})
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		st := b.Status()
+		return st.Active && st.Phase == torrentstream.PhaseBuffering && st.Buffered >= 0.70
+	}, 2*time.Second, 20*time.Millisecond)
+
+	st := b.Status()
+	assert.LessOrEqual(t, st.Buffered, 0.95, "unverified FetchedBytes estimate must cap below 100%")
+
+	// Verify monotonicity and cap at 95% even if wire bytes exceed gate before verification.
+	tw.mu.Lock()
+	fetched = uint64(512 * 1024)
+	tw.mu.Unlock()
+	st2 := b.Status()
+	assert.InDelta(t, 0.95, st2.Buffered, 0.001)
+
+	prepCancel()
+	<-errCh
+}
+
+func TestContractStatusShowsMetadataPhaseDuringListOnly(t *testing.T) {
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(64*1024, 15)},
+	})
+	tw.listOnlyGate = make(chan struct{})
+	tw.listOnlyEntered = make(chan struct{}, 1)
+
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+
+	type prepResult struct {
+		res torrentstream.PrepareResult
+		err error
+	}
+	doneCh := make(chan prepResult, 1)
+	go func() {
+		res, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+			Magnet:    "magnet:?xt=urn:btih:" + testInfohash + "&dn=Show",
+			FileIndex: -1,
+		})
+		doneCh <- prepResult{res: res, err: err}
+	}()
+
+	<-tw.listOnlyEntered
+	st := b.Status()
+	assert.True(t, st.Active)
+	assert.Equal(t, torrentstream.PhaseMetadata, st.Phase)
+	assert.Equal(t, "Show", st.Name)
+
+	close(tw.listOnlyGate)
+	got := <-doneCh
+	require.NoError(t, got.err)
+	require.NotNil(t, got.res.Source)
 }
