@@ -35,7 +35,7 @@ const (
 )
 
 var (
-	bufferStartBytes = 2 * 1024 * 1024
+	bufferStartBytes = 6 * 1024 * 1024
 	awaitingTTL      = 10 * time.Minute
 	bufferTimeout    = 50 * time.Second
 )
