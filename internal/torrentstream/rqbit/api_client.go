@@ -36,7 +36,7 @@ func newAPIClient() *apiClient {
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 		ResponseHeaderTimeout: 45 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConnsPerHost:   8,
+		MaxIdleConnsPerHost:   16,
 	}
 	controlTransport := &http.Transport{
 		Proxy:                 nil,

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,24 +67,25 @@ type session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu         sync.Mutex
-	baseURL    string
-	torrentID  int
-	hasTorrent bool
-	infohash   string
-	name       string
-	index      int
-	item       library.Item
-	fileSize   int64
-	retired    *retiredFile
-	cands      []torrentstream.Candidate
-	fileGen    uint64
-	phase      string
-	awaiting   bool
-	awaitTimer *time.Timer
-	writeErr   string
-	closed     bool
-	prefetch   *headPrefetch
+	mu          sync.Mutex
+	baseURL     string
+	torrentID   int
+	hasTorrent  bool
+	infohash    string
+	name        string
+	index       int
+	item        library.Item
+	fileSize    int64
+	pieceLength int64
+	retired     *retiredFile
+	cands       []torrentstream.Candidate
+	fileGen     uint64
+	phase       string
+	awaiting    bool
+	awaitTimer  *time.Timer
+	writeErr    string
+	closed      bool
+	prefetch    *headPrefetch
 
 	peers    int
 	seeders  int
@@ -292,6 +294,7 @@ func (s *session) close() (baseURL string, tid int, hasTorrent bool) {
 type headPrefetch struct {
 	infohash string
 	index    int
+	ctx      context.Context
 	cancel   context.CancelFunc
 	gateCh   chan struct{}
 	doneCh   chan struct{}
@@ -404,6 +407,7 @@ func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
 	hp := &headPrefetch{
 		infohash: infohash,
 		index:    index,
+		ctx:      pCtx,
 		cancel:   cancel,
 		gateCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
@@ -422,9 +426,6 @@ func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
 	}
 
 	go s.runHeadPrefetch(pCtx, hp, baseURL, tid, index, fileSize, gate)
-	if fileSize > int64(bufferStartBytes)*2 {
-		go s.runTailPrefetch(pCtx, baseURL, tid, index, fileSize)
-	}
 	return hp, gate
 }
 
@@ -522,6 +523,7 @@ func (s *session) refresh(ctx context.Context) error {
 	tid := s.torrentID
 	idx := s.index
 	fileSize := s.fileSize
+	pieceLen := s.pieceLength
 	phase := s.phase
 	hp := s.prefetch
 	s.mu.Unlock()
@@ -581,9 +583,10 @@ func (s *session) refresh(ctx context.Context) error {
 		prefetchRatio = hp.bufferedRatio(gate)
 		prefetchGateDone = hp.isGateDone()
 		if !prefetchGateDone && fetchedBytes > 0 && gate > 0 {
-			// Large MKV pieces keep verified sequential read at 0 until piece 0's SHA-1
-			// finishes; surface live wire bytes up to 95% so the UI doesn't sit at 0%.
-			estRatio := min(float64(fetchedBytes)/float64(gate), 0.95)
+			// Large MKV/MP4 pieces keep verified sequential read at 0 until piece 0's SHA-1
+			// finishes; scale against max(gate, pieceLength) so progress doesn't pin at 95% early.
+			estTarget := max(gate, pieceLen)
+			estRatio := min(float64(fetchedBytes)/float64(estTarget), 0.95)
 			prefetchRatio = max(prefetchRatio, estRatio)
 		}
 		hasPrefetchRatio = true
@@ -687,11 +690,32 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 				return errs.Wrap(errs.CategoryTorrent, "torrentstream.buffer",
 					"起播缓冲读取失败", "换一条资源或稍后重试", gateErr)
 			}
+			var (
+				tailBase string
+				tailTID  int
+				tailIdx  int
+				tailSize int64
+				tailExt  string
+				tailCtx  context.Context
+			)
 			s.mu.Lock()
 			if !s.closed {
 				s.buffered = 1
+				tailBase = s.baseURL
+				tailTID = s.torrentID
+				tailIdx = s.index
+				tailSize = s.fileSize
+				tailExt = strings.ToLower(filepath.Ext(s.item.FileName))
+				if s.prefetch == hp && hp.ctx != nil {
+					tailCtx = hp.ctx
+				}
 			}
 			s.mu.Unlock()
+			// Warm MP4/MOV trailing moov atom ONLY after Piece 0 is verified, so we never
+			// compete with initial sequential playback on 1-seeder torrents.
+			if tailCtx != nil && tailBase != "" && tailSize > int64(bufferStartBytes)*2 && isTailPrefetchContainer(tailExt) {
+				go s.runTailPrefetch(tailCtx, tailBase, tailTID, tailIdx, tailSize)
+			}
 			return nil
 
 		case <-tick.C:
@@ -994,6 +1018,15 @@ func switchFailure(ctx context.Context, sess *session, dir int, cause error) err
 func errSwitchStopped(dir int, cause error) error {
 	return errs.Wrap(errs.CategoryTorrent, opSwitch,
 		"种子已经停了，没法切到"+switchWord(dir), "回到网页上重新播放这一集", cause)
+}
+
+func isTailPrefetchContainer(ext string) bool {
+	switch ext {
+	case ".mp4", ".m4v", ".mov":
+		return true
+	default:
+		return false
+	}
 }
 
 func switchWord(dir int) string {

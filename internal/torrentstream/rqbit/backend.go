@@ -240,6 +240,11 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		infohash = mi.HashInfoBytes().HexString()
 		torrentName = info.BestName()
 		entries = entriesFromMetaInfo(&info)
+		if info.PieceLength > 0 {
+			sess.mu.Lock()
+			sess.pieceLength = info.PieceLength
+			sess.mu.Unlock()
+		}
 	} else {
 		// Single-pass magnet add keeps hot peer connections alive instead of discarding
 		// them via a separate list_only lookup.
@@ -274,6 +279,16 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 			torrentName = addResp.Details.Name
 		}
 		entries = entriesFromDetails(addResp.Details.Files)
+		var estPieceLen int64
+		if addResp.Details.TotalPieces > 0 {
+			var totalSize int64
+			for _, f := range entries {
+				totalSize += f.Size
+			}
+			if totalSize > 0 {
+				estPieceLen = totalSize / int64(addResp.Details.TotalPieces)
+			}
+		}
 
 		// BEP 27 private check immediately after metadata resolution so private torrents
 		// are removed before selection or buffering.
@@ -302,6 +317,9 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		sess.baseURL = baseURL
 		sess.torrentID = tid
 		sess.hasTorrent = true
+		if estPieceLen > 0 {
+			sess.pieceLength = estPieceLen
+		}
 		sess.mu.Unlock()
 	}
 
@@ -575,14 +593,24 @@ func (b *Backend) ClearCache() error {
 }
 
 func (b *Backend) purgeCache() error {
-	if err := os.RemoveAll(b.cacheDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Printf("torrent: 清理磁力缓存目录失败：%v", err)
-		return errs.Wrap(errs.CategoryStorage, "torrentstream.purge",
-			"清理磁力缓存失败", "关掉可能占用这些文件的程序后重试", err)
-	}
+	// Ensure cacheDir exists first, then delete children while preserving cacheDir's inode
+	// so the running rqbit sidecar never loses its output_folder directory reference.
 	if err := os.MkdirAll(b.cacheDir, cacheDirPerm); err != nil {
 		return errs.Wrap(errs.CategoryStorage, "torrentstream.purge",
 			"无法创建磁力缓存目录", "检查磁盘剩余空间与目录权限后重试", err)
+	}
+	entries, err := os.ReadDir(b.cacheDir)
+	if err != nil {
+		log.Printf("torrent: 读取磁力缓存目录失败：%v", err)
+		return errs.Wrap(errs.CategoryStorage, "torrentstream.purge",
+			"清理磁力缓存失败", "关掉可能占用这些文件的程序后重试", err)
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(b.cacheDir, entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("torrent: 清理磁力缓存失败：%v", err)
+			return errs.Wrap(errs.CategoryStorage, "torrentstream.purge",
+				"清理磁力缓存失败", "关掉可能占用这些文件的程序后重试", err)
+		}
 	}
 	b.cacheMu.Lock()
 	b.cacheBytes = 0

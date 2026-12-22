@@ -3,6 +3,7 @@
 package rqbit
 
 import (
+	"context"
 	"io"
 	"mime"
 	"net/http"
@@ -40,7 +41,12 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.backend.api.OpenStream(r.Context(), baseURL, tid, fileIdx, r.Header.Get("Range"))
+	streamCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopWatch := context.AfterFunc(s.ctx, cancel)
+	defer stopWatch()
+
+	resp, err := h.backend.api.OpenStream(streamCtx, baseURL, tid, fileIdx, r.Header.Get("Range"))
 	if err != nil {
 		streamNotFound(w)
 		return
@@ -54,14 +60,28 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	copyStreamHeaders(w.Header(), resp.Header, fileName)
 	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
 	// Flush 206 Partial Content headers immediately so mpv/FFmpeg does not stall
 	// waiting for the first body chunk before acknowledging seek responses.
-	_ = http.NewResponseController(w).Flush()
+	_ = rc.Flush()
 
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(&flushWriter{w: w, rc: rc}, resp.Body)
+}
+
+type flushWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (fw *flushWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	if n > 0 && fw.rc != nil {
+		_ = fw.rc.Flush()
+	}
+	return n, err
 }
 
 func copyStreamHeaders(dst, src http.Header, fileName string) {

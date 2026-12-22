@@ -506,7 +506,9 @@ func TestContractSingleFileMagnetSSRFAndStreaming(t *testing.T) {
 	assert.Equal(t, 3, st.Seeders)
 	assert.Equal(t, int64(2.5*1024*1024), st.DownRate)
 
-	// Verify Stop deletes torrent in rqbit, purges cacheDir, and preserves sibling DHT dir.
+	// Verify Stop deletes torrent in rqbit, purges cacheDir children, keeps cacheDir inode, and preserves sibling DHT dir.
+	beforeInfo, err := os.Stat(cacheDir)
+	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(cacheDir, "part.tmp"), []byte("123"), 0o600))
 	b.Stop()
 	tw.mu.Lock()
@@ -514,6 +516,9 @@ func TestContractSingleFileMagnetSSRFAndStreaming(t *testing.T) {
 	tw.mu.Unlock()
 	_, err = os.Stat(filepath.Join(cacheDir, "part.tmp"))
 	assert.True(t, os.IsNotExist(err))
+	afterInfo, err := os.Stat(cacheDir)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(beforeInfo, afterInfo), "Stop/purgeCache must preserve cacheDir inode while sidecar is alive")
 	_, err = os.Stat(filepath.Join(dhtDir, "dht.dat"))
 	assert.NoError(t, err, "Stop must NEVER touch sibling DHT directory")
 }
@@ -807,7 +812,7 @@ func TestContractPreparePrefetchesTailForLargeMedia(t *testing.T) {
 	bufferStartBytes = 64 * 1024
 	t.Cleanup(func() { bufferStartBytes = prevGate })
 
-	// 256 KiB > 2 * 64 KiB triggers parallel tail prefetch alongside head prefetch.
+	// 256 KiB > 2 * 64 KiB triggers tail prefetch for MP4 ONLY after head gate completes.
 	tw := newRQBitTwin(t, testInfohash, "Show - 01.mp4", []twinFile{
 		{path: "Show - 01.mp4", data: deterministicBytes(256*1024, 17)},
 	})
@@ -834,6 +839,42 @@ func TestContractPreparePrefetchesTailForLargeMedia(t *testing.T) {
 		}
 		return hasHead && hasTail
 	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestContractStopAbortsBlockedStreamImmediately(t *testing.T) {
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{
+		{path: "Show - 01.mkv", data: deterministicBytes(128*1024, 4)},
+	})
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+	res, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{
+		Magnet:    "magnet:?xt=urn:btih:" + testInfohash,
+		FileIndex: -1,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res.Source)
+
+	tw.mu.Lock()
+	tw.streamDelay = 5 * time.Second
+	tw.mu.Unlock()
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodGet, "/t/"+testInfohash+"/0", nil)
+		rec := httptest.NewRecorder()
+		b.Handler().ServeHTTP(rec, req)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	b.Stop()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("b.Stop() must immediately cancel in-flight upstream stream handlers")
+	}
+	assert.Less(t, time.Since(start), time.Second)
 }
 
 func TestContractWaitBufferedDoesNotHandoffWhenHeadUnverified(t *testing.T) {

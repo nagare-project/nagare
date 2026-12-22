@@ -129,13 +129,11 @@ func startLoopbackSeeder(t *testing.T, payload []byte, fileName, announceURL str
 func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	binPath := resolveSmokeRqbitBinary(t)
 
-	const (
-		fileName    = "[Smoke][Test Show][01][1080p].mkv"
-		payloadSize = 18*1024*1024 + 137 // >8 MiB start gate and >16 MiB Hash16M with unaligned tail
-	)
-	payload := smokePayload(payloadSize, 42)
+	const payloadSize = 18*1024*1024 + 137 // >2 MiB start gate and >16 MiB Hash16M with unaligned tail
+	payload1 := smokePayload(payloadSize, 42)
+	payload2 := smokePayload(payloadSize, 99)
 
-	var seederPort atomic.Int32
+	var activeSeederPort atomic.Int32
 	var announceHits atomic.Int32
 	tracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/announce" {
@@ -143,7 +141,7 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 			return
 		}
 		announceHits.Add(1)
-		p := int(seederPort.Load())
+		p := int(activeSeederPort.Load())
 		var peers any
 		if r.URL.Query().Get("compact") == "0" {
 			peers = []map[string]any{{"ip": "127.0.0.1", "port": p}}
@@ -169,8 +167,8 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	}))
 	t.Cleanup(tracker.Close)
 
-	torrentBytes, infohash, port := startLoopbackSeeder(t, payload, fileName, tracker.URL+"/announce")
-	seederPort.Store(int32(port))
+	torrentBytes1, infohash1, port1 := startLoopbackSeeder(t, payload1, "[Smoke][Test Show][01][1080p].mkv", tracker.URL+"/announce")
+	torrentBytes2, infohash2, port2 := startLoopbackSeeder(t, payload2, "[Smoke][Test Show][02][1080p].mp4", tracker.URL+"/announce")
 
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "cache", "torrent")
@@ -201,17 +199,21 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = b.Close() })
 
-	// Inject local metainfo bytes without bypassing validateTorrentURL's SSRF rules.
+	var activeTorrentBytes atomic.Value
 	b.fetchTorrent = func(context.Context, string) ([]byte, error) {
-		return torrentBytes, nil
+		return activeTorrentBytes.Load().([]byte), nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	// Playback #1 (.mkv)
+	activeSeederPort.Store(int32(port1))
+	activeTorrentBytes.Store(torrentBytes1)
+
 	start := time.Now()
 	res, err := b.Prepare(ctx, torrentstream.PrepareRequest{
-		TorrentURL: "https://loopback.test/smoke.torrent",
+		TorrentURL: "https://loopback.test/smoke1.torrent",
 		FileIndex:  -1,
 	})
 	require.NoError(t, err)
@@ -243,7 +245,7 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	}
 	var first206Dur time.Duration
 	for i, tc := range rangeCases {
-		req := httptest.NewRequest(http.MethodGet, "/t/"+infohash+"/0", nil).WithContext(ctx)
+		req := httptest.NewRequest(http.MethodGet, "/t/"+infohash1+"/0", nil).WithContext(ctx)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", tc.start, tc.end))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -253,7 +255,7 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 		require.Equal(t, http.StatusPartialContent, rec.Code, tc.name)
 		assert.Equal(t, fmt.Sprintf("bytes %d-%d/%d", tc.start, tc.end, payloadSize),
 			rec.Header().Get("Content-Range"), tc.name)
-		assert.Equal(t, payload[tc.start:tc.end+1], rec.Body.Bytes(), tc.name)
+		assert.Equal(t, payload1[tc.start:tc.end+1], rec.Body.Bytes(), tc.name)
 	}
 
 	// Hash16M must match MD5 of the first 16 MiB of original payload.
@@ -262,7 +264,7 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	require.NoError(t, err)
 	hashDur := time.Since(hashStart)
 
-	wantHash, err := library.Hash16MFrom(bytes.NewReader(payload[:library.Hash16MBytes]))
+	wantHash, err := library.Hash16MFrom(bytes.NewReader(payload1[:library.Hash16MBytes]))
 	require.NoError(t, err)
 	assert.Equal(t, wantHash, gotHash)
 
@@ -270,8 +272,14 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 		prepareDur.Round(time.Millisecond), first206Dur.Round(time.Millisecond),
 		hashDur.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
 
-	// Stop must delete torrent in rqbit, purge cacheDir, and keep sibling torrent-dht intact.
+	// Stop #1 must delete torrent in rqbit, purge cacheDir children while preserving cacheDir inode, and keep torrent-dht intact.
+	beforeCacheStat, err := os.Stat(cacheDir)
+	require.NoError(t, err)
 	b.Stop()
+	afterCacheStat, err := os.Stat(cacheDir)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(beforeCacheStat, afterCacheStat), "cacheDir inode must be preserved while sidecar runs")
+
 	entries, err := os.ReadDir(cacheDir)
 	require.NoError(t, err)
 	assert.Empty(t, entries, "cacheDir must be purged on Stop")
@@ -281,7 +289,34 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	assert.False(t, b.Status().Active)
 	assert.Equal(t, torrentstream.PhaseIdle, b.Status().Phase)
 
-	// Close must terminate the real rqbit child process cleanly with no orphan PID.
+	// Playback #2 (.mp4) on the SAME running rqbit sidecar after Stop().
+	activeSeederPort.Store(int32(port2))
+	activeTorrentBytes.Store(torrentBytes2)
+
+	res2, err := b.Prepare(ctx, torrentstream.PrepareRequest{
+		TorrentURL: "https://loopback.test/smoke2.torrent",
+		FileIndex:  -1,
+	})
+	require.NoError(t, err, "second Prepare on the same sidecar must succeed")
+	require.NotNil(t, res2.Source)
+	require.NoError(t, res2.Source.Probe(ctx))
+
+	for _, tc := range rangeCases {
+		req := httptest.NewRequest(http.MethodGet, "/t/"+infohash2+"/0", nil).WithContext(ctx)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", tc.start, tc.end))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusPartialContent, rec.Code, "second/"+tc.name)
+		assert.Equal(t, payload2[tc.start:tc.end+1], rec.Body.Bytes(), "second/"+tc.name)
+	}
+	gotHash2, err := res2.Source.Hash16M(ctx)
+	require.NoError(t, err)
+	wantHash2, err := library.Hash16MFrom(bytes.NewReader(payload2[:library.Hash16MBytes]))
+	require.NoError(t, err)
+	assert.Equal(t, wantHash2, gotHash2)
+
+	// Final Stop & Close must terminate the real rqbit child process cleanly with no orphan PID.
+	b.Stop()
 	require.NoError(t, b.Close())
 	_, err = os.Stat(filepath.Join(runtimeDir, pidFileName))
 	assert.True(t, os.IsNotExist(err), "rqbit.pid must be removed on Close")
