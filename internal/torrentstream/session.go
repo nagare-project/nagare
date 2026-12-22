@@ -397,7 +397,7 @@ func (s *session) ensureTorrent(ctx context.Context) (*torrent.Torrent, error) {
 				"种子文件无法载入", "换一条资源后重试", err)
 		}
 		s.adopt(tor)
-		applyTrackers(tor, &info, s.engine.trackers())
+		applyTrackers(tor, &info, s.engine.trackersForAdd(&info))
 		s.noteName(tor.Name())
 		return tor, nil
 	}
@@ -419,7 +419,7 @@ func (s *session) ensureTorrent(ctx context.Context) (*torrent.Torrent, error) {
 	// 私有种子的顾虑在磁力这条路上不成立：private 标记只在 info 里，而磁力本来就要先靠
 	// DHT 公开找 peer 才拿得到 info，多报几个公共 tracker 并没有多暴露什么；passkey 只存在
 	// 于私有站自己的 announce 地址里，我们从不碰它。拿到 info 发现是私有种子照旧中止。
-	applyTrackers(tor, nil, s.engine.trackers())
+	applyTrackers(tor, nil, s.engine.trackersForAdd(nil))
 
 	timeout := time.NewTimer(metadataTimeout)
 	defer timeout.Stop()
