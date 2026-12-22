@@ -90,7 +90,7 @@ type services struct {
 	sourcePlugin *sources.SourcePluginService
 	// torrent 为 nil 表示磁力引擎启动失败：其余功能照常，磁力端点整体返回 503，
 	// 设置页据此显示降级原因（决议 CQ3：降级必须可见）。
-	torrent         *torrentstream.Engine
+	torrent         torrentstream.Runtime
 	torrentCacheDir string
 	// downloads 是「下载」按钮：完整下到下载目录、下完进媒体库，与边下边播互不相干。
 	downloads          *torrentstream.Downloader
@@ -332,11 +332,20 @@ func buildServices(configDir string, window bool) (*services, error) {
 	// 磁力引擎：起不来不阻断启动（本地库与播放照常），磁力端点整体降级。
 	streamBase := &streamBaseHolder{}
 	cacheDir := filepath.Join(configDir, "cache", "torrent")
-	var engine *torrentstream.Engine
+	dhtCacheDir := filepath.Join(configDir, "cache", "torrent-dht")
+	exeDir, _ := nagareExecutableDir()
+	var engine torrentstream.Runtime
 	if torrentDisabledForTest() {
 		log.Print("（测试构建）不起磁力引擎：NAGARE_TEST_NO_TORRENT=1")
-	} else if engine, err = newTorrentEngine(st, cacheDir, streamBase); err != nil {
+	} else if engine, err = newTorrentEngine(st, cacheDir, dhtCacheDir, runtimeDir, exeDir, streamBase); err != nil {
 		log.Printf("磁力播放不可用（不影响本地文件播放）：%v", err)
+	} else {
+		bi := engine.BackendInfo()
+		if bi.FallbackReason != "" {
+			log.Printf("磁力引擎：%s（从 rqbit 回落：%s）", bi.Engine, bi.FallbackReason)
+		} else {
+			log.Printf("磁力引擎：%s", bi.Engine)
+		}
 	}
 
 	// 媒体库先建（扫描仍在下面）：播放要按它查作品关联与同组集号
@@ -451,7 +460,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 	// 绝对路径才会启动；失败只降级插件，不影响本地库与原有磁力规则。
 	pluginService := sources.NewSourcePluginService(st, sourceplugin.NewManager(), version)
 	// 安装包捆绑的插件（引擎 + 只含 BT 规则）：首次运行自动采用，之后照用户配置。
-	if exeDir, err := nagareExecutableDir(); err == nil {
+	if exeDir != "" {
 		bundled, ok := sourceplugin.DetectBundled(exeDir)
 		pluginService.SetBundled(bundled, ok)
 		if ok {
@@ -498,19 +507,20 @@ func nagareExecutableDir() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
-// newTorrentEngine 按持久化配置起磁力引擎。
-func newTorrentEngine(st *store.Store, cacheDir string, base *streamBaseHolder) (*torrentstream.Engine, error) {
-	c := st.TorrentConfig()
-	return torrentstream.New(torrentstream.Options{
-		CacheDir:   cacheDir,
-		StreamBase: base.get,
-		Config: torrentstream.Config{
-			Seeding:        c.Seeding,
-			Trackers:       torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers),
-			PortForwarding: c.PortForwarding,
-			ListenPort:     c.ListenPort,
-		},
-	})
+// closeTorrentAfterTeardown 在主收尾完成后关闭磁力引擎（覆盖 rqbit 边车清理与缓存回收）。
+func closeTorrentAfterTeardown(teardownDone <-chan struct{}, engine torrentstream.Runtime) <-chan struct{} {
+	if engine == nil {
+		return teardownDone
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-teardownDone
+		if err := engine.Close(); err != nil {
+			log.Printf("关闭磁力引擎：%v", err)
+		}
+	}()
+	return done
 }
 
 // run 起 HTTP 服务、放托盘、等退出。
@@ -596,7 +606,8 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	}()
 	// 收尾完成 = 播放、磁力等停好之后，封面缓存的索引也刷完（最多等 artCacheFlushWait）。
 	// macOS ⌘Q 走 NSTerminateLater 时 tray.Run 不返回，进程在 Done 关闭后由系统结束，所以要并进同一个信号
-	stopped := afterArtCache(teardownOnCancel(ctx, srv, artSrv, svc.player, svc.torrent, svc.downloads, svc.sourcePlugin), artStopped)
+	teardownDone := teardownOnCancel(ctx, srv, artSrv, svc.player, nil, svc.downloads, svc.sourcePlugin)
+	stopped := afterArtCache(closeTorrentAfterTeardown(teardownDone, svc.torrent), artStopped)
 
 	configPath, _ := config.Path()
 	log.Printf("nagare %s 已启动：http://127.0.0.1:%d/（token 见 %s）", version, port, configPath)

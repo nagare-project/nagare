@@ -1,0 +1,645 @@
+//go:build !android && !ios
+
+package rqbit
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anacrolix/torrent/metainfo"
+
+	"github.com/nagare-project/nagare/internal/episodenav"
+	errs "github.com/nagare-project/nagare/internal/errors"
+	"github.com/nagare-project/nagare/internal/library"
+	"github.com/nagare-project/nagare/internal/torrentstream"
+)
+
+const (
+	opSwitch            = "torrentstream.switch"
+	bufferStartBytes    = 8 * 1024 * 1024
+	statusPollInterval  = 200 * time.Millisecond
+	pendingGateCap      = 0.99
+	hash16MTimeout      = 20 * time.Second
+	deleteActionTimeout = 3 * time.Second
+)
+
+var (
+	awaitingTTL   = 10 * time.Minute
+	bufferTimeout = 120 * time.Second
+)
+
+type retiredFile struct {
+	index int
+	item  library.Item
+	size  int64
+}
+
+type fileSnapshot struct {
+	index   int
+	item    library.Item
+	size    int64
+	retired *retiredFile
+	phase   string
+}
+
+type session struct {
+	backend *Backend
+	locator string
+
+	// Cached inputs for awaiting selection reuse.
+	cleanMagnet  string
+	torrentBytes []byte
+	metaInfo     *metainfo.MetaInfo
+	entries      []torrentstream.FileEntry
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu         sync.Mutex
+	baseURL    string
+	torrentID  int
+	hasTorrent bool
+	infohash   string
+	name       string
+	index      int
+	item       library.Item
+	fileSize   int64
+	retired    *retiredFile
+	cands      []torrentstream.Candidate
+	fileGen    uint64
+	phase      string
+	awaiting   bool
+	awaitTimer *time.Timer
+	writeErr   string
+	closed     bool
+
+	peers    int
+	seeders  int
+	downRate int64
+	upRate   int64
+	buffered float64
+	progress float64
+}
+
+var _ torrentstream.SourceBackend = (*session)(nil)
+
+func (s *session) MPVPath(infohash string, index int) string {
+	base := strings.TrimSuffix(s.backend.streamBase(), "/")
+	return base + "/t/" + strings.ToLower(infohash) + "/" + strconv.Itoa(index)
+}
+
+func (s *session) Probe(_ context.Context, infohash string, index int) error {
+	if _, _, _, _, _, ok := s.target(infohash, index); !ok {
+		return errs.New(errs.CategoryTorrent, "torrentstream.probe",
+			"这条磁力的播放会话已经结束", "重新点一次播放")
+	}
+	return nil
+}
+
+func (s *session) Hash16M(ctx context.Context, infohash string, index int) (string, error) {
+	baseURL, tid, fileIdx, _, fileSize, ok := s.target(infohash, index)
+	if !ok {
+		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
+			"播放会话已结束，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配")
+	}
+	if fileSize <= 0 {
+		sum, err := library.Hash16MFrom(bytes.NewReader(nil))
+		if err != nil {
+			return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
+				"无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配", err)
+		}
+		return sum, nil
+	}
+
+	limit := min(int64(library.Hash16MBytes), fileSize)
+	rangeHdr := fmt.Sprintf("bytes=0-%d", limit-1)
+
+	hCtx, cancel := context.WithTimeout(ctx, hash16MTimeout)
+	defer cancel()
+	stopWatch := context.AfterFunc(s.ctx, cancel)
+	defer stopWatch()
+
+	resp, err := s.backend.api.OpenStream(hCtx, baseURL, tid, fileIdx, rangeHdr)
+	if err != nil {
+		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
+			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAPIErrorBodyBytes))
+		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
+			"无法读取头部数据", "弹幕会退回按文件名匹配")
+	}
+
+	sum, err := library.Hash16MFrom(io.LimitReader(resp.Body, int64(library.Hash16MBytes)))
+	if err != nil {
+		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
+			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
+	}
+	return sum, nil
+}
+
+func (s *session) Siblings(infohash string, index int) (prev, next *torrentstream.FileChoice) {
+	return s.siblingChoice(infohash, index, -1), s.siblingChoice(infohash, index, 1)
+}
+
+func (s *session) OpenSibling(ctx context.Context, from *torrentstream.Source, dir int) (*torrentstream.Source, error) {
+	if dir == 0 {
+		return nil, errs.New(errs.CategoryInternal, opSwitch, "切集方向无效", "这是 nagare 自身的问题，请反馈")
+	}
+	if s.backend == nil || from == nil {
+		return nil, errSwitchStopped(dir, nil)
+	}
+	return s.backend.switchFile(ctx, from, dir)
+}
+
+func (s *session) newSource(subPaths ...string) *torrentstream.Source {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return torrentstream.NewSource(s, s.item, s.infohash, s.index, subPaths, nil)
+}
+
+func (s *session) target(infohash string, index int) (baseURL string, tid, fileIdx int, name string, size int64, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.hasTorrent || s.infohash == "" || !strings.EqualFold(s.infohash, infohash) {
+		return "", 0, 0, "", 0, false
+	}
+	switch {
+	case s.index == index:
+		return s.baseURL, s.torrentID, s.index, s.item.FileName, s.fileSize, true
+	case s.retired != nil && s.retired.index == index:
+		return s.baseURL, s.torrentID, s.retired.index, s.retired.item.FileName, s.retired.size, true
+	default:
+		return "", 0, 0, "", 0, false
+	}
+}
+
+func (s *session) reusableFor(locator string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.awaiting && s.locator == locator && len(s.entries) > 0
+}
+
+func (s *session) resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.awaiting = false
+	s.phase = torrentstream.PhaseSelecting
+	s.stopAwaitTimerLocked()
+}
+
+func (s *session) markAwaiting() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.awaiting = true
+	s.phase = torrentstream.PhaseSelecting
+	s.stopAwaitTimerLocked()
+	s.awaitTimer = time.AfterFunc(awaitingTTL, s.expireAwaiting)
+}
+
+func (s *session) stopAwaitTimerLocked() {
+	if s.awaitTimer != nil {
+		s.awaitTimer.Stop()
+		s.awaitTimer = nil
+	}
+}
+
+func (s *session) expireAwaiting() {
+	s.mu.Lock()
+	stale := !s.closed && s.awaiting
+	s.mu.Unlock()
+	if !stale {
+		return
+	}
+	log.Printf("torrent: 选集列表 %v 无人选择，已释放该种子", awaitingTTL)
+	s.backend.stopSession(s)
+}
+
+func (s *session) setPhase(phase string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.phase = phase
+	}
+}
+
+func (s *session) close() (baseURL string, tid int, hasTorrent bool) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.closed = true
+	s.stopAwaitTimerLocked()
+	baseURL, tid, hasTorrent = s.baseURL, s.torrentID, s.hasTorrent
+	s.retired = nil
+	s.phase = torrentstream.PhaseIdle
+	s.mu.Unlock()
+
+	s.cancel()
+	return baseURL, tid, hasTorrent
+}
+
+func (s *session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *session) refresh(ctx context.Context) error {
+	s.mu.Lock()
+	closed := s.closed
+	hasTorrent := s.hasTorrent
+	baseURL := s.baseURL
+	tid := s.torrentID
+	idx := s.index
+	fileSize := s.fileSize
+	s.mu.Unlock()
+
+	if closed || !hasTorrent || baseURL == "" {
+		return nil
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	stats, err := s.backend.api.TorrentStats(reqCtx, baseURL, tid)
+	if err != nil {
+		return err
+	}
+
+	var fileDone int64
+	if idx >= 0 && idx < len(stats.FileProgress) {
+		fileDone = int64(stats.FileProgress[idx])
+	} else {
+		fileDone = int64(stats.ProgressBytes)
+	}
+
+	gate := int64(bufferStartBytes)
+	if fileSize > 0 && fileSize < gate {
+		gate = fileSize
+	}
+
+	var buffered, progress float64
+	switch {
+	case fileSize <= 0:
+		buffered, progress = 1, 1
+	case stats.Finished || fileDone >= fileSize:
+		buffered, progress = 1, 1
+	default:
+		progress = float64(fileDone) / float64(fileSize)
+		if gate <= 0 || fileDone >= gate {
+			buffered = 1
+		} else {
+			buffered = min(float64(fileDone)/float64(gate), pendingGateCap)
+		}
+	}
+
+	var peers, seeders int
+	var downRate, upRate int64
+	if stats.Live != nil {
+		peers = int(stats.Live.Snapshot.PeerStats.Live)
+		seeders = int(stats.Live.Snapshot.PeerStats.LiveSeeders)
+		downRate = int64(stats.Live.DownloadSpeed.Mbps * 1024 * 1024)
+		upRate = int64(stats.Live.UploadSpeed.Mbps * 1024 * 1024)
+	}
+
+	var writeErr string
+	if stats.Error != nil && *stats.Error != "" {
+		writeErr = *stats.Error
+	} else if stats.State == "error" {
+		writeErr = "磁力下载发生错误"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.index != idx {
+		return nil
+	}
+	s.peers, s.seeders = peers, seeders
+	s.downRate, s.upRate = downRate, upRate
+	s.buffered, s.progress = buffered, progress
+	if writeErr != "" && s.writeErr == "" {
+		s.writeErr = writeErr
+	}
+	return nil
+}
+
+func (s *session) waitBuffered(ctx context.Context) error {
+	timeout := time.NewTimer(bufferTimeout)
+	defer timeout.Stop()
+	tick := time.NewTicker(statusPollInterval)
+	defer tick.Stop()
+
+	for {
+		if err := s.refresh(ctx); err == nil {
+			s.mu.Lock()
+			errMsg := s.writeErr
+			buffered := s.buffered
+			s.mu.Unlock()
+			if errMsg != "" {
+				return errs.New(errs.CategoryTorrent, "torrentstream.buffer", errMsg, "换一条资源或稍后重试")
+			}
+			if buffered >= 1.0 {
+				return nil
+			}
+		}
+
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return errRequestCanceled(ctx.Err())
+		case <-s.ctx.Done():
+			return errSessionStopped()
+		case <-timeout.C:
+			return errs.New(errs.CategoryTorrent, "torrentstream.buffer",
+				"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
+		}
+	}
+}
+
+func (s *session) fill(st *torrentstream.Status) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st.Active = !s.closed
+	st.Phase = s.phase
+	st.Name = s.name
+	st.FileName = s.item.FileName
+	st.Infohash = s.infohash
+	st.Peers, st.Seeders = s.peers, s.seeders
+	st.DownRate, st.UpRate = s.downRate, s.upRate
+	st.Buffered, st.Progress = s.buffered, s.progress
+	if s.writeErr != "" {
+		st.Error = s.writeErr
+	}
+}
+
+func (s *session) servableLocked(infohash string, index int) bool {
+	if s.closed || s.infohash == "" || !strings.EqualFold(s.infohash, infohash) {
+		return false
+	}
+	return (s.index == index) || (s.retired != nil && s.retired.index == index)
+}
+
+func (s *session) sibling(infohash string, index, dir int) (torrentstream.Candidate, bool) {
+	s.mu.Lock()
+	if !s.servableLocked(infohash, index) {
+		s.mu.Unlock()
+		return torrentstream.Candidate{}, false
+	}
+	cands := s.cands
+	s.mu.Unlock()
+	return siblingOf(cands, infohash, index, dir)
+}
+
+func (s *session) siblingChoice(infohash string, index, dir int) *torrentstream.FileChoice {
+	c, ok := s.sibling(infohash, index, dir)
+	if !ok {
+		return nil
+	}
+	return &torrentstream.FileChoice{
+		Index:   c.Index,
+		Name:    c.Item.FileName,
+		Path:    c.Item.RelativePath,
+		Size:    c.Item.Size,
+		Episode: c.Item.Episode,
+	}
+}
+
+func siblingOf(cands []torrentstream.Candidate, infohash string, index, dir int) (torrentstream.Candidate, bool) {
+	items := make([]library.Item, len(cands))
+	cur := -1
+	for i, c := range cands {
+		items[i] = c.Item
+		items[i].FileID = torrentstream.TorrentFileID(infohash, c.Index)
+		if c.Index == index {
+			cur = i
+		}
+	}
+	if cur < 0 {
+		return torrentstream.Candidate{}, false
+	}
+	i, ok := episodenav.Pick(items[cur], items, dir)
+	if !ok {
+		return torrentstream.Candidate{}, false
+	}
+	return cands[i], true
+}
+
+func (s *session) snapshotFile() (fileSnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.index < 0 {
+		return fileSnapshot{}, false
+	}
+	return fileSnapshot{
+		index:   s.index,
+		item:    s.item,
+		size:    s.fileSize,
+		retired: s.retired,
+		phase:   s.phase,
+	}, true
+}
+
+func (s *session) bumpFileGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fileGen++
+	return s.fileGen
+}
+
+func (s *session) fileGenIs(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fileGen == gen
+}
+
+func (b *Backend) switchFile(ctx context.Context, from *torrentstream.Source, dir int) (*torrentstream.Source, error) {
+	b.prepMu.Lock()
+	defer b.prepMu.Unlock()
+
+	s := b.currentSession()
+	if s == nil || s.isClosed() {
+		return nil, errSwitchStopped(dir, nil)
+	}
+	fromHash, fromIndex, ok := parseSourceFileID(from)
+	if !ok {
+		return nil, errSwitchStopped(dir, nil)
+	}
+
+	s.mu.Lock()
+	hasTorrent := s.hasTorrent
+	baseURL := s.baseURL
+	tid := s.torrentID
+	infohash := s.infohash
+	s.mu.Unlock()
+	if !hasTorrent || baseURL == "" || !strings.EqualFold(infohash, fromHash) {
+		return nil, errSwitchStopped(dir, nil)
+	}
+
+	target, ok := s.sibling(infohash, fromIndex, dir)
+	if !ok {
+		return nil, errs.New(errs.CategoryTorrent, opSwitch,
+			"这个种子里没有"+switchWord(dir), "回到网页上选别的资源")
+	}
+
+	before, ok := s.snapshotFile()
+	if !ok {
+		return nil, errSwitchStopped(dir, nil)
+	}
+	back, ok := windowFile(before, fromIndex)
+	if !ok {
+		return nil, errSwitchStopped(dir, nil)
+	}
+
+	if before.index != target.Index {
+		item := target.Item
+		item.FileID = torrentstream.TorrentFileID(infohash, target.Index)
+
+		if err := b.api.UpdateOnlyFiles(ctx, baseURL, tid, []int{target.Index}); err != nil {
+			if s.isClosed() {
+				return nil, errSwitchStopped(dir, err)
+			}
+			return nil, errs.Wrap(errs.CategoryTorrent, opSwitch,
+				"种子里的"+switchWord(dir)+"没能打开", "回到网页上选这一集播放", err)
+		}
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, errSwitchStopped(dir, nil)
+		}
+		if before.index == fromIndex {
+			s.retired = &retiredFile{index: before.index, item: before.item, size: before.size}
+		} else if before.retired != nil && before.retired.index == fromIndex {
+			s.retired = before.retired
+		}
+		s.index = target.Index
+		s.item = item
+		s.fileSize = target.Item.Size
+		s.buffered = 0
+		s.progress = 0
+		s.fileGen++
+		s.mu.Unlock()
+	}
+
+	s.setPhase(torrentstream.PhaseBuffering)
+	if err := s.waitBuffered(ctx); err != nil {
+		s.restore(back)
+		return nil, switchFailure(ctx, s, dir, err)
+	}
+	subPaths := s.downloadSubtitles(ctx, target.Index)
+	s.setPhase(torrentstream.PhaseReady)
+	gen := s.bumpFileGen()
+	s.mu.Lock()
+	curItem := s.item
+	curHash := s.infohash
+	curIdx := s.index
+	s.mu.Unlock()
+	out := torrentstream.NewSource(s, curItem, curHash, curIdx, subPaths, func() {
+		b.revertSwitch(s, gen, back)
+	})
+	return out, nil
+}
+
+func parseSourceFileID(src *torrentstream.Source) (infohash string, index int, ok bool) {
+	fid := src.Item().FileID
+	if !strings.HasPrefix(fid, "t:") {
+		return "", 0, false
+	}
+	rest := fid[len("t:"):]
+	slash := strings.LastIndexByte(rest, '/')
+	if slash <= 0 || slash+1 >= len(rest) {
+		return "", 0, false
+	}
+	idx, err := strconv.Atoi(rest[slash+1:])
+	if err != nil || idx < 0 {
+		return "", 0, false
+	}
+	return rest[:slash], idx, true
+}
+
+func windowFile(live fileSnapshot, fromIndex int) (fileSnapshot, bool) {
+	if live.index == fromIndex {
+		return live, true
+	}
+	r := live.retired
+	if r == nil || r.index != fromIndex {
+		return fileSnapshot{}, false
+	}
+	return fileSnapshot{
+		index: r.index,
+		item:  r.item,
+		size:  r.size,
+		phase: live.phase,
+	}, true
+}
+
+func (b *Backend) revertSwitch(sess *session, gen uint64, before fileSnapshot) {
+	b.prepMu.Lock()
+	defer b.prepMu.Unlock()
+	if b.currentSession() != sess || !sess.fileGenIs(gen) {
+		return
+	}
+	sess.restore(before)
+	sess.bumpFileGen()
+	log.Printf("torrent: 窗口没有换到准备好的那一集，种子换回原来那一集")
+}
+
+func (s *session) restore(before fileSnapshot) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.phase = before.phase
+	if s.index == before.index {
+		s.mu.Unlock()
+		return
+	}
+	baseURL := s.baseURL
+	tid := s.torrentID
+	s.index = before.index
+	s.item = before.item
+	s.fileSize = before.size
+	s.retired = before.retired
+	s.mu.Unlock()
+
+	if baseURL != "" {
+		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+		_ = s.backend.api.UpdateOnlyFiles(ctx, baseURL, tid, []int{before.index})
+		cancel()
+	}
+}
+
+func switchFailure(ctx context.Context, sess *session, dir int, cause error) error {
+	switch {
+	case ctx.Err() != nil:
+		return errs.Wrap(errs.CategoryTorrent, opSwitch, "切换"+switchWord(dir)+"已取消", "", cause)
+	case sess.ctx.Err() != nil || sess.isClosed():
+		return errSwitchStopped(dir, cause)
+	}
+	return errs.Wrap(errs.CategoryTorrent, opSwitch,
+		switchWord(dir)+"缓冲太慢，分享者太少", "可以重试，或者回到网页上换一条分享者更多的资源", cause)
+}
+
+func errSwitchStopped(dir int, cause error) error {
+	return errs.Wrap(errs.CategoryTorrent, opSwitch,
+		"种子已经停了，没法切到"+switchWord(dir), "回到网页上重新播放这一集", cause)
+}
+
+func switchWord(dir int) string {
+	if dir < 0 {
+		return "上一集"
+	}
+	return "下一集"
+}

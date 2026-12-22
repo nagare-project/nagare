@@ -1,0 +1,677 @@
+//go:build !android && !ios
+
+package rqbit
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anacrolix/torrent/metainfo"
+
+	errs "github.com/nagare-project/nagare/internal/errors"
+	"github.com/nagare-project/nagare/internal/torrentstream"
+)
+
+const cacheStatInterval = 2 * time.Second
+
+// Backend implements torrentstream.Runtime using a managed rqbit sidecar process.
+type Backend struct {
+	cacheDir   string
+	streamBase func() string
+	api        *apiClient
+	proc       *processManager
+
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+
+	prepMu sync.Mutex
+
+	mu     sync.Mutex
+	cfg    torrentstream.Config
+	sess   *session
+	closed bool
+
+	fetchTorrent func(context.Context, string) ([]byte, error)
+
+	cacheMu    sync.Mutex
+	cacheBytes int64
+	cacheAt    time.Time
+}
+
+var _ torrentstream.Runtime = (*Backend)(nil)
+
+// New creates a new rqbit sidecar Runtime after verifying binary discovery and health.
+func New(opts Options) (*Backend, error) {
+	if strings.TrimSpace(opts.CacheDir) == "" {
+		return nil, errs.New(errs.CategoryInternal, "torrentstream.rqbit.new",
+			"磁力缓存目录未配置", "这是 nagare 自身的问题，请反馈")
+	}
+	opts.CacheDir = filepath.Clean(opts.CacheDir)
+
+	binPath, err := DetectBinary(opts.BinaryPath, opts.ExeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	healthTimeout := opts.HealthTimeout
+	if healthTimeout <= 0 {
+		healthTimeout = defaultHealthTimeout
+	}
+	hCtx, hCancel := context.WithTimeout(context.Background(), healthTimeout)
+	err = checkBinaryVersion(hCtx, binPath)
+	hCancel()
+	if err != nil {
+		return nil, err
+	}
+
+	base := opts.StreamBase
+	if base == nil {
+		base = func() string { return "" }
+	}
+	runtimeDir := opts.RuntimeDir
+	if runtimeDir == "" {
+		runtimeDir = filepath.Join(filepath.Dir(opts.CacheDir), "rqbit-runtime")
+	}
+
+	cfg := normalizeConfig(opts.Config)
+	api := newAPIClient()
+	pm := newProcessManager(binPath, opts.CacheDir, runtimeDir, opts.ExtraArgs, opts.StartupTimeout, defaultProbeReady)
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+
+	b := &Backend{
+		cacheDir:     opts.CacheDir,
+		streamBase:   base,
+		api:          api,
+		proc:         pm,
+		rootCtx:      rootCtx,
+		rootCancel:   rootCancel,
+		cfg:          cfg,
+		fetchTorrent: fetchTorrentBytes,
+	}
+
+	if err := b.purgeCache(); err != nil {
+		rootCancel()
+		return nil, err
+	}
+	return b, nil
+}
+
+func normalizeConfig(c torrentstream.Config) torrentstream.Config {
+	c.Trackers, _ = torrentstream.NormalizeTrackers(c.Trackers)
+	c.PeerFilterRuleURL = strings.TrimSpace(c.PeerFilterRuleURL)
+	return c
+}
+
+func configNeedsSidecarRestart(a, b torrentstream.Config) bool {
+	return a.Seeding != b.Seeding ||
+		a.ListenPort != b.ListenPort ||
+		a.PortForwarding != b.PortForwarding ||
+		a.PeerFilterRuleURL != b.PeerFilterRuleURL
+}
+
+func (b *Backend) BackendInfo() torrentstream.BackendInfo {
+	return torrentstream.BackendInfo{Engine: "rqbit"}
+}
+
+func (b *Backend) Handler() http.Handler {
+	return streamHandler{backend: b}
+}
+
+func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest) (torrentstream.PrepareResult, error) {
+	req.Magnet = strings.TrimSpace(req.Magnet)
+	req.TorrentURL = strings.TrimSpace(req.TorrentURL)
+	if (req.Magnet == "") == (req.TorrentURL == "") {
+		return torrentstream.PrepareResult{}, errs.New(errs.CategoryInput, "torrentstream.prepare",
+			"需要提供一条磁力链接或种子文件地址", "换一条资源后重试")
+	}
+
+	var (
+		locator      string
+		cleanMagnet  string
+		torrentBytes []byte
+		meta         *metainfo.MetaInfo
+		entries      []torrentstream.FileEntry
+		infohash     string
+		torrentName  string
+	)
+
+	if req.Magnet != "" {
+		if !strings.HasPrefix(strings.ToLower(req.Magnet), "magnet:") {
+			return torrentstream.PrepareResult{}, errs.New(errs.CategoryInput, "torrentstream.prepare",
+				"这不是一条磁力链接", "复制完整的 magnet: 链接后重试")
+		}
+		sanitized, ih, dn, _, err := torrentstream.SanitizeMagnetURI(req.Magnet)
+		if err != nil {
+			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryInput, "torrentstream.magnet",
+				"磁力链接无法解析", "复制完整的 magnet: 链接后重试", err)
+		}
+		locator = req.Magnet
+		cleanMagnet = sanitized
+		infohash = ih
+		torrentName = dn
+	} else {
+		if err := validateTorrentURL(req.TorrentURL); err != nil {
+			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryInput, "torrentstream.torrent-url",
+				"种子文件地址无效", "换一条资源后重试", err)
+		}
+		locator = "torrent-url:" + req.TorrentURL
+	}
+
+	b.interrupt(locator)
+
+	b.prepMu.Lock()
+	defer b.prepMu.Unlock()
+
+	if b.isClosed() {
+		return torrentstream.PrepareResult{}, errEngineClosed()
+	}
+
+	cfg := b.snapshotConfig()
+	baseURL, err := b.proc.ensureRunning(ctx, cfg)
+	if err != nil {
+		return torrentstream.PrepareResult{}, err
+	}
+
+	// Reuse awaiting session if user is returning a file selection.
+	if reusable := b.reusableSession(locator); reusable != nil {
+		reusable.resume()
+		res, err := b.finishPrepare(ctx, reusable, baseURL, req)
+		if err != nil {
+			b.Stop()
+			return torrentstream.PrepareResult{}, err
+		}
+		return res, nil
+	}
+
+	b.Stop()
+
+	if req.TorrentURL != "" {
+		fetch := b.fetchTorrent
+		if fetch == nil {
+			fetch = fetchTorrentBytes
+		}
+		raw, err := fetch(ctx, req.TorrentURL)
+		if err != nil {
+			return torrentstream.PrepareResult{}, err
+		}
+		mi, priv, err := torrentstream.ParseTorrentBytes(raw)
+		if err != nil {
+			return torrentstream.PrepareResult{}, err
+		}
+		if priv {
+			return torrentstream.PrepareResult{}, errPrivateTorrent()
+		}
+		info, err := mi.UnmarshalInfo()
+		if err != nil {
+			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryInput, "torrentstream.metainfo",
+				"种子文件内容无效", "换一条资源后重试", err)
+		}
+		torrentBytes = raw
+		meta = mi
+		infohash = mi.HashInfoBytes().HexString()
+		torrentName = info.BestName()
+		entries = entriesFromMetaInfo(&info)
+	} else {
+		// List-only inspect on magnet first to obtain file list & infohash.
+		magnetWithTrackers := appendTrackersToMagnet(cleanMagnet, cfg.Trackers)
+		listResp, err := b.api.AddTorrent(ctx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
+			IsURL:     true,
+			ListOnly:  true,
+			Overwrite: true,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return torrentstream.PrepareResult{}, errRequestCanceled(ctx.Err())
+			}
+			return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.metadata",
+				"找不到可用的分享者", "换一条资源试试，或稍后重试", err)
+		}
+		if listResp.Details.InfoHash != "" {
+			infohash = strings.ToLower(listResp.Details.InfoHash)
+		}
+		if listResp.Details.Name != "" {
+			torrentName = listResp.Details.Name
+		}
+		entries = entriesFromDetails(listResp.Details.Files)
+	}
+
+	sess := b.newSession(locator, cleanMagnet, torrentBytes, meta, entries, baseURL, infohash, torrentName)
+	res, err := b.finishPrepare(ctx, sess, baseURL, req)
+	if err != nil {
+		b.Stop()
+		return torrentstream.PrepareResult{}, err
+	}
+	return res, nil
+}
+
+func (b *Backend) finishPrepare(ctx context.Context, s *session, baseURL string, req torrentstream.PrepareRequest) (torrentstream.PrepareResult, error) {
+	s.setPhase(torrentstream.PhaseSelecting)
+	s.mu.Lock()
+	entries := s.entries
+	infohash := s.infohash
+	s.mu.Unlock()
+
+	sel, err := torrentstream.SelectFile(entries, req)
+	if err != nil {
+		return torrentstream.PrepareResult{}, err
+	}
+	cands := sel.Candidates()
+	s.mu.Lock()
+	s.cands = cands
+	s.mu.Unlock()
+
+	if sel.Need {
+		s.markAwaiting()
+		return torrentstream.PrepareResult{NeedSelection: true, Files: sel.Files}, nil
+	}
+
+	// Add the torrent to rqbit focusing solely on the selected file first.
+	cfg := b.snapshotConfig()
+	var (
+		body  []byte
+		isURL bool
+	)
+	if len(s.torrentBytes) > 0 {
+		body = s.torrentBytes
+		isURL = false
+	} else {
+		body = []byte(appendTrackersToMagnet(s.cleanMagnet, cfg.Trackers))
+		isURL = true
+	}
+
+	addResp, err := b.api.AddTorrent(ctx, baseURL, body, addTorrentOpts{
+		IsURL:     isURL,
+		Overwrite: true,
+		OnlyFiles: []int{sel.Index},
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return torrentstream.PrepareResult{}, errRequestCanceled(ctx.Err())
+		}
+		return torrentstream.PrepareResult{}, errs.Wrap(errs.CategoryTorrent, "torrentstream.prepare",
+			"无法加载种子", "换一条资源后重试", err)
+	}
+
+	var tid int
+	switch {
+	case addResp.ID != nil:
+		tid = *addResp.ID
+	case addResp.Details.ID != nil:
+		tid = *addResp.Details.ID
+	default:
+		return torrentstream.PrepareResult{}, errs.New(errs.CategoryTorrent, "torrentstream.prepare",
+			"磁力引擎未返回有效的任务标识", "换一条资源后重试")
+	}
+
+	if addResp.Details.InfoHash != "" {
+		infohash = strings.ToLower(addResp.Details.InfoHash)
+	}
+
+	// BEP 27 private check on magnet path via /metadata when supported by rqbit.
+	if isURL {
+		metaCtx, metaCancel := context.WithTimeout(ctx, 3*time.Second)
+		rawMeta, status, metaErr := b.api.TorrentMetadata(metaCtx, baseURL, tid)
+		metaCancel()
+		if metaErr == nil && status == http.StatusOK && len(rawMeta) > 0 {
+			if _, priv, parseErr := torrentstream.ParseTorrentBytes(rawMeta); parseErr == nil && priv {
+				delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
+				_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
+				delCancel()
+				return torrentstream.PrepareResult{}, errPrivateTorrent()
+			}
+		}
+	}
+
+	item := sel.Item
+	item.FileID = torrentstream.TorrentFileID(infohash, sel.Index)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return torrentstream.PrepareResult{}, errSessionStopped()
+	}
+	s.baseURL = baseURL
+	s.torrentID = tid
+	s.hasTorrent = true
+	s.infohash = infohash
+	if addResp.Details.Name != "" {
+		s.name = addResp.Details.Name
+	}
+	s.index = sel.Index
+	s.item = item
+	s.fileSize = sel.Item.Size
+	s.awaiting = false
+	s.stopAwaitTimerLocked()
+	s.fileGen++
+	s.phase = torrentstream.PhaseBuffering
+	s.mu.Unlock()
+
+	if err := s.waitBuffered(ctx); err != nil {
+		return torrentstream.PrepareResult{}, err
+	}
+
+	subPaths := s.downloadSubtitles(ctx, sel.Index)
+	s.setPhase(torrentstream.PhaseReady)
+	return torrentstream.PrepareResult{Source: s.newSource(subPaths...)}, nil
+}
+
+func (b *Backend) newSession(locator, cleanMagnet string, torrentBytes []byte, meta *metainfo.MetaInfo, entries []torrentstream.FileEntry, baseURL, infohash, name string) *session {
+	ctx, cancel := context.WithCancel(b.rootCtx)
+	s := &session{
+		backend:      b,
+		locator:      locator,
+		cleanMagnet:  cleanMagnet,
+		torrentBytes: torrentBytes,
+		metaInfo:     meta,
+		entries:      entries,
+		ctx:          ctx,
+		cancel:       cancel,
+		baseURL:      baseURL,
+		infohash:     infohash,
+		name:         name,
+		index:        -1,
+		phase:        torrentstream.PhaseMetadata,
+	}
+	b.mu.Lock()
+	b.sess = s
+	b.mu.Unlock()
+	return s
+}
+
+func (b *Backend) currentSession() *session {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sess
+}
+
+func (b *Backend) reusableSession(locator string) *session {
+	b.mu.Lock()
+	sess := b.sess
+	b.mu.Unlock()
+	if sess != nil && sess.reusableFor(locator) {
+		return sess
+	}
+	return nil
+}
+
+func (b *Backend) interrupt(locator string) {
+	b.mu.Lock()
+	sess := b.sess
+	b.mu.Unlock()
+	if sess != nil && sess.reusableFor(locator) {
+		return
+	}
+	b.stopSession(sess)
+}
+
+func (b *Backend) stopSession(target *session) {
+	if target == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.sess != target {
+		b.mu.Unlock()
+		return
+	}
+	b.sess = nil
+	b.mu.Unlock()
+	b.finishSession(target)
+}
+
+func (b *Backend) finishSession(sess *session) {
+	if sess == nil {
+		return
+	}
+	baseURL, tid, hasTorrent := sess.close()
+	if hasTorrent && baseURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), deleteActionTimeout)
+		if err := b.api.DeleteTorrent(ctx, baseURL, tid); err != nil {
+			log.Printf("torrent: 删除 rqbit 任务失败：%v", err)
+		}
+		cancel()
+	}
+	_ = b.purgeCache()
+}
+
+func (b *Backend) Stop() {
+	b.mu.Lock()
+	sess := b.sess
+	b.sess = nil
+	b.mu.Unlock()
+	b.finishSession(sess)
+}
+
+func (b *Backend) Status() torrentstream.Status {
+	b.mu.Lock()
+	sess := b.sess
+	seeding := b.cfg.Seeding
+	b.mu.Unlock()
+
+	st := torrentstream.Status{
+		Phase:      torrentstream.PhaseIdle,
+		Seeding:    seeding,
+		CacheBytes: b.CacheBytes(),
+	}
+	if sess == nil {
+		return st
+	}
+	_ = sess.refresh(b.rootCtx)
+	sess.fill(&st)
+	return st
+}
+
+func (b *Backend) CacheBytes() int64 {
+	b.cacheMu.Lock()
+	defer b.cacheMu.Unlock()
+	if !b.cacheAt.IsZero() && time.Since(b.cacheAt) < cacheStatInterval {
+		return b.cacheBytes
+	}
+	b.cacheBytes = torrentstream.DirBytes(b.cacheDir)
+	b.cacheAt = time.Now()
+	return b.cacheBytes
+}
+
+func (b *Backend) ClearCache() error {
+	b.Stop()
+	return b.purgeCache()
+}
+
+func (b *Backend) purgeCache() error {
+	if err := os.RemoveAll(b.cacheDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("torrent: 清理磁力缓存目录失败：%v", err)
+		return errs.Wrap(errs.CategoryStorage, "torrentstream.purge",
+			"清理磁力缓存失败", "关掉可能占用这些文件的程序后重试", err)
+	}
+	if err := os.MkdirAll(b.cacheDir, cacheDirPerm); err != nil {
+		return errs.Wrap(errs.CategoryStorage, "torrentstream.purge",
+			"无法创建磁力缓存目录", "检查磁盘剩余空间与目录权限后重试", err)
+	}
+	b.cacheMu.Lock()
+	b.cacheBytes = 0
+	b.cacheAt = time.Now()
+	b.cacheMu.Unlock()
+	return nil
+}
+
+func (b *Backend) SetConfig(c torrentstream.Config) (bool, error) {
+	c = normalizeConfig(c)
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return false, errEngineClosed()
+	}
+	old := b.cfg
+	b.cfg = c
+	active := b.sess != nil
+	b.mu.Unlock()
+
+	if !configNeedsSidecarRestart(c, old) {
+		return b.RestartRequired(), nil
+	}
+	if active || !b.proc.isRunning() {
+		return b.RestartRequired(), nil
+	}
+
+	// Sidecar is idle with no active session: restart lazily by stopping it now
+	// so the next Prepare spawns it with the updated flags.
+	b.prepMu.Lock()
+	defer b.prepMu.Unlock()
+	b.mu.Lock()
+	activeNow := b.sess != nil
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		return false, errEngineClosed()
+	}
+	if activeNow {
+		return b.RestartRequired(), nil
+	}
+	if err := b.proc.stop(); err != nil {
+		log.Printf("torrent: 停止空闲 rqbit 进程以应用配置失败：%v", err)
+	}
+	return b.RestartRequired(), nil
+}
+
+func (b *Backend) RestartRequired() bool {
+	b.mu.Lock()
+	cfg := b.cfg
+	b.mu.Unlock()
+
+	liveCfg, running := b.proc.liveConfig()
+	if !running {
+		return false
+	}
+	return configNeedsSidecarRestart(cfg, liveCfg)
+}
+
+func (b *Backend) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	sess := b.sess
+	b.sess = nil
+	b.mu.Unlock()
+
+	if sess != nil {
+		b.finishSession(sess)
+	}
+	if b.rootCancel != nil {
+		b.rootCancel()
+	}
+
+	b.prepMu.Lock()
+	defer b.prepMu.Unlock()
+
+	err := b.proc.close()
+	b.api.closeIdle()
+
+	if rmErr := os.RemoveAll(b.cacheDir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		log.Printf("torrent: 退出时清理缓存目录失败：%v", rmErr)
+	}
+	return err
+}
+
+func (b *Backend) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+func (b *Backend) snapshotConfig() torrentstream.Config {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cfg := b.cfg
+	cfg.Trackers = append([]string(nil), b.cfg.Trackers...)
+	return cfg
+}
+
+func appendTrackersToMagnet(cleanMagnet string, extra []string) string {
+	if len(extra) == 0 {
+		return cleanMagnet
+	}
+	u, err := url.Parse(cleanMagnet)
+	if err != nil {
+		return cleanMagnet
+	}
+	q := u.Query()
+	seen := make(map[string]struct{})
+	for _, tr := range q["tr"] {
+		seen[tr] = struct{}{}
+	}
+	for _, tr := range extra {
+		if tr == "" {
+			continue
+		}
+		if _, dup := seen[tr]; dup {
+			continue
+		}
+		seen[tr] = struct{}{}
+		q.Add("tr", tr)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func entriesFromDetails(files []torrentFileDetail) []torrentstream.FileEntry {
+	out := make([]torrentstream.FileEntry, 0, len(files))
+	for i, f := range files {
+		out = append(out, torrentstream.FileEntry{
+			Index: i,
+			Path:  f.torrentPath(),
+			Size:  f.Length,
+		})
+	}
+	return out
+}
+
+func entriesFromMetaInfo(info *metainfo.Info) []torrentstream.FileEntry {
+	files := info.UpvertedFiles()
+	out := make([]torrentstream.FileEntry, 0, len(files))
+	rootName := info.BestName()
+	for i, f := range files {
+		p := f.DisplayPath(info)
+		if len(info.Files) > 0 && rootName != "" {
+			p = rootName + "/" + p
+		}
+		out = append(out, torrentstream.FileEntry{
+			Index: i,
+			Path:  p,
+			Size:  f.Length,
+		})
+	}
+	return out
+}
+
+func errPrivateTorrent() error {
+	return errs.New(errs.CategoryInput, "torrentstream.private",
+		"这是私有站（PT）的种子，nagare 不支持边下边播",
+		"私有站种子只该经该站自己的 tracker 交换、并按它的分享率规则做种，nagare 两样都做不到，继续下载可能导致账号被封；请改用该站推荐的客户端")
+}
+
+func errRequestCanceled(cause error) error {
+	return errs.Wrap(errs.CategoryTorrent, "torrentstream.prepare",
+		"播放准备已取消", "重新点一次播放", cause)
+}
+
+func errSessionStopped() error {
+	return errs.New(errs.CategoryTorrent, "torrentstream.prepare",
+		"播放已停止", "重新点一次播放")
+}
+
+func errEngineClosed() error {
+	return errs.New(errs.CategoryInternal, "torrentstream",
+		"磁力引擎已关闭", "重启 nagare 后重试")
+}
