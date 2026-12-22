@@ -14,7 +14,7 @@ import type {
   LibraryData, LibraryDropGroup, LibraryDrops, LibraryFolder, LibraryGroup, LibraryIdentify, LibraryItem, MpvInfo,
   PlaybackFailure, PlayData, PlayerConfigResult, PlayerStatus, PlayingStatus, PluginSource, PosterTones, RulesInfo, ScanStats,
   ScheduleData, SeasonalData, SelfUpdateInfo, SettingsData, SourceInfo, SourcePluginConfigView, SourcePluginManifest,
-  SourcePluginStatus, SourcePluginView, SourcesData, SummaryMediaData, SyncFailure, TopData, TopYearsData, TorrentConfigData, TorrentFile,
+  SourcePluginStatus, SourcePluginView, SourcesData, SummaryMediaData, SyncFailure, TopData, TopYearsData, TorrentConfigData, TorrentDiagnostics, TorrentFile,
   TorrentPlayData, TorrentSettings, TorrentStatus, UpdateView,
   animegoLogin, rescanLibrary,
 } from '../lib/endpoints'
@@ -98,10 +98,14 @@ export const mpvInfo = exact<MpvInfo>()(obj(
     hint: str, install: obj({ command: str, url: str, note: str }),
   },
 ))
+const torrentDiagnostics = exact<TorrentDiagnostics>()(obj({
+  ipv6Available: bool, proxyDetected: bool, proxyBypassHint: str,
+}))
 const torrentSettings = exact<TorrentSettings>()(obj({
   enabled: bool, seeding: bool, trackers: arr(str), useDefaultTrackers: bool, defaultTrackers: arr(str),
+  autoUpdateTrackers: bool, peerFilterRuleUrl: str,
   portForwarding: bool, listenPort: int, cacheDir: str, cacheBytes: int, downloadDir: str, downloadDirIsDefault: bool,
-  restartRequired: bool,
+  restartRequired: bool, engine: lit('rqbit', 'anacrolix', ''), engineFallbackReason: str, diagnostics: torrentDiagnostics,
 }))
 export const torrentConfigData: Schema<TorrentConfigData> = torrentSettings
 const coverCacheInfo = exact<CoverCacheInfo>()(obj({ bytes: int, count: int, maxBytes: int }))

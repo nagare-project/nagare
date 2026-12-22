@@ -14,6 +14,12 @@ import './cards.css'
 /** 端口校验失败的文案（0 = 交给系统随机分配） */
 export const PORT_HINT = '监听端口必须是 0–65535 的整数（0 表示由系统随机分配）'
 
+/** Peer 过滤规则地址校验失败的文案 */
+export const PEER_FILTER_URL_HINT =
+  'Peer 过滤规则地址必须留空或填写有效的 https:// 网址（不超过 2048 个字符）'
+
+const MAX_PEER_FILTER_URL_LEN = 2048
+
 /** 引擎起不来时的提示：降级运行可以，但不能只是按钮点了没反应 */
 export const ENGINE_DOWN_HINT =
   '磁力引擎启动失败，边下边播不可用。请查看日志（「关于 tomoru」里有日志路径），确认缓存目录可写、监听端口没被占用。'
@@ -48,6 +54,8 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
   const [listenPort, setListenPort] = useState(String(torrent.listenPort))
   const [trackersText, setTrackersText] = useState(torrent.trackers.join('\n'))
   const [useDefaultTrackers, setUseDefaultTrackers] = useState(torrent.useDefaultTrackers)
+  const [autoUpdateTrackers, setAutoUpdateTrackers] = useState(torrent.autoUpdateTrackers)
+  const [peerFilterRuleUrl, setPeerFilterRuleUrl] = useState(torrent.peerFilterRuleUrl)
   // 留空 = 用默认目录（后端给的 downloadDir 就是默认目录本身，用来当占位提示）
   const [downloadDir, setDownloadDir] = useState(customDownloadDir(torrent))
   // 设置载荷里就带着：改过端口还没重启时，刷新页面后提示照样在
@@ -129,6 +137,8 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
     portForwarding !== saved.portForwarding ||
     listenPort.trim() !== String(saved.listenPort) ||
     useDefaultTrackers !== saved.useDefaultTrackers ||
+    autoUpdateTrackers !== saved.autoUpdateTrackers ||
+    peerFilterRuleUrl.trim() !== saved.peerFilterRuleUrl ||
     trackers.join('\n') !== saved.trackers.join('\n') ||
     downloadDir.trim() !== customDownloadDir(saved)
 
@@ -140,11 +150,25 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
       setState({ phase: 'error', message: PORT_HINT })
       return
     }
+    const ruleUrl = validatePeerFilterRuleUrl(peerFilterRuleUrl)
+    if (ruleUrl === null) {
+      setState({ phase: 'error', message: PEER_FILTER_URL_HINT })
+      return
+    }
     setBrowsingDir(false)
     setState({ phase: 'busy', action: 'save' })
     void (async () => {
       try {
-        const next = await updateTorrentConfig({ seeding, portForwarding, listenPort: port, trackers, useDefaultTrackers, downloadDir: downloadDir.trim() })
+        const next = await updateTorrentConfig({
+          seeding,
+          portForwarding,
+          listenPort: port,
+          trackers,
+          useDefaultTrackers,
+          autoUpdateTrackers,
+          peerFilterRuleUrl: ruleUrl,
+          downloadDir: downloadDir.trim(),
+        })
         // 以后端返回值为准回填：后端可能规范化端口 / 去重 tracker
         setSaved(next)
         setSeeding(next.seeding)
@@ -152,6 +176,8 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
         setListenPort(String(next.listenPort))
         setTrackersText(next.trackers.join('\n'))
         setUseDefaultTrackers(next.useDefaultTrackers)
+        setAutoUpdateTrackers(next.autoUpdateTrackers)
+        setPeerFilterRuleUrl(next.peerFilterRuleUrl)
         setDownloadDir(customDownloadDir(next))
         setRestartRequired(next.restartRequired)
         setState({ phase: 'ok', text: '已保存' })
@@ -192,7 +218,29 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
         </p>
       )}
 
-      <form className="torrent-form" onSubmit={handleSave}>
+      <p className="info-panel-note">
+        {torrent.engine !== '' && (
+          <>
+            当前磁力引擎：<span style={mono}>{torrent.engine}</span>
+            {' · '}
+          </>
+        )}
+        IPv6：{torrent.diagnostics.ipv6Available ? '可用' : '不可用（仅 IPv4）'}
+      </p>
+
+      {torrent.engineFallbackReason !== '' && (
+        <p className="alert-warn" role="note">
+          磁力引擎已回退到 {torrent.engine || 'anacrolix'}：{torrent.engineFallbackReason}
+        </p>
+      )}
+
+      {torrent.diagnostics.proxyDetected && torrent.diagnostics.proxyBypassHint !== '' && (
+        <p className="alert-warn" role="note">
+          {torrent.diagnostics.proxyBypassHint}
+        </p>
+      )}
+
+      <form className="torrent-form" onSubmit={handleSave} noValidate>
         <label className="toggle-row">
           <span id="torrent-seeding-label" className="toggle-row-label">持续做种</span>
           <span id="torrent-seeding-note" className="toggle-row-note">
@@ -240,6 +288,25 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
           </ul>
         )}
 
+        <label className="toggle-row">
+          <span id="torrent-auto-update-trackers-label" className="toggle-row-label">自动更新公共 tracker</span>
+          <span id="torrent-auto-update-trackers-note" className="toggle-row-note">
+            定期获取最新可用的公共 tracker 列表，加速冷门或老旧种子找分享者。默认开启。
+          </span>
+          <button
+            type="button"
+            role="switch"
+            className="switch"
+            aria-checked={autoUpdateTrackers}
+            aria-labelledby="torrent-auto-update-trackers-label"
+            aria-describedby="torrent-auto-update-trackers-note"
+            disabled={engineDown}
+            {...inFlight(busy, () => setAutoUpdateTrackers(!autoUpdateTrackers))}
+          >
+            <span className="switch-knob" aria-hidden="true" />
+          </button>
+        </label>
+
         <div className="field">
           <label htmlFor="torrent-trackers" className="field-label">
             追加 tracker
@@ -247,6 +314,29 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
           <textarea id="torrent-trackers" className="input torrent-trackers" rows={4} value={trackersText} onChange={(event) => setTrackersText(event.target.value)} spellCheck={false} autoComplete="off" disabled={engineDown} readOnly={busy} aria-describedby="torrent-trackers-note" style={mono} />
           <p id="torrent-trackers-note" className="field-note">
             一行一个，在内置组之外追加；两者都关/留空即只用 DHT / PEX 找分享者。填的地址只会补给公开种子（给私有站种子补公共 tracker 会导致封号）。
+          </p>
+        </div>
+
+        <div className="field">
+          <label htmlFor="torrent-peer-filter-rule-url" className="field-label">
+            Peer 过滤规则地址
+          </label>
+          <input
+            id="torrent-peer-filter-rule-url"
+            className="input"
+            type="url"
+            value={peerFilterRuleUrl}
+            placeholder="https://example.com/peer-filter.txt"
+            onChange={(event) => setPeerFilterRuleUrl(event.target.value)}
+            spellCheck={false}
+            autoComplete="off"
+            disabled={engineDown}
+            readOnly={busy}
+            aria-describedby="torrent-peer-filter-rule-url-note"
+            style={mono}
+          />
+          <p id="torrent-peer-filter-rule-url-note" className="field-note">
+            可选，填写远程 Peer 过滤规则列表的 https:// 地址；留空仅使用内置规则。
           </p>
         </div>
 
@@ -341,6 +431,21 @@ function parsePort(raw: string): number | null {
   if (!/^\d+$/.test(trimmed)) return null
   const value = Number(trimmed)
   return value <= 65535 ? value : null
+}
+
+/** 合法 Peer 过滤规则地址 → 清洗后的字符串（空串或 https:// 网址）；否则返回 null */
+function validatePeerFilterRuleUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  if (trimmed.length > MAX_PEER_FILTER_URL_LEN) return null
+  if (!/^https:\/\/[^/?#\s]/i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' || parsed.hostname === '') return null
+    return trimmed
+  } catch {
+    return null
+  }
 }
 
 function actionView(state: ActionState): { tone: 'dim' | 'ok' | 'err'; text: string } | null {

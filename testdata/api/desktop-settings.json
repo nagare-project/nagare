@@ -27,6 +27,7 @@
       "anime4k": "off"
     },
     "torrent": {
+      "autoUpdateTrackers": true,
       "cacheBytes": 52428800,
       "cacheDir": "/home/viewer/.config/nagare/cache/torrent",
       "defaultTrackers": [
@@ -47,10 +48,18 @@
         "http://tracker.renfei.net:8080/announce",
         "https://tracker.7471.top:443/announce"
       ],
+      "diagnostics": {
+        "ipv6Available": true,
+        "proxyDetected": false,
+        "proxyBypassHint": ""
+      },
       "downloadDir": "/home/viewer/Downloads/nagare",
       "downloadDirIsDefault": true,
       "enabled": true,
+      "engine": "anacrolix",
+      "engineFallbackReason": "",
       "listenPort": 47850,
+      "peerFilterRuleUrl": "",
       "portForwarding": true,
       "restartRequired": false,
       "seeding": false,

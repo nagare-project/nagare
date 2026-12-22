@@ -27,12 +27,18 @@ const SETTINGS = {
     trackers: [],
     useDefaultTrackers: true,
     defaultTrackers: [],
+    autoUpdateTrackers: true,
+    peerFilterRuleUrl: '',
     portForwarding: true,
     listenPort: 6881,
     cacheDir: '/cache',
     cacheBytes: 0,
     downloadDir: '/downloads',
     downloadDirIsDefault: true,
+    restartRequired: false,
+    engine: 'anacrolix',
+    engineFallbackReason: '',
+    diagnostics: { ipv6Available: true, proxyDetected: false, proxyBypassHint: '' },
   },
 }
 

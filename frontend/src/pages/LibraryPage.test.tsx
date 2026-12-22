@@ -72,6 +72,8 @@ const SETTINGS: SettingsData = {
     trackers: [],
     useDefaultTrackers: true,
     defaultTrackers: [],
+    autoUpdateTrackers: true,
+    peerFilterRuleUrl: '',
     portForwarding: true,
     listenPort: 6881,
     cacheDir: '/Users/you/Library/Application Support/nagare/cache/torrent',
@@ -79,6 +81,9 @@ const SETTINGS: SettingsData = {
     downloadDir: '/Users/you/Downloads/nagare',
     downloadDirIsDefault: true,
     restartRequired: false,
+    engine: 'anacrolix',
+    engineFallbackReason: '',
+    diagnostics: { ipv6Available: true, proxyDetected: false, proxyBypassHint: '' },
   },
 }
 

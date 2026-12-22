@@ -104,8 +104,16 @@ func newEnvNoTorrent(t *testing.T) *testEnv {
 	return newEnvWith(t, false)
 }
 
+func stubDiagnostics(t testing.TB, d TorrentDiagnostics) {
+	t.Helper()
+	prev := defaultDiagnostics
+	defaultDiagnostics = func() TorrentDiagnostics { return d }
+	t.Cleanup(func() { defaultDiagnostics = prev })
+}
+
 func newEnvWith(t *testing.T, withTorrent bool) *testEnv {
 	t.Helper()
+	stubDiagnostics(t, TorrentDiagnostics{IPv6Available: true})
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
 	require.NoError(t, err)
 	env := &testEnv{store: st, player: &fakePlayer{}}

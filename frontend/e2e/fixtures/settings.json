@@ -16,12 +16,21 @@
     "trackers": [],
     "useDefaultTrackers": true,
     "defaultTrackers": ["udp://tracker.example.invalid:6969/announce"],
+    "autoUpdateTrackers": true,
+    "peerFilterRuleUrl": "",
     "portForwarding": true,
     "listenPort": 6881,
     "cacheDir": "/Users/you/Library/Application Support/nagare/cache/torrent",
     "cacheBytes": 0,
     "downloadDir": "/Users/you/Downloads/nagare",
     "downloadDirIsDefault": true,
-    "restartRequired": false
+    "restartRequired": false,
+    "engine": "anacrolix",
+    "engineFallbackReason": "",
+    "diagnostics": {
+      "ipv6Available": true,
+      "proxyDetected": false,
+      "proxyBypassHint": ""
+    }
   }
 }

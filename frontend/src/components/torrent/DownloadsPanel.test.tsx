@@ -58,6 +58,8 @@ const SETTINGS_STUB: SettingsData = {
     trackers: ['udp://custom.invalid:80'],
     useDefaultTrackers: true,
     defaultTrackers: ['udp://default.invalid:80'],
+    autoUpdateTrackers: true,
+    peerFilterRuleUrl: '',
     portForwarding: true,
     listenPort: 6881,
     cacheDir: '/cache',
@@ -65,6 +67,9 @@ const SETTINGS_STUB: SettingsData = {
     downloadDir: '/Users/you/Downloads/nagare',
     downloadDirIsDefault: true,
     restartRequired: false,
+    engine: 'anacrolix',
+    engineFallbackReason: '',
+    diagnostics: { ipv6Available: true, proxyDetected: false, proxyBypassHint: '' },
   },
 }
 
