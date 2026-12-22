@@ -17,8 +17,8 @@ import (
 	"time"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
-	"github.com/nagare-project/nagare/internal/netproxy"
 	"github.com/nagare-project/nagare/internal/minisign"
+	"github.com/nagare-project/nagare/internal/netproxy"
 )
 
 const (
