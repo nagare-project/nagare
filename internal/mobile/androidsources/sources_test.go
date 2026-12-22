@@ -169,6 +169,23 @@ func TestAndroidSourcesIntegrationWithMobileCore(t *testing.T) {
 		t.Fatalf("torrent status phase = %q, want idle", torStatus.Phase)
 	}
 
+	// 5b. GET /api/mobile/torrent/activity returns idle activity; POST /api/mobile/torrent/pause succeeds.
+	status, actEnv := callAPI(t, ep, http.MethodGet, "/api/mobile/torrent/activity", nil)
+	if status != http.StatusOK || !actEnv.Success {
+		t.Fatalf("GET /api/mobile/torrent/activity failed: status=%d error=%q", status, actEnv.Error)
+	}
+	var act mobileTorrentActivity
+	if err := json.Unmarshal(actEnv.Data, &act); err != nil {
+		t.Fatalf("decode /api/mobile/torrent/activity: %v", err)
+	}
+	if act.StreamingActive || act.DownloadingActive || act.DownloadCount != 0 {
+		t.Fatalf("expected idle torrent activity, got %+v", act)
+	}
+	status, pauseEnv := callAPI(t, ep, http.MethodPost, "/api/mobile/torrent/pause", map[string]any{})
+	if status != http.StatusOK || !pauseEnv.Success {
+		t.Fatalf("POST /api/mobile/torrent/pause failed: status=%d error=%q", status, pauseEnv.Error)
+	}
+
 	// 6. GET /api/search?q=frieren returns 200.
 	status, searchEnv := callAPI(t, ep, http.MethodGet, "/api/search?q=frieren", nil)
 	if status != http.StatusOK || !searchEnv.Success {
@@ -345,5 +362,67 @@ func TestRefreshStaleBundledExecutableOnUpgrade(t *testing.T) {
 	refreshStaleBundledExecutable(st, bundled)
 	if got := st.SourcePluginConfig().Executable; got != customExec {
 		t.Fatalf("custom executable was overwritten: got %q, want %q", got, customExec)
+	}
+}
+
+func TestManagedDownloadsSuspendAndResume(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	dlDir := filepath.Join(root, "downloads")
+	if err := st.PutDownload(store.Download{
+		ID:     "0123456789abcdef0123456789abcdef01234567",
+		Magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		Title:  "Test Anime",
+		Root:   dlDir,
+		State:  store.DownloadDownloading,
+	}); err != nil {
+		t.Fatalf("PutDownload: %v", err)
+	}
+
+	orig := newTorrentDownloader
+	newTorrentDownloader = func(opts torrentstream.DownloaderOptions) *torrentstream.Downloader {
+		// Force offline/no-network mode? NewDownloader doesn't hit network until Add/Resume,
+		// and Resume only hits network if task is active; we want to verify managedDownloads
+		// state transitions cleanly without external peers.
+		return orig(opts)
+	}
+	t.Cleanup(func() { newTorrentDownloader = orig })
+
+	md := newManagedDownloads(torrentstream.DownloaderOptions{
+		Store: st,
+		Root:  func() string { return dlDir },
+	})
+	t.Cleanup(func() { _ = md.Close() })
+
+	active, count, title := md.ActiveSummary()
+	if !active || count != 1 || title != "Test Anime" {
+		t.Fatalf("initial ActiveSummary = (%v, %d, %q), want (true, 1, %q)", active, count, title, "Test Anime")
+	}
+
+	md.Suspend()
+	active, count, _ = md.ActiveSummary()
+	if active || count != 0 {
+		t.Fatalf("after Suspend ActiveSummary = (%v, %d), want (false, 0)", active, count)
+	}
+	if list := md.List(); len(list) != 1 || list[0].State != store.DownloadDownloading {
+		t.Fatalf("List while suspended = %+v, want 1 preserved downloading item", list)
+	}
+
+	md.Resume()
+	active, count, _ = md.ActiveSummary()
+	if !active || count != 1 {
+		t.Fatalf("after Resume ActiveSummary = (%v, %d), want (true, 1)", active, count)
+	}
+
+	md.Suspend()
+	removed, err := md.Remove("0123456789abcdef0123456789abcdef01234567")
+	if err != nil || !removed {
+		t.Fatalf("Remove while suspended = (%v, %v), want (true, nil)", removed, err)
+	}
+	if list := md.List(); len(list) != 0 {
+		t.Fatalf("List after Remove = %+v, want empty", list)
 	}
 }
