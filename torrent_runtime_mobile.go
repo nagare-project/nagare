@@ -10,7 +10,7 @@ import (
 // newTorrentEngine initializes the mobile torrent runtime using the built-in Go engine.
 func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, _ string, _ string, base *streamBaseHolder) (torrentstream.Runtime, error) {
 	c := st.TorrentConfig()
-	return torrentstream.New(torrentstream.Options{
+	eng, err := torrentstream.New(torrentstream.Options{
 		CacheDir:    cacheDir,
 		DHTCacheDir: dhtCacheDir,
 		Version:     version,
@@ -24,4 +24,8 @@ func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, _ string, _ string
 			ListenPort:         c.ListenPort,
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	return eng, nil
 }

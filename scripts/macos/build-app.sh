@@ -152,10 +152,18 @@ if [ -d "$plugin_src" ]; then
   done
 fi
 
+rqbit_lock="$root/scripts/release/rqbit.lock"
+rqbit_version=""
+if [ -f "$rqbit_lock" ]; then
+  rqbit_version=$(grep -E '^version=' "$rqbit_lock" | head -1 | cut -d= -f2- | tr -d '[:space:]' || true)
+fi
 rqbit_bin="$root/dist/rqbit/MacOS_universal/rqbit"
 if [ -f "$rqbit_bin" ]; then
   cp "$rqbit_bin" "$app/Contents/MacOS/rqbit"
   chmod 755 "$app/Contents/MacOS/rqbit"
+elif [ -n "$rqbit_version" ] && [ "${NAGARE_ALLOW_MISSING_RQBIT:-0}" != "1" ]; then
+  echo "rqbit.lock 已钉版本（${rqbit_version}），但缺少 ${rqbit_bin}；先跑 scripts/release/fetch-rqbit.sh darwin <arch>" >&2
+  exit 1
 fi
 
 # 签名由里到外：每个 dylib、每个嵌套的可执行文件先各自 ad-hoc 签名，最后签 app（连同主程序）。

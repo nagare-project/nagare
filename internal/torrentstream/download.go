@@ -358,6 +358,24 @@ func (d *Downloader) List() []DownloadView {
 	return out
 }
 
+// RemoveStoredDownload removes a download record from st and cleans up any
+// incomplete staging data when no active Downloader task is running.
+func RemoveStoredDownload(st DownloadStore, id string) (bool, error) {
+	if st == nil {
+		return false, nil
+	}
+	id = strings.ToLower(strings.TrimSpace(id))
+	rec, ok := st.Download(id)
+	if !ok {
+		return false, nil
+	}
+	if rec.State != store.DownloadDone && rec.Root != "" {
+		_ = os.RemoveAll(stagingDir(rec.Root, id))
+		dropIncompleteParentDir(rec.Root)
+	}
+	return st.DeleteDownload(id)
+}
+
 // Remove 删掉一条任务：没下完的停下并删掉暂存数据；下完的只删记录，文件留在媒体库里。
 func (d *Downloader) Remove(id string) (bool, error) {
 	id = strings.ToLower(strings.TrimSpace(id))
@@ -404,7 +422,7 @@ func (d *Downloader) Close() error {
 		client.Close()
 	}
 	if d.peerFilter != nil {
-		d.peerFilter.Wait()
+		d.peerFilter.Close()
 	}
 	if d.trackerSync != nil {
 		d.trackerSync.Wait()
@@ -947,6 +965,10 @@ func (h *downloadLogHandler) WithGroup(name string) slog.Handler {
 
 // dropIncompleteParent 在 .nagare-incomplete 空了以后把它删掉，下载目录里不留空的隐藏目录。
 func (d *Downloader) dropIncompleteParent(root string) {
+	dropIncompleteParentDir(root)
+}
+
+func dropIncompleteParentDir(root string) {
 	if root == "" {
 		return
 	}

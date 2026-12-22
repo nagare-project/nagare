@@ -216,6 +216,9 @@ describe('TorrentCard · 受控行为', () => {
     ['javascript:alert(1)'],
     ['https://'],
     ['https:///missing-host'],
+    ['https://user:pass@example.com/peers.txt'],
+    ['https://user@example.com/peers.txt'],
+    ['https://@example.com/peers.txt'],
     ['not-a-url'],
     [`https://example.com/${'a'.repeat(2040)}`],
   ])('非法 Peer 过滤规则地址 %j 不发请求，给出中文说明', async (rawUrl) => {

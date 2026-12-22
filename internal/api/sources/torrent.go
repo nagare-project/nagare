@@ -10,7 +10,6 @@ package sources
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -146,8 +145,6 @@ func (h *Handler) torrentCacheClear(w http.ResponseWriter, _ *http.Request) {
 	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"cacheBytes": h.deps.Torrent.CacheBytes()})
 }
 
-const maxPeerFilterRuleURLLen = 2048
-
 type backendInfoProvider interface {
 	BackendInfo() torrentstream.BackendInfo
 }
@@ -247,21 +244,11 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func validatePeerFilterRuleURL(raw string) (string, string) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", ""
+	clean, err := torrentstream.ValidatePeerFilterRuleURL(raw)
+	if err != nil {
+		return "", "Peer 过滤规则地址必须是有效的公网 https:// 网址（不能超过 2048 个字符，且不能包含换行、账号信息或本机/内网地址）"
 	}
-	if len(trimmed) > maxPeerFilterRuleURLLen {
-		return "", "Peer 过滤规则地址过长（最多 2048 个字符）"
-	}
-	if strings.ContainsAny(trimmed, "\r\n") {
-		return "", "Peer 过滤规则地址不能包含换行符"
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Hostname() == "" {
-		return "", "Peer 过滤规则地址必须是有效的 https:// 网址"
-	}
-	return trimmed, ""
+	return clean, ""
 }
 
 // engineConfig 把持久化配置翻成引擎配置。两个类型故意不共用：store 管落盘形状，

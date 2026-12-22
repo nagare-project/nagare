@@ -612,6 +612,58 @@ func TestPeerFilterSetRuleURLMidFetchRefetchesNewURL(t *testing.T) {
 	pf.Wait()
 }
 
+func TestPeerFilterConcurrentSetRuleURLAndCloseNoRace(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("peerid:-ZZ01\n"))
+	}))
+	defer srv.Close()
+
+	clean, err := ValidatePeerFilterRuleURL("  https://example.com/rules.txt  ")
+	require.NoError(t, err)
+	assert.Equal(t, "https://example.com/rules.txt", clean)
+	cleanEmpty, err := ValidatePeerFilterRuleURL("   ")
+	require.NoError(t, err)
+	assert.Empty(t, cleanEmpty)
+
+	for iter := 0; iter < 20; iter++ {
+		pf := NewPeerFilter(context.Background(), nil, t.TempDir())
+		pf.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = "https"
+				cloned.URL.Host = strings.TrimPrefix(srv.URL, "https://")
+				return srv.Client().Transport.RoundTrip(cloned)
+			}),
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				for step := 0; step < 5; step++ {
+					target := fmt.Sprintf("https://rules.example.com/list-%d-%d.txt", idx, step)
+					if step%3 == 0 {
+						target = ""
+					}
+					_ = pf.SetRuleURL(target)
+				}
+			}(g)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			pf.Close()
+		}()
+		close(start)
+		wg.Wait()
+		pf.Close()
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

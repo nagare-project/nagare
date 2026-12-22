@@ -263,6 +263,7 @@ type cachedFilterRules struct {
 // asynchronously via a bounded worker to avoid holding Client locks.
 type PeerFilter struct {
 	ctx       context.Context
+	cancel    context.CancelFunc
 	blocklist *TTLIPBlocklist
 	cacheDir  string
 	now       func() time.Time
@@ -274,6 +275,7 @@ type PeerFilter struct {
 	closeWorker sync.WaitGroup
 
 	mu       sync.RWMutex
+	closed   bool
 	ruleURL  string
 	fetching bool
 	remote   compiledFilterRules
@@ -287,8 +289,10 @@ func NewPeerFilter(ctx context.Context, blocklist *TTLIPBlocklist, cacheDir stri
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	childCtx, cancel := context.WithCancel(ctx)
 	f := &PeerFilter{
-		ctx:       ctx,
+		ctx:       childCtx,
+		cancel:    cancel,
 		blocklist: blocklist,
 		cacheDir:  strings.TrimSpace(cacheDir),
 		now:       time.Now,
@@ -318,9 +322,24 @@ func (f *PeerFilter) runCloseWorker() {
 	}
 }
 
+// Close marks the filter closed, cancels any background worker and rule fetch,
+// and waits for them to exit. Safe to call concurrently with SetRuleURL.
+func (f *PeerFilter) Close() {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	if f.cancel != nil {
+		f.cancel()
+	}
+	f.Wait()
+}
+
 // Wait blocks until the bounded close worker and any background rule fetches exit
-// after ctx cancellation.
+// after ctx cancellation or Close.
 func (f *PeerFilter) Wait() {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
 	f.closeWorker.Wait()
 	f.fetchWg.Wait()
 }
@@ -450,26 +469,41 @@ func (f *PeerFilter) matchPeer(peerID []byte, clientName string) (string, bool) 
 // rebuilding the torrent client. Invalid URLs are rejected and clear active
 // remote rules.
 func (f *PeerFilter) SetRuleURL(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	clean, err := ValidatePeerFilterRuleURL(raw)
+	if err != nil {
 		f.mu.Lock()
-		f.ruleURL = ""
-		f.remote = compiledFilterRules{}
-		f.mu.Unlock()
-		return nil
-	}
-	if err := validatePeerFilterURL(trimmed); err != nil {
-		f.mu.Lock()
-		f.ruleURL = ""
-		f.remote = compiledFilterRules{}
+		if !f.closed {
+			f.ruleURL = ""
+			f.remote = compiledFilterRules{}
+		}
 		f.mu.Unlock()
 		return err
 	}
+	if clean == "" {
+		f.mu.Lock()
+		if !f.closed {
+			f.ruleURL = ""
+			f.remote = compiledFilterRules{}
+		}
+		f.mu.Unlock()
+		return nil
+	}
 
-	cached, fresh := f.loadCachedRules(trimmed)
+	f.mu.RLock()
+	alreadyClosed := f.closed
+	f.mu.RUnlock()
+	if alreadyClosed {
+		return nil
+	}
+
+	cached, fresh := f.loadCachedRules(clean)
 
 	f.mu.Lock()
-	f.ruleURL = trimmed
+	if f.closed {
+		f.mu.Unlock()
+		return nil
+	}
+	f.ruleURL = clean
 	if len(cached.prefixes) > 0 || len(cached.regexes) > 0 {
 		f.remote = cached
 	} else {
@@ -483,7 +517,7 @@ func (f *PeerFilter) SetRuleURL(raw string) error {
 	f.mu.Unlock()
 
 	if shouldFetch {
-		go f.fetchAsync(trimmed)
+		go f.fetchAsync(clean)
 	}
 	return nil
 }
@@ -735,9 +769,25 @@ func (f *PeerFilter) saveCachedRules(targetURL string, lines []string) error {
 	return writeFileAtomic(f.cacheDir, path, data, dhtFilePerm)
 }
 
+// ValidatePeerFilterRuleURL trims raw and validates it as a public HTTPS
+// remote peer filter rule URL. Empty input returns ("", nil).
+func ValidatePeerFilterRuleURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if err := validatePeerFilterURL(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
 func validatePeerFilterURL(rawURL string) error {
 	if len(rawURL) > maxFilterURLLen {
 		return fmt.Errorf("peer filter URL exceeds %d characters", maxFilterURLLen)
+	}
+	if strings.ContainsAny(rawURL, "\r\n") {
+		return errors.New("peer filter URL cannot contain newlines")
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {

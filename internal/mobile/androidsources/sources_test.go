@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/nagare-project/nagare/internal/httpserver"
@@ -424,5 +425,70 @@ func TestManagedDownloadsSuspendAndResume(t *testing.T) {
 	}
 	if list := md.List(); len(list) != 0 {
 		t.Fatalf("List after Remove = %+v, want empty", list)
+	}
+}
+
+func TestManagedDownloadsConcurrentLifecycleNoRace(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	dlDir := filepath.Join(root, "downloads")
+	const id1 = "0123456789abcdef0123456789abcdef01234567"
+	const id2 = "fedcba9876543210fedcba9876543210fedcba98"
+	for _, id := range []string{id1, id2} {
+		if err := st.PutDownload(store.Download{
+			ID:     id,
+			Magnet: "magnet:?xt=urn:btih:" + id,
+			Title:  "Concurrent Test " + id[:6],
+			Root:   dlDir,
+			State:  store.DownloadDownloading,
+		}); err != nil {
+			t.Fatalf("PutDownload(%s): %v", id, err)
+		}
+	}
+
+	md := newManagedDownloads(torrentstream.DownloaderOptions{
+		Store:    st,
+		Root:     func() string { return dlDir },
+		CacheDir: filepath.Join(root, "cache"),
+	})
+	t.Cleanup(func() { _ = md.Close() })
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 6; i++ {
+				switch (worker + i) % 4 {
+				case 0:
+					md.Suspend()
+				case 1:
+					md.Resume()
+				case 2:
+					_, _, _ = md.ActiveSummary()
+					_ = md.List()
+				case 3:
+					if i == 5 {
+						_, _ = md.Remove(id2)
+					} else {
+						_, _ = md.Remove("nonexistent")
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+
+	if err := md.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if active, count, _ := md.ActiveSummary(); active || count != 0 {
+		t.Fatalf("after Close ActiveSummary = (%v, %d), want (false, 0)", active, count)
 	}
 }

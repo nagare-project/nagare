@@ -439,9 +439,12 @@ function validatePeerFilterRuleUrl(raw: string): string | null {
   if (trimmed === '') return ''
   if (trimmed.length > MAX_PEER_FILTER_URL_LEN) return null
   if (!/^https:\/\/[^/?#\s]/i.test(trimmed)) return null
+  const authority = trimmed.slice('https://'.length).split(/[/?#]/, 1)[0]
+  if (authority.includes('@')) return null
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'https:' || parsed.hostname === '') return null
+    if (parsed.username !== '' || parsed.password !== '') return null
     return trimmed
   } catch {
     return null

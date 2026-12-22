@@ -1,8 +1,12 @@
 package com.nagare.app.core
 
+import android.app.Notification
+import android.content.ContextWrapper
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -369,6 +373,176 @@ class TorrentForegroundServiceCoordinatorTest {
     }
 
     @Test
+    fun staleActivitySnapshotFetchedBeforeNotificationStopActionIsDiscarded() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bridge = FakeCoreBridge()
+        val activityClient = FakeTorrentActivityClient()
+        val serviceController = FakeTorrentServiceController()
+
+        val manager = NagareCoreManager(
+            bridge = bridge,
+            ioDispatcher = dispatcher,
+            activityClient = activityClient,
+            serviceControllerOverride = serviceController,
+            activityPollIntervalMs = 0L,
+        )
+
+        manager.startBlocking(CoreStartConfig(dataDir = "/tmp/d", cacheDir = "/tmp/c"))
+        activityClient.nextSnapshot = TorrentActivitySnapshot(
+            streamingActive = true,
+            activeTitle = "Initial Stream",
+        )
+        manager.pollActivityOnce()
+        manager.suspendBlocking()
+        assertEquals(1, serviceController.startedModes.size)
+        assertTrue(manager.torrentCoordinatorState.value.pendingSuspend)
+
+        // Start a poll that stalls in fetchActivity() before ACTION_STOP fires.
+        val deferredFetch = CompletableDeferred<TorrentActivitySnapshot?>()
+        activityClient.pendingFetch = deferredFetch
+        val pollJob = launch { manager.pollActivityOnce() }
+        runCurrent()
+
+        // User taps Stop on the notification while fetchActivity() is still in flight.
+        manager.onForegroundServiceStopAction()
+        runCurrent()
+        assertEquals(1, serviceController.stopCalls.get())
+        assertEquals(1, bridge.suspendCalls.get())
+        assertFalse(manager.torrentCoordinatorState.value.serviceRunning)
+        assertFalse(manager.torrentCoordinatorState.value.pendingSuspend)
+
+        // Pre-stop snapshot arrives late: must be discarded and NOT restart FGS or re-arm pendingSuspend.
+        deferredFetch.complete(
+            TorrentActivitySnapshot(
+                streamingActive = true,
+                activeTitle = "Stale Stream",
+            ),
+        )
+        pollJob.join()
+        runCurrent()
+
+        assertEquals(1, serviceController.startedModes.size)
+        assertEquals(0, serviceController.updatedModes.size)
+        assertFalse(manager.torrentCoordinatorState.value.serviceRunning)
+        assertFalse(manager.torrentCoordinatorState.value.pendingSuspend)
+        assertTrue(manager.torrentCoordinatorState.value.coreSuspended)
+
+        manager.stopBlocking()
+    }
+
+    @Test
+    fun staleActivitySnapshotFetchedBeforeTimeoutIsDiscarded() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bridge = FakeCoreBridge()
+        val activityClient = FakeTorrentActivityClient()
+        val serviceController = FakeTorrentServiceController()
+
+        val manager = NagareCoreManager(
+            bridge = bridge,
+            ioDispatcher = dispatcher,
+            activityClient = activityClient,
+            serviceControllerOverride = serviceController,
+            activityPollIntervalMs = 0L,
+        )
+
+        manager.startBlocking(CoreStartConfig(dataDir = "/tmp/d", cacheDir = "/tmp/c"))
+        activityClient.nextSnapshot = TorrentActivitySnapshot(
+            downloadingActive = true,
+            activeTitle = "Batch DL",
+            downloadCount = 1,
+        )
+        manager.pollActivityOnce()
+        manager.suspendBlocking()
+        assertEquals(1, serviceController.startedModes.size)
+
+        // Stall fetchActivity inside suspendBlocking() before onTimeout fires.
+        val deferredFetch = CompletableDeferred<TorrentActivitySnapshot?>()
+        activityClient.pendingFetch = deferredFetch
+        val suspendJob = launch { manager.suspendBlocking() }
+        runCurrent()
+
+        manager.onForegroundServiceTimeout(startId = 7, fgsType = 1)
+        runCurrent()
+        assertEquals(1, serviceController.stopCalls.get())
+        assertEquals(1, bridge.suspendCalls.get())
+
+        deferredFetch.complete(
+            TorrentActivitySnapshot(
+                downloadingActive = true,
+                activeTitle = "Stale Batch DL",
+                downloadCount = 1,
+            ),
+        )
+        suspendJob.join()
+        runCurrent()
+
+        assertEquals(1, serviceController.startedModes.size)
+        assertFalse(manager.torrentCoordinatorState.value.serviceRunning)
+        assertFalse(manager.torrentCoordinatorState.value.pendingSuspend)
+        assertTrue(manager.torrentCoordinatorState.value.coreSuspended)
+
+        manager.stopBlocking()
+    }
+
+    @Test
+    fun updateNotificationIgnoredWhenForegroundServiceNotActive() {
+        try {
+            TorrentForegroundService.isForegroundActive.set(false)
+            val ignored = TorrentForegroundService.updateNotification(
+                context = ContextWrapper(null),
+                mode = TorrentForegroundMode.MEDIA_PLAYBACK,
+                activity = TorrentActivitySnapshot(streamingActive = true, activeTitle = "Ignored"),
+                notificationBuilder = { _, _, _ -> error("must not build notification when inactive") },
+                notifyAction = { _, _, _ -> error("must not notify when inactive") },
+            )
+            assertFalse(ignored)
+
+            TorrentForegroundService.isForegroundActive.set(true)
+            val notifiedIds = mutableListOf<Int>()
+            val updated = TorrentForegroundService.updateNotification(
+                context = ContextWrapper(null),
+                mode = TorrentForegroundMode.MEDIA_PLAYBACK,
+                activity = TorrentActivitySnapshot(streamingActive = true, activeTitle = "Active"),
+                notificationBuilder = { _, _, _ -> Notification() },
+                notifyAction = { _, id, _ -> notifiedIds.add(id) },
+            )
+            assertTrue(updated)
+            assertEquals(listOf(TorrentForegroundService.NOTIFICATION_ID), notifiedIds)
+        } finally {
+            TorrentForegroundService.isForegroundActive.set(false)
+        }
+    }
+
+    @Test
+    fun controllerStopClearsForegroundActiveAndCancelsNotification() {
+        try {
+            TorrentForegroundService.isForegroundActive.set(true)
+            val cancelledIds = mutableListOf<Int>()
+            val controller = AndroidTorrentServiceController(
+                appContext = ContextWrapper(null),
+                stopServiceAction = { throw RuntimeException("simulated stopService failure") },
+                cancelNotificationAction = { _, id -> cancelledIds.add(id) },
+            )
+
+            controller.stop()
+
+            assertFalse(TorrentForegroundService.isForegroundActive.get())
+            assertEquals(listOf(TorrentForegroundService.NOTIFICATION_ID), cancelledIds)
+
+            val updatedAfterStop = TorrentForegroundService.updateNotification(
+                context = ContextWrapper(null),
+                mode = TorrentForegroundMode.DATA_SYNC,
+                activity = TorrentActivitySnapshot(downloadingActive = true, activeTitle = "Orphan", downloadCount = 1),
+                notificationBuilder = { _, _, _ -> error("must not build notification after stop") },
+                notifyAction = { _, _, _ -> error("must not notify after stop") },
+            )
+            assertFalse(updatedAfterStop)
+        } finally {
+            TorrentForegroundService.isForegroundActive.set(false)
+        }
+    }
+
+    @Test
     fun httpTorrentActivityClientUsesMobileEndpointAndFallsBackToLegacyEndpoints() = runTest {
         val server = MockWebServer()
         val useLegacyFallback = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -542,9 +716,19 @@ class TorrentForegroundServiceCoordinatorTest {
     private class FakeTorrentActivityClient : TorrentActivityClient {
         @Volatile
         var nextSnapshot: TorrentActivitySnapshot? = TorrentActivitySnapshot()
+
+        @Volatile
+        var pendingFetch: CompletableDeferred<TorrentActivitySnapshot?>? = null
         val stopWorkCalls = AtomicInteger(0)
 
-        override suspend fun fetchActivity(endpoint: CoreEndpoint): TorrentActivitySnapshot? = nextSnapshot
+        override suspend fun fetchActivity(endpoint: CoreEndpoint): TorrentActivitySnapshot? {
+            val deferred = pendingFetch
+            if (deferred != null) {
+                pendingFetch = null
+                return deferred.await()
+            }
+            return nextSnapshot
+        }
 
         override suspend fun stopActiveWork(endpoint: CoreEndpoint) {
             stopWorkCalls.incrementAndGet()

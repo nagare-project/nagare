@@ -12,9 +12,11 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.nagare.app.MainActivity
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Keeps the Android process and embedded Go torrent sockets alive while active torrent
@@ -72,6 +74,11 @@ class TorrentForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onDestroy() {
+        isForegroundActive.set(false)
+        super.onDestroy()
+    }
+
     private fun startForegroundCompat(mode: TorrentForegroundMode, notification: Notification) {
         try {
             ServiceCompat.startForeground(
@@ -80,7 +87,9 @@ class TorrentForegroundService : Service() {
                 notification,
                 foregroundServiceTypeFor(mode),
             )
+            isForegroundActive.set(true)
         } catch (err: Exception) {
+            isForegroundActive.set(false)
             // Catch ForegroundServiceStartNotAllowedException (API 31+) or SecurityException cleanly.
             Log.w(TAG, "Failed to enter foreground state for torrent service: ${err.message}", err)
             stopSelf()
@@ -88,6 +97,7 @@ class TorrentForegroundService : Service() {
     }
 
     private fun stopForegroundCompat() {
+        isForegroundActive.set(false)
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (err: Exception) {
@@ -99,6 +109,8 @@ class TorrentForegroundService : Service() {
         private const val TAG = "TorrentForegroundSvc"
         private const val REQUEST_CODE_OPEN_APP = 1001
         private const val REQUEST_CODE_STOP = 1002
+
+        internal val isForegroundActive = AtomicBoolean(false)
 
         const val CHANNEL_ID = "nagare_torrent_active"
         const val NOTIFICATION_ID = 1041
@@ -146,23 +158,33 @@ class TorrentForegroundService : Service() {
             context: Context,
             mode: TorrentForegroundMode,
             activity: TorrentActivitySnapshot,
-        ) {
+            notificationBuilder: (Context, TorrentForegroundMode, TorrentActivitySnapshot) -> Notification = { ctx, m, act ->
+                buildNotification(
+                    context = ctx,
+                    mode = m,
+                    streamingActive = act.streamingActive,
+                    downloadingActive = act.downloadingActive,
+                    activeTitle = act.activeTitle,
+                    downloadCount = act.downloadCount,
+                )
+            },
+            notifyAction: (Context, Int, Notification) -> Unit = { ctx, id, notification ->
+                ctx.getSystemService(NotificationManager::class.java)?.notify(id, notification)
+            },
+        ): Boolean {
+            if (!isForegroundActive.get()) return false
             ensureNotificationChannel(context)
-            val manager = context.getSystemService(NotificationManager::class.java) ?: return
-            val notification = buildNotification(
-                context = context,
-                mode = mode,
-                streamingActive = activity.streamingActive,
-                downloadingActive = activity.downloadingActive,
-                activeTitle = activity.activeTitle,
-                downloadCount = activity.downloadCount,
-            )
-            try {
-                manager.notify(NOTIFICATION_ID, notification)
+            val notification = notificationBuilder(context, mode, activity)
+            if (!isForegroundActive.get()) return false
+            return try {
+                notifyAction(context, NOTIFICATION_ID, notification)
+                true
             } catch (err: SecurityException) {
                 Log.w(TAG, "Notification permission denied while updating torrent status: ${err.message}")
+                false
             } catch (err: Exception) {
                 Log.w(TAG, "Failed to update torrent notification: ${err.message}")
+                false
             }
         }
 
@@ -260,6 +282,12 @@ interface TorrentServiceController {
 
 internal class AndroidTorrentServiceController(
     private val appContext: Context,
+    private val stopServiceAction: (Context) -> Unit = { ctx ->
+        ctx.stopService(Intent(ctx, TorrentForegroundService::class.java))
+    },
+    private val cancelNotificationAction: (Context, Int) -> Unit = { ctx, id ->
+        NotificationManagerCompat.from(ctx).cancel(id)
+    },
 ) : TorrentServiceController {
     override fun startOrUpdate(mode: TorrentForegroundMode, activity: TorrentActivitySnapshot) {
         TorrentForegroundService.ensureNotificationChannel(appContext)
@@ -276,10 +304,16 @@ internal class AndroidTorrentServiceController(
     }
 
     override fun stop() {
+        TorrentForegroundService.isForegroundActive.set(false)
         try {
-            appContext.stopService(Intent(appContext, TorrentForegroundService::class.java))
+            stopServiceAction(appContext)
         } catch (err: Exception) {
             Log.w(TAG, "Unable to stop TorrentForegroundService: ${err.message}")
+        }
+        try {
+            cancelNotificationAction(appContext, TorrentForegroundService.NOTIFICATION_ID)
+        } catch (err: Exception) {
+            Log.w(TAG, "Unable to cancel torrent notification: ${err.message}")
         }
     }
 

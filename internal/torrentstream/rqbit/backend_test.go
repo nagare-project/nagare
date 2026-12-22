@@ -174,7 +174,7 @@ func TestProcessManagerRetriesEADDRINUSEThreeTimes(t *testing.T) {
 	assert.Contains(t, lastArgs, "--disable-dht-persistence")
 	assert.Contains(t, lastArgs, "--disable-upnp-port-forward")
 	assert.Contains(t, lastArgs, "--listen-port 51413")
-	assert.Contains(t, lastArgs, "--blocklist-url https://example.com/blocklist.gz")
+	assert.NotContains(t, lastArgs, "--blocklist-url")
 	assert.Contains(t, lastArgs, "--disable-persistence")
 
 	// PID file should exist while running and be removed on close.
@@ -220,13 +220,16 @@ func TestBackendSetConfigAndRestartRequired(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Tracker change never requires restart.
+	// Tracker, PeerFilterRuleURL, and Seeding changes never require rqbit sidecar restart.
 	restart, err = b.SetConfig(torrentstream.Config{
-		ListenPort: 50001,
-		Trackers:   []string{"udp://tracker.example:1337/announce"},
+		ListenPort:        50001,
+		Seeding:           true,
+		PeerFilterRuleURL: "https://example.com/rules.txt",
+		Trackers:          []string{"udp://tracker.example:1337/announce"},
 	})
 	require.NoError(t, err)
 	assert.False(t, restart)
+	assert.False(t, b.RestartRequired())
 
 	// Port change while active requires restart and persists across checks.
 	restart, err = b.SetConfig(torrentstream.Config{ListenPort: 50002})

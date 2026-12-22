@@ -15,6 +15,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.nagare.app.BuildConfig
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,7 @@ class NagareCoreManager(
     private val transitionMutex = Mutex()
     private val lifecycleAttached = AtomicBoolean(false)
     private val desiredForeground = AtomicBoolean(true)
+    private val activityEpoch = AtomicLong(0L)
 
     @Volatile
     private var appContext: Context? = null
@@ -257,8 +259,10 @@ class NagareCoreManager(
     }
 
     internal fun onForegroundServiceStopAction() {
+        activityEpoch.incrementAndGet()
         scope.launch {
             transitionMutex.withLock {
+                activityEpoch.incrementAndGet()
                 stopActiveTorrentWorkSynchronouslyLocked()
                 try {
                     skipNextStopWorkCallback = true
@@ -271,8 +275,10 @@ class NagareCoreManager(
     }
 
     internal fun onForegroundServiceTimeout(startId: Int, fgsType: Int) {
+        activityEpoch.incrementAndGet()
         scope.launch {
             transitionMutex.withLock {
+                activityEpoch.incrementAndGet()
                 stopActiveTorrentWorkSynchronouslyLocked()
                 try {
                     skipNextStopWorkCallback = true
@@ -294,6 +300,7 @@ class NagareCoreManager(
      * Performs a full graceful shutdown of the embedded Go core.
      */
     fun stop() {
+        activityEpoch.incrementAndGet()
         scope.launch {
             stopBlocking()
         }
@@ -322,8 +329,14 @@ class NagareCoreManager(
         if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
             started = true
             _state.value = CoreState.Running(endpoint)
+            val epoch = activityEpoch.get()
             val initialActivity = activityClient.fetchActivity(endpoint) ?: TorrentActivitySnapshot()
-            coordinator.onCoreStarted(initialActivity)
+            val resolvedActivity = if (activityEpoch.get() == epoch) {
+                initialActivity
+            } else {
+                TorrentActivitySnapshot()
+            }
+            coordinator.onCoreStarted(resolvedActivity)
             startActivityMonitor()
             if (!desiredForeground.get()) {
                 coordinator.onStop()
@@ -334,12 +347,14 @@ class NagareCoreManager(
     }
 
     internal suspend fun reconcileBlocking() {
+        var capturedEpoch = 0L
         val runningEndpoint = transitionMutex.withLock {
             if (!started) return
             if (desiredForeground.get()) {
                 coordinator.onStart()
                 return
             }
+            capturedEpoch = activityEpoch.get()
             (_state.value as? CoreState.Running)?.endpoint
         }
 
@@ -354,7 +369,10 @@ class NagareCoreManager(
             if (desiredForeground.get()) {
                 coordinator.onStart()
             } else {
-                if (refreshedActivity != null && _state.value is CoreState.Running) {
+                if (refreshedActivity != null &&
+                    _state.value is CoreState.Running &&
+                    activityEpoch.get() == capturedEpoch
+                ) {
                     coordinator.onActivityChanged(refreshedActivity)
                 }
                 coordinator.onStop()
@@ -363,8 +381,10 @@ class NagareCoreManager(
     }
 
     internal suspend fun suspendBlocking() {
+        var capturedEpoch = 0L
         val runningEndpoint = transitionMutex.withLock {
             if (!started || desiredForeground.get()) return
+            capturedEpoch = activityEpoch.get()
             (_state.value as? CoreState.Running)?.endpoint
         }
 
@@ -376,7 +396,10 @@ class NagareCoreManager(
 
         transitionMutex.withLock {
             if (!started || desiredForeground.get()) return
-            if (refreshedActivity != null && _state.value is CoreState.Running) {
+            if (refreshedActivity != null &&
+                _state.value is CoreState.Running &&
+                activityEpoch.get() == capturedEpoch
+            ) {
                 coordinator.onActivityChanged(refreshedActivity)
             }
             coordinator.onStop()
@@ -392,6 +415,7 @@ class NagareCoreManager(
 
     internal suspend fun stopBlocking() {
         transitionMutex.withLock {
+            activityEpoch.incrementAndGet()
             if (!started) return
             stopActivityMonitor()
             coordinator.onCoreStopped()
@@ -402,14 +426,17 @@ class NagareCoreManager(
     }
 
     internal suspend fun pollActivityOnce() {
+        var capturedEpoch = 0L
         val ep = transitionMutex.withLock {
             if (!started) return
+            capturedEpoch = activityEpoch.get()
             (_state.value as? CoreState.Running)?.endpoint
         } ?: return
 
         val snapshot = activityClient.fetchActivity(ep) ?: return
         transitionMutex.withLock {
             if (!started || _state.value !is CoreState.Running) return
+            if (activityEpoch.get() != capturedEpoch) return
             coordinator.onActivityChanged(snapshot)
         }
     }

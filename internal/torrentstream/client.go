@@ -326,7 +326,7 @@ func (e *Engine) shutdownBackground() {
 	}
 	e.bgWg.Wait()
 	if e.peerFilter != nil {
-		e.peerFilter.Wait()
+		e.peerFilter.Close()
 	}
 	if e.trackerSync != nil {
 		e.trackerSync.Wait()

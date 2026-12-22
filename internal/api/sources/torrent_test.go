@@ -453,6 +453,8 @@ func TestTorrentConfigAutoUpdateAndPeerFilterRuleURL(t *testing.T) {
 	assert.Empty(t, env.store.TorrentConfig().PeerFilterRuleURL)
 }
 
+const maxPeerFilterRuleURLLen = 2048
+
 func TestTorrentConfigRejectsInvalidPeerFilterRuleURL(t *testing.T) {
 	env := newEnv(t)
 	tooLong := "https://example.com/" + strings.Repeat("a", maxPeerFilterRuleURLLen)
@@ -462,6 +464,14 @@ func TestTorrentConfigRejectsInvalidPeerFilterRuleURL(t *testing.T) {
 		"javascript:alert(1)",
 		"https:///missing-host",
 		"https://:8443/rules",
+		"https://user:pass@example.com/rules.txt",
+		"https://user@example.com/rules.txt",
+		"https://127.0.0.1/rules.txt",
+		"https://192.168.1.1/rules.txt",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[::1]/rules.txt",
+		"https://localhost/rules.txt",
+		"https://printer.local/rules.txt",
 		"not a url",
 		tooLong,
 	} {

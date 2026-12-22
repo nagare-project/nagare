@@ -235,11 +235,12 @@ func registerMobileTorrentLifecycleRoutes(
 }
 
 type managedDownloads struct {
-	mu      sync.Mutex
-	opts    torrentstream.DownloaderOptions
-	dl      *torrentstream.Downloader
-	paused  bool
-	stopped bool
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	opts        torrentstream.DownloaderOptions
+	dl          *torrentstream.Downloader
+	paused      bool
+	stopped     bool
 }
 
 func newManagedDownloads(opts torrentstream.DownloaderOptions) *managedDownloads {
@@ -249,22 +250,25 @@ func newManagedDownloads(opts torrentstream.DownloaderOptions) *managedDownloads
 }
 
 func (m *managedDownloads) Add(ctx context.Context, req torrentstream.DownloadRequest) (torrentstream.DownloadView, error) {
+	m.lifecycleMu.Lock()
 	m.mu.Lock()
 	if m.stopped {
-		dl := m.dl
 		m.mu.Unlock()
-		if dl != nil {
-			return dl.Add(ctx, req)
-		}
+		m.lifecycleMu.Unlock()
 		return torrentstream.DownloadView{}, errors.New("磁力下载器已关闭")
 	}
 	m.paused = false
+	var created *torrentstream.Downloader
 	if m.dl == nil {
-		m.dl = newTorrentDownloader(m.opts)
-		m.dl.Resume()
+		created = newTorrentDownloader(m.opts)
+		m.dl = created
 	}
 	dl := m.dl
 	m.mu.Unlock()
+	if created != nil {
+		created.Resume()
+	}
+	m.lifecycleMu.Unlock()
 	return dl.Add(ctx, req)
 }
 
@@ -291,6 +295,9 @@ func (m *managedDownloads) List() []torrentstream.DownloadView {
 }
 
 func (m *managedDownloads) Remove(id string) (bool, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	dl := m.dl
 	stopped := m.stopped
@@ -301,10 +308,7 @@ func (m *managedDownloads) Remove(id string) (bool, error) {
 	if stopped {
 		return false, nil
 	}
-	tmp := newTorrentDownloader(m.opts)
-	ok, err := tmp.Remove(id)
-	_ = tmp.Close()
-	return ok, err
+	return torrentstream.RemoveStoredDownload(m.opts.Store, id)
 }
 
 func (m *managedDownloads) ActiveSummary() (active bool, count int, title string) {
@@ -331,6 +335,9 @@ func (m *managedDownloads) ActiveSummary() (active bool, count int, title string
 }
 
 func (m *managedDownloads) Suspend() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	m.paused = true
 	dl := m.dl
@@ -342,6 +349,9 @@ func (m *managedDownloads) Suspend() {
 }
 
 func (m *managedDownloads) Resume() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	if m.stopped {
 		m.mu.Unlock()
@@ -360,6 +370,9 @@ func (m *managedDownloads) Resume() {
 }
 
 func (m *managedDownloads) Close() error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	m.stopped = true
 	dl := m.dl

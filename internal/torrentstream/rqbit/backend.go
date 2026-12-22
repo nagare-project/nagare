@@ -112,10 +112,8 @@ func normalizeConfig(c torrentstream.Config) torrentstream.Config {
 }
 
 func configNeedsSidecarRestart(a, b torrentstream.Config) bool {
-	return a.Seeding != b.Seeding ||
-		a.ListenPort != b.ListenPort ||
-		a.PortForwarding != b.PortForwarding ||
-		a.PeerFilterRuleURL != b.PeerFilterRuleURL
+	return a.ListenPort != b.ListenPort ||
+		a.PortForwarding != b.PortForwarding
 }
 
 func (b *Backend) BackendInfo() torrentstream.BackendInfo {

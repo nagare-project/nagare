@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -314,30 +313,11 @@ func (pm *processManager) buildArgs(httpPort int, cfg torrentstream.Config) []st
 	if cfg.ListenPort > 0 {
 		args = append(args, "--listen-port", strconv.Itoa(cfg.ListenPort))
 	}
-	if u := safeBlocklistURL(cfg.PeerFilterRuleURL); u != "" {
-		args = append(args, "--blocklist-url", u)
-	}
 	if len(pm.extraArgs) > 0 {
 		args = append(args, pm.extraArgs...)
 	}
 	args = append(args, "server", "start", pm.cacheDir, "--disable-persistence")
 	return args
-}
-
-func safeBlocklistURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return ""
-	}
-	return trimmed
 }
 
 func (pm *processManager) waitReady(ctx context.Context, baseURL string, proc *managedProc) error {
