@@ -1,8 +1,39 @@
 diff --git a/crates/librqbit/src/chunk_tracker.rs b/crates/librqbit/src/chunk_tracker.rs
-index de06369..7138ddf 100644
+index de06369..1e49cdf 100644
 --- a/crates/librqbit/src/chunk_tracker.rs
 +++ b/crates/librqbit/src/chunk_tracker.rs
-@@ -294,6 +294,14 @@ impl ChunkTracker {
+@@ -2,7 +2,10 @@ use std::collections::HashSet;
+ 
+ use anyhow::Context;
+ use buffers::ByteBuf;
+-use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
++use librqbit_core::{
++    constants::CHUNK_SIZE,
++    lengths::{ChunkInfo, Lengths, ValidPieceIndex},
++};
+ use peer_binary_protocol::Piece;
+ use tracing::{debug, trace};
+ 
+@@ -252,6 +255,18 @@ impl ChunkTracker {
+         self.have.as_slice()[id.get() as usize]
+     }
+ 
++    pub(crate) fn remaining_bytes_for_piece(&self, piece: ValidPieceIndex) -> u64 {
++        let piece_len = self.lengths.piece_length(piece) as u64;
++        if self.is_piece_have(piece) {
++            return 0;
++        }
++        let Some(bits) = self.chunk_status.get(self.lengths.chunk_range(piece)) else {
++            return piece_len;
++        };
++        let downloaded = (bits.count_ones() as u64).saturating_mul(CHUNK_SIZE as u64);
++        piece_len.saturating_sub(downloaded)
++    }
++
+     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
+         if self
+             .have
+@@ -294,6 +309,14 @@ impl ChunkTracker {
              .unwrap_or(false)
      }
  
@@ -17,7 +48,7 @@ index de06369..7138ddf 100644
      pub fn get_remaining_bytes(&self) -> u64 {
          self.hns.needed_bytes
      }
-@@ -713,4 +721,40 @@ mod tests {
+@@ -713,4 +736,95 @@ mod tests {
              "a piece we have is still queued, so a second peer will download it again"
          );
      }
@@ -56,6 +87,61 @@ index de06369..7138ddf 100644
 +        ct.mark_piece_broken_if_not_have(p0);
 +        assert!(!ct.is_chunk_downloaded(&chunks[0]));
 +        assert!(!ct.is_chunk_downloaded(&chunks[1]));
++    }
++
++    #[test]
++    fn test_remaining_bytes_for_piece() {
++        use peer_binary_protocol::Piece;
++
++        let piece_len = CHUNK_SIZE * 4;
++        let l = Lengths::new(piece_len as u64 * 2, piece_len).unwrap();
++        let files = vec![FileInfo {
++            relative_filename: "0".into(),
++            offset_in_torrent: 0,
++            piece_range: 0..2,
++            len: piece_len as u64 * 2,
++            attrs: Default::default(),
++        }];
++        let bf_len = l.piece_bitfield_bytes();
++        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
++        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
++        selected.get_mut(0..2).unwrap().fill(true);
++        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
++
++        let p0 = l.validate_piece_index(0).unwrap();
++        let chunks: Vec<_> = l.iter_chunk_infos(p0).collect();
++        assert_eq!(chunks.len(), 4);
++
++        // 0 chunks downloaded
++        assert_eq!(ct.remaining_bytes_for_piece(p0), piece_len as u64);
++
++        // Partial (1 chunk downloaded)
++        let buf = vec![0u8; chunks[0].size as usize];
++        let msg0 = Piece::from_data(p0.get(), chunks[0].offset, &buf[..]);
++        ct.mark_chunk_downloaded(&msg0).unwrap();
++        assert_eq!(
++            ct.remaining_bytes_for_piece(p0),
++            (piece_len - CHUNK_SIZE) as u64
++        );
++
++        // Partial (2 chunks downloaded)
++        let msg1 = Piece::from_data(p0.get(), chunks[1].offset, &buf[..]);
++        ct.mark_chunk_downloaded(&msg1).unwrap();
++        assert_eq!(
++            ct.remaining_bytes_for_piece(p0),
++            (piece_len - CHUNK_SIZE * 2) as u64
++        );
++
++        // Full (all chunks downloaded, then marked have)
++        for chunk in &chunks[2..] {
++            let msg = Piece::from_data(p0.get(), chunk.offset, &buf[..]);
++            ct.mark_chunk_downloaded(&msg).unwrap();
++        }
++        assert_eq!(ct.remaining_bytes_for_piece(p0), 0);
++
++        ct.mark_piece_downloaded(p0);
++        assert!(ct.is_piece_have(p0));
++        assert_eq!(ct.remaining_bytes_for_piece(p0), 0);
 +    }
  }
 diff --git a/crates/librqbit/src/http_api/handlers/streaming.rs b/crates/librqbit/src/http_api/handlers/streaming.rs
@@ -111,15 +197,28 @@ index eab3d0c..c91d3d8 100644
              http::header::CONTENT_LENGTH,
              HeaderValue::from_maybe_shared(Bytes::from(stream.len().to_string())).unwrap(),
 diff --git a/crates/librqbit/src/piece_tracker.rs b/crates/librqbit/src/piece_tracker.rs
-index 7d87287..bdc4d0f 100644
+index 7d87287..31a75e9 100644
 --- a/crates/librqbit/src/piece_tracker.rs
 +++ b/crates/librqbit/src/piece_tracker.rs
-@@ -24,11 +24,18 @@ use crate::{
+@@ -15,7 +15,7 @@ use std::{
+ };
+ 
+ use buffers::ByteBuf;
+-use librqbit_core::lengths::ValidPieceIndex;
++use librqbit_core::{constants::CHUNK_SIZE, lengths::ValidPieceIndex};
+ use peer_binary_protocol::Piece;
+ 
+ use crate::{
+@@ -24,11 +24,23 @@ use crate::{
      type_aliases::{FileInfos, FilePriorities, PeerHandle},
  };
  
-+const CRITICAL_STALL_NO_PROGRESS: Duration = Duration::from_secs(4);
-+const CRITICAL_STEAL_COOLDOWN: Duration = Duration::from_secs(4);
++const CRITICAL_STALL_NO_PROGRESS: Duration = Duration::from_secs(3);
++const CRITICAL_STEAL_COOLDOWN: Duration = Duration::from_secs(3);
++const CRITICAL_SPEED_MIN_ELAPSED: Duration = Duration::from_secs(3);
++const CRITICAL_MIN_STEALER_BPS: u64 = 128 * 1024;
++const CRITICAL_SPEED_RATIO: f64 = 3.0;
++const CRITICAL_MIN_OWNER_ETA_SECS: f64 = 4.0;
 +const CRITICAL_SLOW_MIN_ELAPSED: Duration = Duration::from_secs(6);
 +const CRITICAL_SLOW_MULTIPLIER: f64 = 4.0;
 +
@@ -130,19 +229,22 @@ index 7d87287..bdc4d0f 100644
      pub started: Instant,
 +    pub last_progress: Instant,
 +    pub last_stolen: Option<Instant>,
++    pub chunks_received: u32,
  }
  
  /// Result of attempting to acquire a piece.
-@@ -56,6 +63,8 @@ where
+@@ -56,6 +68,10 @@ where
      pub peer: PeerHandle,
      /// The peer's average piece download time (for steal calculations).
      pub peer_avg_time: Option<Duration>,
++    /// The peer's estimated download speed in bytes/sec (for speed-aware critical rescue).
++    pub peer_bps: Option<u64>,
 +    /// Critical pieces to hand over aggressively if stalled.
 +    pub critical_pieces: &'a [ValidPieceIndex],
      /// Priority pieces to check first (e.g., for streaming).
      pub priority_pieces: I,
      /// File download priority ordering.
-@@ -126,6 +135,11 @@ impl PieceTracker {
+@@ -126,6 +142,11 @@ impl PieceTracker {
          P: Fn(ValidPieceIndex) -> bool,
          S: Fn(ValidPieceIndex) -> bool,
      {
@@ -154,7 +256,7 @@ index 7d87287..bdc4d0f 100644
          // 1. Try steal with 10x threshold (very slow peer)
          if let Some(result) = self.try_steal(&req, 10.0) {
              return result;
-@@ -166,16 +180,69 @@ impl PieceTracker {
+@@ -166,16 +187,85 @@ impl PieceTracker {
      /// Reserve a piece: remove from queue, add to inflight.
      fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
          self.chunks.reserve_needed_piece(piece);
@@ -167,6 +269,7 @@ index 7d87287..bdc4d0f 100644
 +                started: now,
 +                last_progress: now,
 +                last_stolen: None,
++                chunks_received: 0,
              },
          );
          AcquireResult::Reserved(piece)
@@ -195,14 +298,28 @@ index 7d87287..bdc4d0f 100644
 +            {
 +                continue;
 +            }
-+            let stalled = info.last_progress.elapsed() >= CRITICAL_STALL_NO_PROGRESS
-+                || req.peer_avg_time.is_some_and(|my_avg| {
-+                    info.started.elapsed()
-+                        >= my_avg
-+                            .mul_f64(CRITICAL_SLOW_MULTIPLIER)
-+                            .max(CRITICAL_SLOW_MIN_ELAPSED)
++            let hard_stall = info.last_progress.elapsed() >= CRITICAL_STALL_NO_PROGRESS;
++            let slow_avg = req.peer_avg_time.is_some_and(|my_avg| {
++                info.started.elapsed()
++                    >= my_avg
++                        .mul_f64(CRITICAL_SLOW_MULTIPLIER)
++                        .max(CRITICAL_SLOW_MIN_ELAPSED)
++            });
++            let slow_trickle = info.started.elapsed() >= CRITICAL_SPEED_MIN_ELAPSED
++                && req.peer_bps.is_some_and(|my_bps| {
++                    if my_bps < CRITICAL_MIN_STEALER_BPS {
++                        return false;
++                    }
++                    let elapsed_s = info.started.elapsed().as_secs_f64();
++                    let owner_bps = (info.chunks_received as f64 * CHUNK_SIZE as f64) / elapsed_s;
++                    if (my_bps as f64) < owner_bps * CRITICAL_SPEED_RATIO {
++                        return false;
++                    }
++                    let remaining = self.chunks.remaining_bytes_for_piece(piece);
++                    owner_bps <= 1.0
++                        || (remaining as f64 / owner_bps) > CRITICAL_MIN_OWNER_ETA_SECS
 +                });
-+            if !stalled {
++            if !(hard_stall || slow_trickle || slow_avg) {
 +                continue;
 +            }
 +            if !(req.peer_has_piece)(piece) || !(req.can_steal)(piece) {
@@ -216,6 +333,7 @@ index 7d87287..bdc4d0f 100644
 +            info.started = now;
 +            info.last_progress = now;
 +            info.last_stolen = Some(now);
++            info.chunks_received = 0;
 +            return Some(AcquireResult::Stolen { piece, from_peer });
 +        }
 +
@@ -225,7 +343,7 @@ index 7d87287..bdc4d0f 100644
      /// Try to steal a piece from a slower peer.
      fn try_steal<I, P, S>(
          &mut self,
-@@ -208,8 +275,11 @@ impl PieceTracker {
+@@ -208,8 +298,12 @@ impl PieceTracker {
  
          // Update ownership (piece stays in inflight, just changes owner)
          let info = self.inflight.get_mut(&piece)?;
@@ -235,10 +353,11 @@ index 7d87287..bdc4d0f 100644
 +        info.started = now;
 +        info.last_progress = now;
 +        info.last_stolen = Some(now);
++        info.chunks_received = 0;
  
          Some(AcquireResult::Stolen {
              piece,
-@@ -286,7 +356,16 @@ impl PieceTracker {
+@@ -286,7 +380,17 @@ impl PieceTracker {
          &mut self,
          piece: &Piece<ByteBuf<'_>>,
      ) -> Option<ChunkMarkingResult> {
@@ -251,140 +370,157 @@ index 7d87287..bdc4d0f 100644
 +            && let Some(info) = self.inflight.get_mut(&piece_id)
 +        {
 +            info.last_progress = Instant::now();
++            info.chunks_received = info.chunks_received.saturating_add(1);
 +        }
 +        Some(result)
      }
  
      /// Update which files are selected for download.
-@@ -391,6 +470,7 @@ mod tests {
+@@ -391,6 +495,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -424,6 +504,7 @@ mod tests {
+@@ -424,6 +530,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -452,6 +533,7 @@ mod tests {
+@@ -452,6 +560,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -485,6 +567,7 @@ mod tests {
+@@ -485,6 +595,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -513,6 +596,7 @@ mod tests {
+@@ -513,6 +625,8 @@ mod tests {
          let result2 = tracker.acquire_piece(AcquireRequest {
              peer: peer(2),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -542,6 +626,7 @@ mod tests {
+@@ -542,6 +656,8 @@ mod tests {
          let piece_a1 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -554,6 +639,7 @@ mod tests {
+@@ -554,6 +670,8 @@ mod tests {
          let piece_a2 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -568,6 +654,7 @@ mod tests {
+@@ -568,6 +686,8 @@ mod tests {
          let piece_b = match tracker.acquire_piece(AcquireRequest {
              peer: peer_b,
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -607,6 +694,7 @@ mod tests {
+@@ -607,6 +727,8 @@ mod tests {
          tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -616,6 +704,7 @@ mod tests {
+@@ -616,6 +738,8 @@ mod tests {
          tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -633,6 +722,7 @@ mod tests {
+@@ -633,6 +757,8 @@ mod tests {
          let result = new_tracker.acquire_piece(AcquireRequest {
              peer: peer(2),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -671,6 +761,7 @@ mod tests {
+@@ -671,6 +797,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: priority.into_iter(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -697,6 +788,7 @@ mod tests {
+@@ -697,6 +825,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -745,6 +837,7 @@ mod tests {
+@@ -745,6 +875,8 @@ mod tests {
          let piece_0 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -761,6 +854,7 @@ mod tests {
+@@ -761,6 +893,8 @@ mod tests {
          let piece_4 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -783,6 +877,7 @@ mod tests {
+@@ -783,6 +917,8 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer_b,
              peer_avg_time: Some(Duration::from_millis(1)),
++            peer_bps: None,
 +            critical_pieces: &[],
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -801,4 +896,344 @@ mod tests {
+@@ -801,4 +937,548 @@ mod tests {
              _ => panic!("Expected Stolen, got {:?}", result),
          }
      }
@@ -424,6 +560,7 @@ index 7d87287..bdc4d0f 100644
 +        let piece_0 = match tracker.acquire_piece(AcquireRequest {
 +            peer: peer_a,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -435,7 +572,7 @@ index 7d87287..bdc4d0f 100644
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
 +
-+        let below_threshold = Instant::now() - Duration::from_millis(3500);
++        let below_threshold = Instant::now() - Duration::from_millis(2500);
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
 +            info.started = below_threshold;
@@ -445,6 +582,7 @@ index 7d87287..bdc4d0f 100644
 +        let no_steal = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -454,7 +592,7 @@ index 7d87287..bdc4d0f 100644
 +        });
 +        assert!(matches!(no_steal, AcquireResult::NoneAvailable));
 +
-+        let stale = Instant::now() - Duration::from_millis(4100);
++        let stale = Instant::now() - Duration::from_millis(3100);
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
 +            info.started = stale;
@@ -464,6 +602,7 @@ index 7d87287..bdc4d0f 100644
 +        let result = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -494,6 +633,7 @@ index 7d87287..bdc4d0f 100644
 +        let piece_0 = match tracker.acquire_piece(AcquireRequest {
 +            peer: peer_a,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -524,6 +664,7 @@ index 7d87287..bdc4d0f 100644
 +        let result = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -550,6 +691,7 @@ index 7d87287..bdc4d0f 100644
 +        let piece_0 = match tracker.acquire_piece(AcquireRequest {
 +            peer: peer_a,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -571,6 +713,7 @@ index 7d87287..bdc4d0f 100644
 +        let clamped_no_steal = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: Some(Duration::from_millis(1000)),
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -591,6 +734,7 @@ index 7d87287..bdc4d0f 100644
 +        let no_steal = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: Some(Duration::from_millis(2000)),
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -605,6 +749,7 @@ index 7d87287..bdc4d0f 100644
 +        let steal = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: Some(Duration::from_millis(1000)),
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -629,6 +774,7 @@ index 7d87287..bdc4d0f 100644
 +        let piece_0 = match tracker.acquire_piece(AcquireRequest {
 +            peer: peer_a,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -642,6 +788,7 @@ index 7d87287..bdc4d0f 100644
 +        let piece_4 = match tracker.acquire_piece(AcquireRequest {
 +            peer: peer_a,
 +            peer_avg_time: None,
++            peer_bps: None,
 +            critical_pieces: &[],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -653,22 +800,23 @@ index 7d87287..bdc4d0f 100644
 +            _ => panic!("Expected Reserved"),
 +        };
 +
-+        // Piece 4 is 20s old (10x stealable), Piece 0 is 4100ms stalled and recently stolen (within 4s cooldown).
++        // Piece 4 is 20s old (10x stealable), Piece 0 is 3100ms stalled and recently stolen (within 3s cooldown).
 +        {
 +            let info_4 = tracker.inflight.get_mut(&piece_4).unwrap();
 +            info_4.started = Instant::now() - Duration::from_secs(20);
 +            info_4.last_progress = Instant::now() - Duration::from_secs(20);
 +
 +            let info_0 = tracker.inflight.get_mut(&piece_0).unwrap();
-+            info_0.started = Instant::now() - Duration::from_millis(4100);
-+            info_0.last_progress = Instant::now() - Duration::from_millis(4100);
-+            info_0.last_stolen = Some(Instant::now() - Duration::from_millis(3500));
++            info_0.started = Instant::now() - Duration::from_millis(3100);
++            info_0.last_progress = Instant::now() - Duration::from_millis(3100);
++            info_0.last_stolen = Some(Instant::now() - Duration::from_millis(2500));
 +        }
 +
 +        // Cooldown blocks critical steal of piece_0, so 10x steal takes piece_4.
 +        let res = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: Some(Duration::from_millis(500)),
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -684,7 +832,7 @@ index 7d87287..bdc4d0f 100644
 +        // Now expire cooldown on piece_0 and keep piece_4 also old; critical steal must beat 10x steal.
 +        {
 +            let info_0 = tracker.inflight.get_mut(&piece_0).unwrap();
-+            info_0.last_stolen = Some(Instant::now() - Duration::from_millis(4100));
++            info_0.last_stolen = Some(Instant::now() - Duration::from_millis(3100));
 +            let info_4 = tracker.inflight.get_mut(&piece_4).unwrap();
 +            info_4.started = Instant::now() - Duration::from_secs(20);
 +            info_4.last_stolen = None;
@@ -694,6 +842,7 @@ index 7d87287..bdc4d0f 100644
 +        let res_blocked = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_c,
 +            peer_avg_time: Some(Duration::from_millis(500)),
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -716,6 +865,7 @@ index 7d87287..bdc4d0f 100644
 +        let res_critical = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_c,
 +            peer_avg_time: Some(Duration::from_millis(500)),
++            peer_bps: None,
 +            critical_pieces: &[piece_0],
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
@@ -728,9 +878,199 @@ index 7d87287..bdc4d0f 100644
 +            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_a
 +        ));
 +    }
++
++    #[test]
++    fn test_critical_steal_slow_trickle_rescued_by_fast_peer() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 16);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        let piece_0 = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::Reserved(p) => p,
++            other => panic!("Expected Reserved, got {:?}", other),
++        };
++
++        // 1 chunk received out of 16 -> 240 KiB remaining.
++        let chunk = vec![0u8; 16384];
++        let msg = Piece::from_data(piece_0.get(), 0, &chunk[..]);
++        assert!(matches!(
++            tracker.mark_chunk_downloaded(&msg),
++            Some(ChunkMarkingResult::NotCompleted)
++        ));
++        assert_eq!(tracker.get_inflight(piece_0).unwrap().chunks_received, 1);
++
++        // Before 3s elapsed, fast peer does NOT rescue.
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.started = Instant::now() - Duration::from_millis(2500);
++            info.last_progress = Instant::now() - Duration::from_millis(200);
++        }
++        let early_no_steal = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |p| p == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(early_no_steal, AcquireResult::NoneAvailable));
++
++        // After 3s elapsed with fresh last_progress: owner_bps ~= 4681 B/s, ETA ~= 52s > 4s.
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.started = Instant::now() - Duration::from_millis(3500);
++            info.last_progress = Instant::now() - Duration::from_millis(200);
++        }
++
++        let steal = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        match steal {
++            AcquireResult::Stolen { piece, from_peer } => {
++                assert_eq!(piece, piece_0);
++                assert_eq!(from_peer, peer_a);
++                let info = tracker.get_inflight(piece_0).unwrap();
++                assert_eq!(info.peer, peer_b);
++                assert_eq!(info.chunks_received, 0);
++                assert!(info.last_stolen.is_some());
++            }
++            other => panic!("Expected Stolen, got {:?}", other),
++        }
++    }
++
++    #[test]
++    fn test_critical_steal_slow_trickle_guards() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 32);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        let piece_0 = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::Reserved(p) => p,
++            other => panic!("Expected Reserved, got {:?}", other),
++        };
++
++        // Deliver 12 of 32 chunks (192 KiB done, 320 KiB remaining).
++        let chunk = vec![0u8; 16384];
++        for i in 0..12u32 {
++            let msg = Piece::from_data(piece_0.get(), i * 16384, &chunk[..]);
++            assert!(matches!(
++                tracker.mark_chunk_downloaded(&msg),
++                Some(ChunkMarkingResult::NotCompleted)
++            ));
++        }
++
++        // At 4.0s elapsed: owner_bps = 49152 B/s (48 KiB/s), ETA = 6.67s > 4.0s.
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.started = Instant::now() - Duration::from_secs(4);
++            info.last_progress = Instant::now() - Duration::from_millis(200);
++        }
++
++        // 1. Stealer peer_bps is None -> does NOT steal.
++        let res_none = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |p| p == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_none, AcquireResult::NoneAvailable));
++
++        // 2. Stealer peer_bps < 128 KiB/s -> does NOT steal.
++        let res_below_min = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(128 * 1024 - 1),
++            critical_pieces: &[piece_0],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |p| p == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_below_min, AcquireResult::NoneAvailable));
++
++        // 3. Stealer >= 128 KiB/s (130 KiB/s) but < 3x owner (130 < 3 * 48 = 144 KiB/s) -> does NOT steal.
++        let res_below_ratio = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(130 * 1024),
++            critical_pieces: &[piece_0],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |p| p == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_below_ratio, AcquireResult::NoneAvailable));
++
++        // 4. Deliver 12 more chunks (24/32 done, 128 KiB remaining) at 10s elapsed:
++        //    owner_bps = 39321.6 B/s, ETA = 131072 / 39321.6 = 3.33s <= 4.0s.
++        //    Even with fast 512 KiB/s stealer (> 3x owner), ETA <= 4s -> does NOT steal.
++        for i in 12..24u32 {
++            let msg = Piece::from_data(piece_0.get(), i * 16384, &chunk[..]);
++            assert!(matches!(
++                tracker.mark_chunk_downloaded(&msg),
++                Some(ChunkMarkingResult::NotCompleted)
++            ));
++        }
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.started = Instant::now() - Duration::from_secs(10);
++            info.last_progress = Instant::now() - Duration::from_millis(200);
++        }
++        let res_low_eta = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |p| p == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_low_eta, AcquireResult::NoneAvailable));
++        assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
++    }
  }
 diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
-index 804ef26..df254e4 100644
+index 804ef26..35a26ed 100644
 --- a/crates/librqbit/src/torrent_state/live/mod.rs
 +++ b/crates/librqbit/src/torrent_state/live/mod.rs
 @@ -217,6 +217,10 @@ pub struct TorrentStateLive {
@@ -744,7 +1084,33 @@ index 804ef26..df254e4 100644
      fn max_request_window(&self) -> usize {
          self.shared
              .options
-@@ -1005,6 +1009,7 @@ impl TorrentStateLive {
+@@ -479,9 +483,12 @@ impl TorrentStateLive {
+         rx: PeerRx,
+         permit: OwnedSemaphorePermit,
+     ) -> crate::Result<()> {
++        let connected_fetched_bytes = counters.fetched_bytes.load(Ordering::Relaxed);
+         let handler = PeerHandler {
+             addr: checked_peer.addr,
+             incoming: true,
++            connected_at: Instant::now(),
++            connected_fetched_bytes,
+             on_bitfield_notify: Default::default(),
+             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
+             state: self.clone(),
+@@ -543,9 +550,12 @@ impl TorrentStateLive {
+             .with_peer(addr, |p| p.stats.counters.clone())
+             .ok_or(Error::BugPeerNotFound)?;
+ 
++        let connected_fetched_bytes = counters.fetched_bytes.load(Ordering::Relaxed);
+         let handler = PeerHandler {
+             addr,
+             incoming: false,
++            connected_at: Instant::now(),
++            connected_fetched_bytes,
+             on_bitfield_notify: Default::default(),
+             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
+             state: state.clone(),
+@@ -1005,6 +1015,7 @@ impl TorrentStateLive {
  }
  
  const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
@@ -752,7 +1118,31 @@ index 804ef26..df254e4 100644
  
  struct PeerFlowControl {
      i_am_choked: bool,
-@@ -1446,10 +1451,15 @@ impl PeerHandler {
+@@ -1038,6 +1049,8 @@ struct PeerHandler {
+ 
+     addr: SocketAddr,
+     incoming: bool,
++    connected_at: Instant,
++    connected_fetched_bytes: u64,
+     tx: PeerTx,
+ 
+     first_message_received: AtomicBool,
+@@ -1420,6 +1433,14 @@ impl PeerHandler {
+         Ok(())
+     }
+ 
++    fn estimated_download_bps(&self) -> Option<u64> {
++        estimate_connection_download_bps(
++            self.counters.fetched_bytes.load(Ordering::Relaxed),
++            self.connected_fetched_bytes,
++            self.connected_at.elapsed(),
++        )
++    }
++
+     /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
+     ///
+     /// Returns the piece index to download, or None if no pieces are available.
+@@ -1446,10 +1467,16 @@ impl PeerHandler {
                      ..
                  } = &mut **g;
                  let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
@@ -764,12 +1154,13 @@ index 804ef26..df254e4 100644
                      peer: self.addr,
                      peer_avg_time: self.counters.average_piece_download_time(),
 -                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
++                    peer_bps: self.estimated_download_bps(),
 +                    critical_pieces: &plan.critical_pieces,
 +                    priority_pieces: plan.priority_pieces.into_iter(),
                      file_priorities,
                      file_infos: &self.state.metadata.file_infos,
                      peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
-@@ -1698,6 +1708,30 @@ impl PeerHandler {
+@@ -1698,6 +1725,30 @@ impl PeerHandler {
              };
  
              for chunk in self.state.lengths.iter_chunk_infos(next) {
@@ -800,7 +1191,7 @@ index 804ef26..df254e4 100644
                  let request = Request {
                      index: next.get(),
                      begin: chunk.offset,
-@@ -1720,6 +1754,12 @@ impl PeerHandler {
+@@ -1720,6 +1771,12 @@ impl PeerHandler {
  
                  aframe!(self.wait_for_request_slot()).await;
  
@@ -813,7 +1204,7 @@ index 804ef26..df254e4 100644
                  match self
                      .state
                      .peers
-@@ -2073,8 +2113,13 @@ impl PeerHandler {
+@@ -2073,8 +2130,13 @@ impl PeerHandler {
              return false;
          }
  
@@ -828,6 +1219,68 @@ index 804ef26..df254e4 100644
      }
  
      fn lock_flow_control(
+@@ -2105,3 +2167,61 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
+ 
+     Some(client_name)
+ }
++
++#[allow(clippy::cast_possible_truncation)]
++fn estimate_connection_download_bps(
++    total_fetched: u64,
++    baseline_fetched: u64,
++    elapsed: Duration,
++) -> Option<u64> {
++    const MIN_PROVEN_BYTES: u64 = 64 * 1024;
++    const MIN_ELAPSED_SECS: f64 = 0.25;
++    let bytes = total_fetched.saturating_sub(baseline_fetched);
++    if bytes < MIN_PROVEN_BYTES {
++        return None;
++    }
++    let secs = elapsed.as_secs_f64();
++    if secs < MIN_ELAPSED_SECS {
++        return None;
++    }
++    Some((bytes as f64 / secs) as u64)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_estimate_connection_download_bps_ignores_prior_connection_bytes() {
++        let baseline = 1_048_576;
++        let half_sec = Duration::from_millis(500);
++
++        // Reconnected peer with 0 new bytes on this connection must not report historical speed.
++        assert_eq!(
++            estimate_connection_download_bps(baseline, baseline, half_sec),
++            None
++        );
++
++        // Less than 64 KiB of new bytes on this connection is still unproven.
++        assert_eq!(
++            estimate_connection_download_bps(baseline + 64 * 1024 - 1, baseline, half_sec),
++            None
++        );
++
++        // Too little elapsed time since connect is still unproven even with >= 64 KiB new bytes.
++        assert_eq!(
++            estimate_connection_download_bps(
++                baseline + 64 * 1024,
++                baseline,
++                Duration::from_millis(200),
++            ),
++            None
++        );
++
++        // Once >= 64 KiB of new bytes arrive over >= 0.25s, report bps for this connection only.
++        assert_eq!(
++            estimate_connection_download_bps(baseline + 64 * 1024, baseline, half_sec),
++            Some(131_072)
++        );
++    }
++}
 diff --git a/crates/librqbit/src/torrent_state/streaming.rs b/crates/librqbit/src/torrent_state/streaming.rs
 index 5326170..266438d 100644
 --- a/crates/librqbit/src/torrent_state/streaming.rs
