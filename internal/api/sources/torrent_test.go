@@ -56,6 +56,15 @@ func (f *fakeTorrent) SetConfig(c torrentstream.Config) (bool, error) {
 	return f.restart, f.setErr
 }
 
+type fakeTorrentWithBackend struct {
+	*fakeTorrent
+	info torrentstream.BackendInfo
+}
+
+func (f *fakeTorrentWithBackend) BackendInfo() torrentstream.BackendInfo {
+	return f.info
+}
+
 // ── 播放 ──
 
 // 需要用户选集时原样透出候选列表，并且【不】启动播放器。
@@ -140,10 +149,11 @@ func TestTorrentPlayCarriesCatalogIdentity(t *testing.T) {
 	env.player.playRes = player.PlayResult{FileID: "t:abc/2", Title: "葬送的芙莉莲 第3集", PlaybackID: "0123abcd"}
 
 	rec := env.do(t, http.MethodPost, "/api/torrent/play",
-		`{"magnet":"magnet:?xt=urn:btih:abc","title":"[G] 合集 [01-28]","episodeHint":3,"altEpisodeHint":15,"suggestedFileIndex":4,"anilistId":154587,"titles":["葬送的芙莉莲"," Frieren ","","FRIEREN"]}`)
+		`{"magnet":"magnet:?xt=urn:btih:abc","title":"[G] 合集 [01-28]","episodeHint":3,"seasonHint":2,"altEpisodeHint":15,"suggestedFileIndex":4,"anilistId":154587,"titles":["葬送的芙莉莲"," Frieren ","","FRIEREN"]}`)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	assert.Equal(t, 3, env.torrent.lastReq.EpisodeHint)
+	assert.Equal(t, 2, env.torrent.lastReq.SeasonHint)
 	assert.Equal(t, 15, env.torrent.lastReq.AltEpisodeHint)
 	require.NotNil(t, env.torrent.lastReq.SuggestedFileIndex)
 	assert.Equal(t, 4, *env.torrent.lastReq.SuggestedFileIndex, "插件指明的文件只是建议，与用户手选分开传")
@@ -193,6 +203,8 @@ func TestTorrentPlayRejectsInvalidIdentityAndEpisode(t *testing.T) {
 		`{"magnet":"magnet:?xt=urn:btih:abc","anilistId":1,"titles":["a","b","c","d","e"]}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","anilistId":1,"titles":["` + long + `"]}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","episodeHint":-2}`,
+		`{"magnet":"magnet:?xt=urn:btih:abc","episodeHint":3,"seasonHint":100}`,
+		`{"magnet":"magnet:?xt=urn:btih:abc","seasonHint":2}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","episodeHint":3,"altEpisodeHint":100000}`,
 	} {
 		env := newEnv(t)
@@ -414,6 +426,115 @@ func TestTorrentEndpointsDegradeWhenEngineMissing(t *testing.T) {
 	require.NoError(t, json.Unmarshal(decode(t, rec).Data, &got))
 	assert.False(t, got.Torrent.Enabled)
 	assert.Zero(t, got.Torrent.CacheBytes)
+}
+
+func TestTorrentConfigAutoUpdateAndPeerFilterRuleURL(t *testing.T) {
+	env := newEnv(t)
+	rec := env.do(t, http.MethodPost, "/api/torrent/config",
+		`{"autoUpdateTrackers":false,"peerFilterRuleUrl":"  https://example.com/peers.txt?v=1  "}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	saved := env.store.TorrentConfig()
+	assert.True(t, saved.DisableAutoUpdateTrackers)
+	assert.Equal(t, "https://example.com/peers.txt?v=1", saved.PeerFilterRuleURL)
+	assert.Equal(t, engineConfig(saved), env.torrent.lastConfig)
+	assert.False(t, env.torrent.lastConfig.AutoUpdateTrackers)
+	assert.Equal(t, "https://example.com/peers.txt?v=1", env.torrent.lastConfig.PeerFilterRuleURL)
+
+	var got struct {
+		AutoUpdateTrackers bool   `json:"autoUpdateTrackers"`
+		PeerFilterRuleURL  string `json:"peerFilterRuleUrl"`
+	}
+	require.NoError(t, json.Unmarshal(decode(t, rec).Data, &got))
+	assert.False(t, got.AutoUpdateTrackers)
+	assert.Equal(t, "https://example.com/peers.txt?v=1", got.PeerFilterRuleURL)
+
+	// 清空规则地址并恢复自动更新
+	rec = env.do(t, http.MethodPost, "/api/torrent/config", `{"autoUpdateTrackers":true,"peerFilterRuleUrl":"   "}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.False(t, env.store.TorrentConfig().DisableAutoUpdateTrackers)
+	assert.Empty(t, env.store.TorrentConfig().PeerFilterRuleURL)
+}
+
+const maxPeerFilterRuleURLLen = 2048
+
+func TestTorrentConfigRejectsInvalidPeerFilterRuleURL(t *testing.T) {
+	env := newEnv(t)
+	tooLong := "https://example.com/" + strings.Repeat("a", maxPeerFilterRuleURLLen)
+	for _, raw := range []string{
+		"http://example.com/peers.txt",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"https:///missing-host",
+		"https://:8443/rules",
+		"https://user:pass@example.com/rules.txt",
+		"https://user@example.com/rules.txt",
+		"https://127.0.0.1/rules.txt",
+		"https://192.168.1.1/rules.txt",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[::1]/rules.txt",
+		"https://localhost/rules.txt",
+		"https://printer.local/rules.txt",
+		"not a url",
+		tooLong,
+	} {
+		rec := env.do(t, http.MethodPost, "/api/torrent/config", `{"peerFilterRuleUrl":`+strconv.Quote(raw)+`}`)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "URL %q 应被拒", raw)
+		assert.NotEmpty(t, decode(t, rec).Error)
+	}
+	assert.Equal(t, store.DefaultTorrentConfig(), env.store.TorrentConfig(), "被拒的请求不该改动落盘配置")
+}
+
+func TestTorrentViewEngineInfoAndDiagnostics(t *testing.T) {
+	t.Run("mock without backendInfoProvider defaults to anacrolix", func(t *testing.T) {
+		view := torrentView(store.DefaultTorrentConfig(), &fakeTorrent{}, "/cache", "/dl")
+		assert.Equal(t, "anacrolix", view["engine"])
+		assert.Equal(t, "", view["engineFallbackReason"])
+	})
+
+	t.Run("nil engine reports empty engine", func(t *testing.T) {
+		view := torrentView(store.DefaultTorrentConfig(), nil, "/cache", "/dl")
+		assert.Equal(t, "", view["engine"])
+		assert.Equal(t, "", view["engineFallbackReason"])
+	})
+
+	t.Run("backendInfoProvider exposes rqbit and fallback reason", func(t *testing.T) {
+		eng := &fakeTorrentWithBackend{
+			fakeTorrent: &fakeTorrent{},
+			info:        torrentstream.BackendInfo{Engine: "rqbit"},
+		}
+		view := torrentView(store.DefaultTorrentConfig(), eng, "/cache", "/dl")
+		assert.Equal(t, "rqbit", view["engine"])
+		assert.Equal(t, "", view["engineFallbackReason"])
+
+		eng.info = torrentstream.BackendInfo{Engine: "anacrolix", FallbackReason: "rqbit 绑定端口失败"}
+		view = torrentView(store.DefaultTorrentConfig(), eng, "/cache", "/dl")
+		assert.Equal(t, "anacrolix", view["engine"])
+		assert.Equal(t, "rqbit 绑定端口失败", view["engineFallbackReason"])
+	})
+
+	t.Run("settings exposes diagnostics", func(t *testing.T) {
+		env := newEnv(t)
+		stubDiagnostics(t, TorrentDiagnostics{
+			IPv6Available:   false,
+			ProxyDetected:   true,
+			ProxyBypassHint: proxyBypassHintText,
+		})
+		rec := env.do(t, http.MethodGet, "/api/settings", "")
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var got struct {
+			Torrent struct {
+				Engine      string             `json:"engine"`
+				Diagnostics TorrentDiagnostics `json:"diagnostics"`
+			} `json:"torrent"`
+		}
+		require.NoError(t, json.Unmarshal(decode(t, rec).Data, &got))
+		assert.Equal(t, "anacrolix", got.Torrent.Engine)
+		assert.False(t, got.Torrent.Diagnostics.IPv6Available)
+		assert.True(t, got.Torrent.Diagnostics.ProxyDetected)
+		assert.Equal(t, proxyBypassHintText, got.Torrent.Diagnostics.ProxyBypassHint)
+	})
 }
 
 // itoa 避免为了两个数字引入 strconv 的可读性负担。

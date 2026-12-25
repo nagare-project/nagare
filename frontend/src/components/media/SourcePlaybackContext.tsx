@@ -19,13 +19,14 @@ import { errorText } from '../../lib/format'
 import { candidateChineseScore } from './chineseSubtitles'
 import { ZERO_PEER_ALERT_SECONDS } from '../torrent/TorrentStatusBar'
 import { Icon } from '../ui/Icon'
+import { catalogSeason, findFinishedBatch, finishedSeries, matchesResolvedEpisode } from './finishedBatch'
 import { catalogIdentity } from './releaseEpisodes'
 import type { MediaSummary } from './types'
 
 const PLAYER_MONITOR_INTERVAL_MS = 1000
 
 export interface SourcePlaybackRequest {
-  media: Pick<MediaSummary, 'id' | 'bgmId' | 'title' | 'titleNative' | 'titleEnglish' | 'year'>
+  media: Pick<MediaSummary, 'id' | 'bgmId' | 'title' | 'titleNative' | 'titleEnglish' | 'year' | 'status' | 'format' | 'titleRomaji'>
   episode: number
   episodeTitle?: string
 }
@@ -83,6 +84,7 @@ interface RuntimeSession {
   auto: boolean
   /** 这次找源交给磁力引擎的那条 BT（locator 与 TorrentPlayState.magnet 同形）：只盯它的成败 */
   torrent?: { locator: string; candidateID: string; lastChance?: boolean }
+  batch?: SourceCandidate
   /** 试过的种子（infohash 或种子地址）：不同来源报上来的同一个种子不重复试 */
   attemptedTorrents: Set<string>
   phase: SourcePlaybackPhase
@@ -178,7 +180,9 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
   }
 
   function startTorrent(session: RuntimeSession, candidate: SourceCandidate): void {
-    const locator = candidateTorrentLocator(candidate)
+    const locator = candidate === session.batch && candidate.transport.torrentUrl
+      ? { torrentUrl: candidate.transport.torrentUrl }
+      : candidateTorrentLocator(candidate)
     session.attempted.add(candidate.id)
     if (locator === null) {
       session.sourceErrors.push(`${candidateLabel(candidate, session.plugin?.sources ?? [])}：缺少可用的 BT 入口`)
@@ -197,20 +201,25 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
     const title = playbackTitle(candidate, session.request)
     // 作品身份随磁力播放留在本机：弹幕匹配据此校验没有认成别的作品（与在线候选同一套）
     const identity = catalogIdentity(session.request.media)
-    const torrentRequest: TorrentPlayRequest = 'magnet' in locator
-      ? { magnet: locator.magnet, title, episodeHint: session.request.episode, suggestedFileIndex: candidate.transport.fileIndex, ...identity }
-      : { torrentUrl: locator.torrentUrl, title, episodeHint: session.request.episode, suggestedFileIndex: candidate.transport.fileIndex, ...identity }
+    const season = session.batch || (session.auto && finishedSeries(session.request.media))
+      ? catalogSeason(identity.titles ?? []) : undefined
+    const torrentRequest: TorrentPlayRequest = {
+      ...locator, title, episodeHint: session.request.episode, ...identity,
+      ...(season ? { seasonHint: season } : { suggestedFileIndex: candidate.transport.fileIndex }),
+    }
     torrentRef.current.play(
       torrentRequest,
       title,
     )
-    publish(session, 'playing', `${session.auto ? '已回退到' : '正在打开'} ${candidateLabel(candidate, session.plugin?.sources ?? [])}`)
+    publish(session, 'playing', `${session.auto && !session.batch ? '已回退到' : '正在打开'} ${candidateLabel(candidate, session.plugin?.sources ?? [])}`)
   }
 
   /** 下一条还没试过的 BT：同一个种子从几个来源各报一次的，只试一次 */
   function nextTorrentCandidate(session: RuntimeSession): SourceCandidate | undefined {
     return sortCandidates(session.candidates).find(candidate => {
       if (candidate.transport.type !== 'torrent' || session.attempted.has(candidate.id)) return false
+      if (candidate.transport.torrentUrl && session.attemptedTorrents.has(candidate.transport.torrentUrl)) return false
+      if (!matchesResolvedEpisode(candidate, session.request)) return false
       const key = torrentKey(candidate)
       return key === null || !session.attemptedTorrents.has(key)
     })
@@ -247,7 +256,7 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
   }
   chooseNextRef.current = chooseNext
 
-  function resolve(request: SourcePlaybackRequest): void {
+  function resolve(request: SourcePlaybackRequest, failedBatch?: SourceCandidate): void {
     current.current?.controller.abort()
     const controller = new AbortController()
     const session: RuntimeSession = {
@@ -255,6 +264,11 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
       failedSources: new Set(),
       attempted: new Set(), attemptedTorrents: new Set(), streamDone: false, pending: false, auto: true, phase: 'checking',
       message: '正在检查本地来源插件',
+    }
+    if (failedBatch) {
+      if (failedBatch.transport.torrentUrl) session.attemptedTorrents.add(failedBatch.transport.torrentUrl)
+      const key = torrentKey(failedBatch)
+      if (key) session.attemptedTorrents.add(key)
     }
     current.current = session
     publish(session)
@@ -269,6 +283,23 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
           return
         }
         publish(session, 'resolving', '正在从已启用来源查找候选')
+        const { media } = request
+        if (!failedBatch && finishedSeries(media) &&
+            plugin.status.manifest?.capabilities.includes('bt_releases')) {
+          try {
+            const batch = await findFinishedBatch(request, plugin.sources, controller.signal)
+            if (current.current !== session || controller.signal.aborted) return
+            if (batch) {
+              session.batch = batch
+              session.candidates.push(batch)
+              startTorrent(session, batch)
+              return
+            }
+          } catch (error) {
+            if (current.current !== session || controller.signal.aborted) return
+            session.sourceErrors.push(errorText(error, '合集搜索失败'))
+          }
+        }
         await streamSourceCandidates(resolveRequest(request), event => {
           if (current.current !== session || controller.signal.aborted) return
           if (event.event === 'candidate') {
@@ -359,8 +390,20 @@ export function SourcePlaybackProvider({ children }: { children: ReactNode }) {
     const label = candidateLabelByID(session, watched.candidateID)
     if (!session.auto) {
       session.torrent = undefined
+      session.activeCandidateID = undefined
       session.sourceErrors.push(`${label}：${reason}`)
       publish(session, 'ready', '这条 BT 没能起播，可以在 BT 栏换一条')
+      return
+    }
+    if (session.batch) {
+      const batch = session.batch
+      session.torrent = undefined
+      publish(session, 'fallback', '合集未能起播，正在查找其他来源')
+      void torrentRef.current.cancel().then(() => {
+        if (current.current === session && session.auto) resolve(session.request, batch)
+      }).catch(error => {
+        if (current.current === session) publish(session, 'error', errorText(error, '停止合集播放失败'))
+      })
       return
     }
     const next = nextTorrentCandidate(session)

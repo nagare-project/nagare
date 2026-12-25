@@ -462,3 +462,16 @@ func TestWriteSubtitleAtomically(t *testing.T) {
 	_, err = writeSubtitleAtomically(dir, "sub/escape.ass", content)
 	require.Error(t, err)
 }
+
+func TestPickSidecarSubtitles(t *testing.T) {
+	const subSize = 48 << 10
+	const vidSize = 500 << 20
+	entries := []FileEntry{
+		{Index: 0, Path: "Show/[Sub] Ep01.mkv", Size: vidSize},
+		{Index: 1, Path: "Show/[Sub] Ep01.tc.ass", Size: subSize},
+		{Index: 2, Path: "Show/[Sub] Ep01.eng.ass", Size: subSize},
+		{Index: 3, Path: "Show/[Sub] Ep01.sc.ass", Size: subSize},
+	}
+	assert.Equal(t, []int{3, 1}, PickSidecarSubtitles(entries, 0))
+	assert.Nil(t, PickSidecarSubtitles(entries, 99))
+}

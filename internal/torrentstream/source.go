@@ -13,9 +13,20 @@ import (
 	"github.com/nagare-project/nagare/internal/library"
 )
 
+// SourceBackend abstracts session-backed stream operations for Source.
+type SourceBackend interface {
+	MPVPath(infohash string, index int) string
+	Probe(ctx context.Context, infohash string, index int) error
+	Hash16M(ctx context.Context, infohash string, index int) (string, error)
+	Siblings(infohash string, index int) (prev, next *FileChoice)
+	OpenSibling(ctx context.Context, from *Source, dir int) (*Source, error)
+}
+
+var _ SourceBackend = (*session)(nil)
+
 // Source 是一次磁力播放的媒体来源。构造后只读。
 type Source struct {
-	sess     *session
+	backend  SourceBackend
 	item     library.Item
 	infohash string
 	index    int
@@ -27,6 +38,22 @@ type Source struct {
 	subPaths []string
 	// discard 只在合集里换集得到的 Source 上有：窗口最终没换上这一集时把种子换回原来那一集（见 switch.go）。
 	discard func()
+}
+
+// NewSource constructs a read-only Source backed by backend.
+func NewSource(backend SourceBackend, item library.Item, infohash string, index int, subPaths []string, discard func()) *Source {
+	var subs []string
+	if len(subPaths) > 0 {
+		subs = append([]string(nil), subPaths...)
+	}
+	return &Source{
+		backend:  backend,
+		item:     item,
+		infohash: infohash,
+		index:    index,
+		subPaths: subs,
+		discard:  discard,
+	}
 }
 
 // WithMatchHints 返回带上目录作品身份的副本（Source 构造后只读，不就地改）。
@@ -61,11 +88,7 @@ func (s *Source) MatchHints() (int, []string) {
 func (s *session) newSource(subPaths ...string) *Source {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var subs []string
-	if len(subPaths) > 0 {
-		subs = append([]string(nil), subPaths...)
-	}
-	return &Source{sess: s, item: s.item, infohash: s.infohash, index: s.index, subPaths: subs}
+	return NewSource(s, s.item, s.infohash, s.index, subPaths, nil)
 }
 
 // Item 返回走同一条解析链派生的库条目：下游（弹幕匹配、进度回写、看完同步）
@@ -75,18 +98,20 @@ func (s *Source) Item() library.Item { return s.item }
 // MPVPath 返回交给 mpv 的流地址。每次现算：能力段每进程轮换，
 // 缓存下来的 URL 会在轮换后失效。
 func (s *Source) MPVPath() string {
-	base := strings.TrimSuffix(s.sess.engine.streamBase(), "/")
-	return base + "/t/" + s.infohash + "/" + strconv.Itoa(s.index)
+	if s.backend == nil {
+		return ""
+	}
+	return s.backend.MPVPath(s.infohash, s.index)
 }
 
 // Probe 确认这条流仍然可服务。会话被停掉（用户取消、切了另一条磁力）之后
 // 再启动 mpv 只会得到 404，不如在这里就说清楚。
-func (s *Source) Probe(context.Context) error {
-	if s.sess.target(s.infohash, s.index) == nil {
+func (s *Source) Probe(ctx context.Context) error {
+	if s.backend == nil {
 		return errs.New(errs.CategoryTorrent, "torrentstream.probe",
 			"这条磁力的播放会话已经结束", "重新点一次播放")
 	}
-	return nil
+	return s.backend.Probe(ctx, s.infohash, s.index)
 }
 
 // Hash16M 读前 16MB 算 dandanplay 匹配用的 MD5。
@@ -95,7 +120,28 @@ func (s *Source) Probe(context.Context) error {
 // 和磁力两条路上会算出两个哈希。启动期本来就钉住了头部这一段，正常几秒内到齐；
 // 迟迟不到时返回错误，由播放管线降级成「弹幕未匹配」，播放本身不受影响。
 func (s *Source) Hash16M(ctx context.Context) (string, error) {
-	target := s.sess.target(s.infohash, s.index)
+	if s.backend == nil {
+		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
+			"播放会话已结束，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配")
+	}
+	return s.backend.Hash16M(ctx, s.infohash, s.index)
+}
+
+func (s *session) MPVPath(infohash string, index int) string {
+	base := strings.TrimSuffix(s.engine.streamBase(), "/")
+	return base + "/t/" + infohash + "/" + strconv.Itoa(index)
+}
+
+func (s *session) Probe(_ context.Context, infohash string, index int) error {
+	if s.target(infohash, index) == nil {
+		return errs.New(errs.CategoryTorrent, "torrentstream.probe",
+			"这条磁力的播放会话已经结束", "重新点一次播放")
+	}
+	return nil
+}
+
+func (s *session) Hash16M(ctx context.Context, infohash string, index int) (string, error) {
+	target := s.target(infohash, index)
 	if target == nil {
 		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
 			"播放会话已结束，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配")
@@ -114,4 +160,18 @@ func (s *Source) Hash16M(ctx context.Context) (string, error) {
 			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
 	}
 	return sum, nil
+}
+
+func (s *Source) TracePlayback(advancing bool) {
+	if observer, ok := s.backend.(interface{ TraceFilePlayback(int, bool) }); ok {
+		observer.TraceFilePlayback(s.index, advancing)
+	}
+}
+
+// CacheWaitSeconds 返回流后端建议的起播和断流恢复缓存时长。零值沿用播放器默认设置。
+func (s *Source) CacheWaitSeconds() int {
+	if backend, ok := s.backend.(interface{ FileCacheWaitSeconds(int) int }); ok {
+		return backend.FileCacheWaitSeconds(s.index)
+	}
+	return 0
 }

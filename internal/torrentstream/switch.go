@@ -54,18 +54,18 @@ type fileState struct {
 	prio    torrent.PiecePriority
 }
 
-// torrentFileID 是种子里一个文件的 FileID：同一条磁力的同一个文件永远是同一个 id，跨会话可续播。
-func torrentFileID(infohash string, index int) string {
+// TorrentFileID returns the stable FileID for a file inside a torrent across sessions.
+func TorrentFileID(infohash string, index int) string {
 	return "t:" + infohash + "/" + strconv.Itoa(index)
 }
 
 // Siblings 返回这一集在同一个种子里的上一集与下一集（没有的一侧为 nil）。
 // 会话已经结束、这一集已经不能服务、单集种子、这一集认不出集号时两边都是 nil。每集开播时调，只读内存。
 func (s *Source) Siblings() (prev, next *FileChoice) {
-	if s.sess == nil {
+	if s.backend == nil {
 		return nil, nil
 	}
-	return s.sess.siblingChoice(s.infohash, s.index, -1), s.sess.siblingChoice(s.infohash, s.index, 1)
+	return s.backend.Siblings(s.infohash, s.index)
 }
 
 // OpenSibling 把同一个种子里 dir 方向（-1 上一集、1 下一集）的那一集缓冲到能起播，返回它的 Source。
@@ -76,16 +76,27 @@ func (s *Source) OpenSibling(ctx context.Context, dir int) (*Source, error) {
 	if dir == 0 {
 		return nil, errs.New(errs.CategoryInternal, opSwitch, "切集方向无效", "这是 nagare 自身的问题，请反馈")
 	}
-	if s.sess == nil {
+	if s.backend == nil {
 		return nil, errSwitchStopped(dir, nil)
 	}
-	next, err := s.sess.engine.switchFile(ctx, s, dir)
+	next, err := s.backend.OpenSibling(ctx, s, dir)
 	if err != nil {
 		return nil, err
 	}
 	next.anilistID = s.anilistID
 	next.titles = append([]string(nil), s.titles...)
 	return next, nil
+}
+
+func (s *session) Siblings(infohash string, index int) (prev, next *FileChoice) {
+	return s.siblingChoice(infohash, index, -1), s.siblingChoice(infohash, index, 1)
+}
+
+func (s *session) OpenSibling(ctx context.Context, from *Source, dir int) (*Source, error) {
+	if s.engine == nil {
+		return nil, errSwitchStopped(dir, nil)
+	}
+	return s.engine.switchFile(ctx, from, dir)
 }
 
 // Discard 在窗口最终没有换上这一集时调用（换集被取消了、mpv 没切过去）：把种子换回窗口还在播的那一集
@@ -101,11 +112,16 @@ func (s *Source) Discard() {
 
 // switchFile 在 from 所在的会话里换到 dir 方向的那一集。
 func (e *Engine) switchFile(ctx context.Context, from *Source, dir int) (*Source, error) {
+	if e.focused {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, prepareLimit, errPrepareLimit)
+		defer cancel()
+	}
 	e.prepMu.Lock()
 	defer e.prepMu.Unlock()
 
-	sess := from.sess
-	if !e.isCurrent(sess) {
+	sess, _ := from.backend.(*session)
+	if sess == nil || !e.isCurrent(sess) {
 		return nil, errSwitchStopped(dir, nil)
 	}
 	tor := sess.currentTorrent()
@@ -129,8 +145,8 @@ func (e *Engine) switchFile(ctx context.Context, from *Source, dir int) (*Source
 		return nil, errSwitchStopped(dir, nil)
 	}
 	// 要切去的那一集已经是活的（上一次换过去了、窗口却没跟上，还停在旧的一集）：不用重来，等它缓冲好就行
-	if before.index != target.index {
-		if err := sess.startFile(tor, selection{Index: target.index, Item: target.item}); err != nil {
+	if before.index != target.Index {
+		if err := sess.startFile(tor, selection{Index: target.Index, Item: target.Item}); err != nil {
 			sess.restore(back)
 			if sess.isClosed() {
 				return nil, errSwitchStopped(dir, err)
@@ -149,8 +165,11 @@ func (e *Engine) switchFile(ctx context.Context, from *Source, dir int) (*Source
 		return nil, switchFailure(ctx, sess, dir, err)
 	}
 	sess.openGate()
+	sess.mu.Lock()
+	sess.started = started
+	sess.mu.Unlock()
 	sess.logBuffered(tor, time.Since(started), usefulBytesRead(tor)-readBefore)
-	subPaths := sess.downloadSubtitles(ctx, tor, target.index, target.item)
+	subPaths := sess.downloadSubtitles(ctx, tor, target.Index, target.Item)
 	sess.setPhase(PhaseReady)
 	out := sess.newSource(subPaths...)
 	gen := sess.bumpFileGen()
@@ -175,7 +194,7 @@ func windowFile(live fileState, fromIndex int) (fileState, bool) {
 	}
 	// 文件这一级回到放行门槛之后的 Normal（同 session.openGate）；交出过 Source 的都放行过
 	prio := torrent.PiecePriorityNone
-	if r.pm != nil && r.pm.hasOpenedGate() {
+	if r.pm != nil && !r.pm.base.focused && r.pm.hasOpenedGate() {
 		prio = torrent.PiecePriorityNormal
 	}
 	return fileState{file: r.file, index: r.index, item: r.item, pm: r.pm, phase: live.phase, prio: prio}, true
@@ -324,16 +343,16 @@ func (s *session) siblingChoice(infohash string, index, dir int) *FileChoice {
 
 // siblingOf 在候选 cands 里为种子里第 index 个文件挑 dir 方向的邻居集（规则见 episodenav.Pick）。
 //
-// 当前这一集按种子内下标认；候选的 FileID 换成种子内的稳定 id（torrentFileID）再交给 Pick ——
+// 当前这一集按种子内下标认；候选的 FileID 换成种子内的稳定 id（TorrentFileID）再交给 Pick ——
 // 解析链给的软 id 是「文件名|大小|0」，合集里两个子目录下的同名同大小文件会撞成同一个，
 // Pick 按 FileID 跳过当前这一集时就分不清是哪一份。
 func siblingOf(cands []candidate, infohash string, index, dir int) (candidate, bool) {
 	items := make([]library.Item, len(cands))
 	cur := -1
 	for i, c := range cands {
-		items[i] = c.item
-		items[i].FileID = torrentFileID(infohash, c.index)
-		if c.index == index {
+		items[i] = c.Item
+		items[i].FileID = TorrentFileID(infohash, c.Index)
+		if c.Index == index {
 			cur = i
 		}
 	}
@@ -350,6 +369,8 @@ func siblingOf(cands []candidate, infohash string, index, dir int) (candidate, b
 // switchFailure 把换集途中的失败翻成界面上的说法（屏幕提示与错误卡片直接用 UserMsg / Recovery）。
 func switchFailure(ctx context.Context, sess *session, dir int, cause error) error {
 	switch {
+	case errors.Is(context.Cause(ctx), errPrepareLimit):
+		return preparationError(ctx)
 	case ctx.Err() != nil:
 		return errs.Wrap(errs.CategoryTorrent, opSwitch, "切换"+switchWord(dir)+"已取消", "", cause)
 	case sess.ctx.Err() != nil || sess.isClosed():

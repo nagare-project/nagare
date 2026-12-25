@@ -508,6 +508,11 @@ type TorrentConfig struct {
 	// DisableDefaultTrackers 关掉内置 tracker 组。零值 = 启用：这样老的 state.json
 	// 升级上来直接享受内置列表，不用手动改设置。
 	DisableDefaultTrackers bool `json:"disableDefaultTrackers,omitempty"`
+	// DisableAutoUpdateTrackers disables automatic fetching/updating of public tracker lists.
+	// Zero value = enabled by default when default trackers are enabled.
+	DisableAutoUpdateTrackers bool `json:"disableAutoUpdateTrackers,omitempty"`
+	// PeerFilterRuleURL specifies a remote peer-filter rule list URL (empty = built-in rules only).
+	PeerFilterRuleURL string `json:"peerFilterRuleUrl,omitempty"`
 	// PortForwarding：UPnP/NAT-PMP 自动端口映射，默认开（决议 M3-6：开箱连接质量优先）。
 	PortForwarding bool `json:"portForwarding"`
 	// ListenPort 是 BT 监听端口；0 表示交由系统随机分配。

@@ -101,14 +101,18 @@ type readerSpan struct {
 //
 // 计算层与应用层分开：这样窗口逻辑是个纯函数，表驱动测试完全不必构造真实种子。
 type windowInput struct {
-	pieceLength int64
-	fileOffset  int64 // 文件在种子里的起始偏移
-	fileLength  int64
-	firstPiece  int
-	lastPiece   int // 含
-	readers     []readerSpan
-	startup     bool // 是否仍在启动期（起播缓冲中，或放行后 startupWindow 之内）
-	buffering   bool // 起播门槛还没放行（此时 startup 必为真）
+	focused, probing bool
+	budget           int64
+	allowBackground  bool
+	parallelNext     bool
+	pieceLength      int64
+	fileOffset       int64 // 文件在种子里的起始偏移
+	fileLength       int64
+	firstPiece       int
+	lastPiece        int // 含
+	readers          []readerSpan
+	startup          bool // 是否仍在启动期（起播缓冲中，或放行后 startupWindow 之内）
+	buffering        bool // 起播门槛还没放行（此时 startup 必为真）
 }
 
 // pieceAt 把文件内偏移换算成分片下标。
@@ -211,7 +215,7 @@ func (w *windowBuilder) addReader(r readerSpan) {
 // 那一刻才钉上 —— 那时它们仍然排在随后放开的整个文件（Normal）之前。
 func (w *windowBuilder) addStartupPins() {
 	length := w.in.fileLength
-	gateEnd := min(bufferStartBytes, length)
+	gateEnd := min(gateSize(w.in.focused), length)
 	w.raiseBytes(0, gateEnd, torrent.PiecePriorityNow)
 	if w.in.buffering {
 		return
@@ -230,6 +234,21 @@ func (w *windowBuilder) addStartupPins() {
 func computeWindow(in windowInput) map[int]torrent.PiecePriority {
 	w := windowBuilder{in: in, out: make(map[int]torrent.PiecePriority)}
 	if in.pieceLength <= 0 || in.fileLength <= 0 || in.lastPiece < in.firstPiece {
+		return w.out
+	}
+	if in.focused && !in.buffering && !in.probing {
+		w.addPlaybackWindow()
+		return w.out
+	}
+	if in.probing {
+		w.raiseBytes(max(0, in.fileLength-probeTailBytes), in.fileLength, torrent.PiecePriorityNext)
+		w.raiseBytes(0, min(in.fileLength, focusedGateBytes+nextBytes), torrent.PiecePriorityReadahead)
+		for _, reader := range in.readers {
+			if reader.end <= 0 {
+				pos := clampOffset(reader.pos, in.fileLength)
+				w.raise(in.pieceAt(pos), torrent.PiecePriorityNow)
+			}
+		}
 		return w.out
 	}
 	for _, r := range in.readers {
@@ -266,10 +285,12 @@ type readerSlot struct {
 
 // priorityManager 按 torrent + file 共享一套窗口，多个 reader 取并集。
 type priorityManager struct {
-	mu   sync.Mutex
-	base windowInput // 静态部分（readers / startup 每次重算时填）
-	set  prioritySetter
-	now  func() time.Time
+	probeTimer *time.Timer
+	samples    playbackSamples
+	mu         sync.Mutex
+	base       windowInput // 静态部分（readers / startup 每次重算时填）
+	set        prioritySetter
+	now        func() time.Time
 
 	// gateOpenedAt 是起播门槛放行的时刻；零值表示还在缓冲。
 	gateOpenedAt time.Time
@@ -317,6 +338,7 @@ func (pm *priorityManager) openGate() {
 		return
 	}
 	pm.gateOpenedAt = pm.now()
+	pm.base.probing = pm.base.focused
 	pm.apply()
 }
 
@@ -410,6 +432,7 @@ func (pm *priorityManager) close() {
 		idxs = append(idxs, idx)
 	}
 	pm.closed = true
+	pm.stopProbeLocked()
 	pm.touched = make(map[int]struct{})
 	pm.applied = make(map[int]torrent.PiecePriority)
 	pm.mu.Unlock()
@@ -429,6 +452,7 @@ func (pm *priorityManager) reopen() {
 		return
 	}
 	pm.closed = false
+	pm.base.probing = false
 	pm.apply()
 }
 
@@ -455,11 +479,14 @@ func (pm *priorityManager) apply() {
 	for _, idx := range changedByPriority(want, pm.applied) {
 		pm.write(idx, want[idx])
 	}
-	// 离开窗口的分片降回 Normal（不是 None）：它仍属于用户选中的这个文件，
-	// 只是不再紧急。降成 None 会把已经排好的请求整段作废。
+	// 限定预读时撤销窗口外请求，普通模式保留文件的下载优先级。
 	for idx := range pm.applied {
 		if _, ok := want[idx]; !ok {
-			pm.write(idx, torrent.PiecePriorityNormal)
+			priority := torrent.PiecePriorityNormal
+			if in.focused {
+				priority = torrent.PiecePriorityNone
+			}
+			pm.write(idx, priority)
 		}
 	}
 

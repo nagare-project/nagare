@@ -289,3 +289,54 @@ func TestSelectFileAltEpisodeHintForContinuousNumbering(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, got.Need)
 }
+
+func TestSelectFileExportedAndCandidates(t *testing.T) {
+	list := []FileEntry{
+		{Index: 0, Path: yuruCamp(1), Size: 1 << 20},
+		{Index: 1, Path: yuruCampNCOP, Size: 1 << 20},
+		{Index: 2, Path: yuruCamp(2), Size: 2 << 20},
+	}
+	got, err := SelectFile(list, PrepareRequest{EpisodeHint: 2, FileIndex: -1})
+	require.NoError(t, err)
+	assert.False(t, got.Need)
+	assert.Equal(t, 2, got.Index)
+	cands := got.Candidates()
+	require.Len(t, cands, 2)
+	assert.Equal(t, 0, cands[0].Index)
+	assert.Equal(t, 2, cands[1].Index)
+	// Verify returned slice is a copy
+	cands[0].Index = 99
+	assert.Equal(t, 0, got.Candidates()[0].Index)
+}
+
+func TestSeasonHint(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  int
+	}{
+		{"same episode across seasons", []string{"Show S01E02.mkv", "Show S02E02.mkv", "Show S02E03.mkv"}, 1},
+		{"wrong season only", []string{"Show S01E02.mkv"}, -1},
+		{"wrong episode only", []string{"Show S02E03.mkv"}, -1},
+		{"season directories", []string{"Season 1/Show - 02.mkv", "第二季/Show - 02.mkv"}, 1},
+		{"conflicting folder", []string{"Season 1/Show S02E02.mkv"}, -1},
+		{"ambiguous quality", []string{"Show S02E02 [720p].mkv", "Show S02E02 [1080p].mkv"}, -1},
+		{"unmarked in mixed pack", []string{"Show S01E03.mkv", "Show - 02.mkv"}, -1},
+		{"single season batch", []string{"Show - 01.mkv", "Show - 02.mkv"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := 0
+			got, err := selectFile(entries(tc.files...), PrepareRequest{EpisodeHint: 2, SeasonHint: 2, FileIndex: -1, SuggestedFileIndex: &first})
+			require.NoError(t, err)
+			require.Equal(t, tc.want < 0, got.Need)
+			if got.Need {
+				require.Len(t, got.Files, len(tc.files))
+				return
+			}
+			assert.Equal(t, tc.want, got.Index)
+			for _, c := range got.Candidates() {
+				assert.NotContains(t, c.Item.RelativePath, "S01")
+			}
+		})
+	}
+}

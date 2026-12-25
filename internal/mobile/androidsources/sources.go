@@ -6,14 +6,19 @@
 package androidsources
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/nagare-project/nagare/internal/api/sources"
+	"github.com/nagare-project/nagare/internal/httpserver"
 	"github.com/nagare-project/nagare/internal/mobile"
 	"github.com/nagare-project/nagare/internal/netproxy"
 	"github.com/nagare-project/nagare/internal/rules"
@@ -35,21 +40,26 @@ func init() {
 func installExtension(deps mobile.ExtraDeps) error {
 	rulesDir := filepath.Join(deps.DataDir, "rules")
 	torrentCacheDir := filepath.Join(deps.CacheDir, "torrent")
+	dhtCacheDir := filepath.Join(deps.CacheDir, "torrent-dht")
 	defaultDownloadDir := filepath.Join(deps.DataDir, "downloads")
 
 	torrentCfg := deps.Store.TorrentConfig()
 	engine, err := newTorrentEngine(torrentstream.Options{
-		CacheDir:   torrentCacheDir,
-		StreamBase: deps.StreamBase,
+		CacheDir:    torrentCacheDir,
+		DHTCacheDir: dhtCacheDir,
+		Version:     deps.Version,
+		StreamBase:  deps.StreamBase,
 		Config: torrentstream.Config{
-			Seeding:        torrentCfg.Seeding,
-			Trackers:       torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
-			PortForwarding: torrentCfg.PortForwarding,
-			ListenPort:     torrentCfg.ListenPort,
+			Seeding:            torrentCfg.Seeding,
+			Trackers:           torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
+			AutoUpdateTrackers: !torrentCfg.DisableAutoUpdateTrackers,
+			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+			PortForwarding:     torrentCfg.PortForwarding,
+			ListenPort:         torrentCfg.ListenPort,
 		},
 	})
 
-	var downloads *torrentstream.Downloader
+	var downloads *managedDownloads
 	if err != nil {
 		log.Printf("androidsources: 磁力引擎不可用（不影响本地库与目录服务）：%v", err)
 		engine = nil
@@ -57,7 +67,7 @@ func installExtension(deps mobile.ExtraDeps) error {
 		if deps.RegisterStreamHandler != nil {
 			deps.RegisterStreamHandler(engine.Handler())
 		}
-		downloads = newTorrentDownloader(torrentstream.DownloaderOptions{
+		dlOpts := torrentstream.DownloaderOptions{
 			Store: deps.Store,
 			Root:  func() string { return sources.DownloadDir(deps.Store.TorrentConfig(), defaultDownloadDir) },
 			Trackers: func() []string {
@@ -70,8 +80,12 @@ func installExtension(deps mobile.ExtraDeps) error {
 					deps.Lib.IncludeDownloads(root)
 				}
 			},
-		})
-		downloads.Resume()
+			Version:            deps.Version,
+			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+			CacheDir:           deps.CacheDir,
+			AutoUpdateTrackers: func() bool { return !deps.Store.TorrentConfig().DisableAutoUpdateTrackers },
+		}
+		downloads = newManagedDownloads(dlOpts)
 	}
 
 	sourceClient := &http.Client{Timeout: 20 * time.Second, Transport: netproxy.NewSanitizingTransport()}
@@ -118,6 +132,9 @@ func installExtension(deps mobile.ExtraDeps) error {
 
 	if deps.RegisterRoutes != nil {
 		deps.RegisterRoutes(sourcesHandler.Register)
+		deps.RegisterRoutes(func(mux *http.ServeMux) {
+			registerMobileTorrentLifecycleRoutes(mux, deps.Player, engine, downloads)
+		})
 	}
 	if deps.RegisterTorrentSettings != nil {
 		deps.RegisterTorrentSettings(sourcesHandler.TorrentSettings)
@@ -130,6 +147,9 @@ func installExtension(deps mobile.ExtraDeps) error {
 			if engine != nil {
 				engine.Stop()
 			}
+			if downloads != nil {
+				downloads.Suspend()
+			}
 			pluginService.Stop()
 		})
 	}
@@ -137,6 +157,9 @@ func installExtension(deps mobile.ExtraDeps) error {
 		deps.RegisterOnResume(func() {
 			if err := pluginService.StartConfigured(); err != nil {
 				log.Printf("androidsources: 恢复来源插件失败（不影响本地播放）：%v", err)
+			}
+			if downloads != nil {
+				downloads.Resume()
 			}
 		})
 	}
@@ -156,6 +179,208 @@ func installExtension(deps mobile.ExtraDeps) error {
 		})
 	}
 
+	return nil
+}
+
+type mobileTorrentActivity struct {
+	StreamingActive   bool   `json:"streamingActive"`
+	DownloadingActive bool   `json:"downloadingActive"`
+	ActiveTitle       string `json:"activeTitle,omitempty"`
+	DownloadCount     int    `json:"downloadCount"`
+}
+
+func registerMobileTorrentLifecycleRoutes(
+	mux *http.ServeMux,
+	player interface{ Stop() },
+	engine *torrentstream.Engine,
+	downloads *managedDownloads,
+) {
+	mux.HandleFunc("GET /api/mobile/torrent/activity", func(w http.ResponseWriter, _ *http.Request) {
+		var act mobileTorrentActivity
+		var streamTitle string
+		if engine != nil {
+			st := engine.Status()
+			act.StreamingActive = st.Active
+			if st.Active {
+				streamTitle = strings.TrimSpace(st.Name)
+				if streamTitle == "" {
+					streamTitle = strings.TrimSpace(st.FileName)
+				}
+			}
+		}
+		var dlTitle string
+		if downloads != nil {
+			act.DownloadingActive, act.DownloadCount, dlTitle = downloads.ActiveSummary()
+		}
+		if streamTitle != "" {
+			act.ActiveTitle = streamTitle
+		} else {
+			act.ActiveTitle = dlTitle
+		}
+		httpserver.WriteJSON(w, http.StatusOK, act)
+	})
+
+	mux.HandleFunc("POST /api/mobile/torrent/pause", func(w http.ResponseWriter, _ *http.Request) {
+		if player != nil {
+			player.Stop()
+		}
+		if engine != nil {
+			engine.Stop()
+		}
+		if downloads != nil {
+			downloads.Suspend()
+		}
+		httpserver.WriteJSON(w, http.StatusOK, map[string]any{"paused": true})
+	})
+}
+
+type managedDownloads struct {
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	opts        torrentstream.DownloaderOptions
+	dl          *torrentstream.Downloader
+	paused      bool
+	stopped     bool
+}
+
+func newManagedDownloads(opts torrentstream.DownloaderOptions) *managedDownloads {
+	dl := newTorrentDownloader(opts)
+	dl.Resume()
+	return &managedDownloads{opts: opts, dl: dl}
+}
+
+func (m *managedDownloads) Add(ctx context.Context, req torrentstream.DownloadRequest) (torrentstream.DownloadView, error) {
+	m.lifecycleMu.Lock()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
+		return torrentstream.DownloadView{}, errors.New("磁力下载器已关闭")
+	}
+	m.paused = false
+	var created *torrentstream.Downloader
+	if m.dl == nil {
+		created = newTorrentDownloader(m.opts)
+		m.dl = created
+	}
+	dl := m.dl
+	m.mu.Unlock()
+	if created != nil {
+		created.Resume()
+	}
+	m.lifecycleMu.Unlock()
+	return dl.Add(ctx, req)
+}
+
+func (m *managedDownloads) List() []torrentstream.DownloadView {
+	m.mu.Lock()
+	dl := m.dl
+	m.mu.Unlock()
+	if dl != nil {
+		return dl.List()
+	}
+	if m.opts.Store == nil {
+		return []torrentstream.DownloadView{}
+	}
+	recs := m.opts.Store.Downloads()
+	out := make([]torrentstream.DownloadView, 0, len(recs))
+	for _, rec := range recs {
+		v := torrentstream.DownloadView{Download: rec}
+		if rec.State == store.DownloadDone {
+			v.BytesDone = rec.Size
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (m *managedDownloads) Remove(id string) (bool, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	dl := m.dl
+	stopped := m.stopped
+	m.mu.Unlock()
+	if dl != nil {
+		return dl.Remove(id)
+	}
+	if stopped {
+		return false, nil
+	}
+	return torrentstream.RemoveStoredDownload(m.opts.Store, id)
+}
+
+func (m *managedDownloads) ActiveSummary() (active bool, count int, title string) {
+	m.mu.Lock()
+	paused := m.paused || m.stopped
+	dl := m.dl
+	m.mu.Unlock()
+	if paused || dl == nil {
+		return false, 0, ""
+	}
+	for _, item := range dl.List() {
+		if !item.Active() {
+			continue
+		}
+		count++
+		if title == "" {
+			title = strings.TrimSpace(item.Name)
+			if title == "" {
+				title = strings.TrimSpace(item.Title)
+			}
+		}
+	}
+	return count > 0, count, title
+}
+
+func (m *managedDownloads) Suspend() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	m.paused = true
+	dl := m.dl
+	m.dl = nil
+	m.mu.Unlock()
+	if dl != nil {
+		_ = dl.Close()
+	}
+}
+
+func (m *managedDownloads) Resume() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.paused = false
+	var created *torrentstream.Downloader
+	if m.dl == nil {
+		created = newTorrentDownloader(m.opts)
+		m.dl = created
+	}
+	m.mu.Unlock()
+	if created != nil {
+		created.Resume()
+	}
+}
+
+func (m *managedDownloads) Close() error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	m.stopped = true
+	dl := m.dl
+	m.dl = nil
+	m.mu.Unlock()
+	if dl != nil {
+		return dl.Close()
+	}
 	return nil
 }
 

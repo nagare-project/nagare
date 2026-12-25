@@ -13,7 +13,13 @@ const settings = {
   mpv: { found: false, install: { command: 'brew install mpv', url: 'https://mpv.io/installation/', note: '' } },
   animego: { loggedIn: false, baseUrl: 'https://account.example' },
   background: { mode: 'dock' }, player: { anime4k: 'off' },
-  torrent: { enabled: true, seeding: false, trackers: [], useDefaultTrackers: true, defaultTrackers: [], portForwarding: true, listenPort: 6881, cacheDir: '/cache', cacheBytes: 0, downloadDir: '/Users/you/Downloads/nagare', downloadDirIsDefault: true },
+  torrent: {
+    enabled: true, seeding: false, trackers: [], useDefaultTrackers: true, defaultTrackers: [],
+    autoUpdateTrackers: true, peerFilterRuleUrl: '', portForwarding: true, listenPort: 6881,
+    cacheDir: '/cache', cacheBytes: 0, downloadDir: '/Users/you/Downloads/nagare', downloadDirIsDefault: true,
+    restartRequired: false, engine: 'anacrolix', engineFallbackReason: '',
+    diagnostics: { ipv6Available: true, proxyDetected: false, proxyBypassHint: '' },
+  },
 }
 
 /** 设置载荷里的封面缓存占用；null = 这次运行没有封面缓存；undefined = 旧后端没有这个字段 */

@@ -247,3 +247,14 @@ v3.10.2（修订 `9bdd052`）的 `seanime-web` 组件布局、尺寸和配色，
 发现、列表与放送页的静态演示封面及横幅来自 AniList 公开媒体元数据中的图片地址。
 图片权利归各自权利人所有，不适用 nagare 的代码许可证；逐项来源见
 [`frontend/public/demo-art/SOURCES.md`](frontend/public/demo-art/SOURCES.md)。
+
+## 桌面端捆绑的 rqbit
+
+macOS、Windows 与 Linux 发布包（除 Android / iOS 外的桌面分发包）会随包捆绑独立可执行文件 `rqbit`
+（[`scripts/release/rqbit.lock`](scripts/release/rqbit.lock)），作为边下边播的外部加速进程运行，不与
+nagare 静态或动态链接。
+
+| | |
+| --- | --- |
+| 来源 | [ikatson/rqbit](https://github.com/ikatson/rqbit)（钉死版本见 [`scripts/release/rqbit.lock`](scripts/release/rqbit.lock)） |
+| 许可证 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) |

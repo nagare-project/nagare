@@ -48,11 +48,11 @@ func TestSiblingOfWithinPack(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := siblingOf(cands, ih, tc.index, tc.dir)
 			if tc.want < 0 {
-				assert.False(t, ok, "不该有邻居，却挑到了 %d", got.index)
+				assert.False(t, ok, "不该有邻居，却挑到了 %d", got.Index)
 				return
 			}
 			require.True(t, ok)
-			assert.Equal(t, tc.want, got.index)
+			assert.Equal(t, tc.want, got.Index)
 		})
 	}
 }
@@ -83,4 +83,8 @@ func TestZeroSourceHasNoSiblings(t *testing.T) {
 	_, err = src.OpenSibling(context.Background(), 0)
 	require.ErrorAs(t, err, &ce)
 	assert.Equal(t, errs.CategoryInternal, ce.Category)
+}
+
+func TestTorrentFileID(t *testing.T) {
+	assert.Equal(t, "t:"+testInfohash+"/3", TorrentFileID(testInfohash, 3))
 }

@@ -298,3 +298,14 @@ func TestPurgeCacheRetriesWhileFilesAreBusy(t *testing.T) {
 	require.NoError(t, engine.purgeCache())
 	assert.Equal(t, 4, calls, "前三次被占用都应重试")
 }
+
+func TestBackendInfoAndDirBytes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "torrent")
+	engine := newTestEngine(t, dir)
+	assert.Equal(t, BackendInfo{Engine: "anacrolix"}, engine.BackendInfo())
+
+	sub := filepath.Join(dir, "nested")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(sub, "a.bin"), make([]byte, 1234), 0o600))
+	assert.Equal(t, int64(1234), DirBytes(dir))
+}

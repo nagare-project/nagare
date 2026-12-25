@@ -19,10 +19,12 @@ const eventBufferSize = 64
 
 // State 是播放状态的最近快照。进程死后保留最后已知值 —— 观看进度回写靠它。
 type State struct {
-	TimePos  float64 // 当前播放位置（秒）
-	Duration float64 // 总时长（秒），文件加载前为 0
-	Paused   bool    // 是否暂停
-	Path     string  // 正在播放的文件路径
+	CacheSeconds float64
+	Buffering    bool
+	TimePos      float64 // 当前播放位置（秒）
+	Duration     float64 // 总时长（秒），文件加载前为 0
+	Paused       bool    // 是否暂停
+	Path         string  // 正在播放的文件路径
 }
 
 // observedProps 是 Launch 后自动观察的属性。顺序固定，观察 id 从 1 递增，
@@ -35,6 +37,8 @@ var observedProps = []struct {
 	{2, "pause"},
 	{3, "duration"},
 	{4, "eof-reached"},
+	{5, "demuxer-cache-duration"},
+	{6, "paused-for-cache"},
 }
 
 // Player 管一个 mpv 进程与它的 IPC 连接。所有方法并发安全。

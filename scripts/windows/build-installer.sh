@@ -37,6 +37,20 @@ cp -R "$mpv_dir" "$stage/mpv"
 plugin_dir="$root/dist/source-plugin/Windows_x86_64"
 [ -d "$plugin_dir" ] || { echo "缺少 ${plugin_dir}，先跑 scripts/release/fetch-source-plugin.sh windows amd64" >&2; exit 1; }
 cp -R "$plugin_dir" "$stage/nagare-source"
+# 捆绑的 rqbit 磁力引擎：nagare.exe 旁边的 rqbit.exe（rqbit.lock 未钉版本时不存在，运行时回落内置引擎）
+rqbit_lock="$root/scripts/release/rqbit.lock"
+rqbit_version=""
+if [ -f "$rqbit_lock" ]; then
+  rqbit_version=$(grep -E '^version=' "$rqbit_lock" | head -1 | cut -d= -f2- | tr -d '[:space:]' || true)
+fi
+rqbit_dir="$root/dist/rqbit/Windows_x86_64"
+[ -d "$rqbit_dir" ] || { echo "缺少 ${rqbit_dir}，先跑 scripts/release/fetch-rqbit.sh windows amd64" >&2; exit 1; }
+if [ -f "$rqbit_dir/rqbit.exe" ]; then
+  cp "$rqbit_dir/rqbit.exe" "$stage/rqbit.exe"
+elif [ -n "$rqbit_version" ] && [ "${NAGARE_ALLOW_MISSING_RQBIT:-0}" != "1" ]; then
+  echo "rqbit.lock 已钉版本（${rqbit_version}），但缺少 $rqbit_dir/rqbit.exe；先跑 scripts/release/fetch-rqbit.sh windows amd64" >&2
+  exit 1
+fi
 # WebView2 Evergreen Bootstrapper（fetch-webview2.sh 钉了 sha256）：两处注册表都没有运行时，安装时才跑它
 webview2="$root/dist/webview2/MicrosoftEdgeWebview2Setup.exe"
 [ -f "$webview2" ] || { echo "缺少 $webview2，先跑 scripts/windows/fetch-webview2.sh" >&2; exit 1; }

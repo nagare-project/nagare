@@ -1,6 +1,7 @@
 {
   "success": true,
   "data": {
+    "autoUpdateTrackers": true,
     "cacheBytes": 0,
     "cacheDir": "/data/nagare/cache/torrent",
     "defaultTrackers": [
@@ -21,10 +22,18 @@
       "http://tracker.renfei.net:8080/announce",
       "https://tracker.7471.top:443/announce"
     ],
+    "diagnostics": {
+      "ipv6Available": true,
+      "proxyDetected": false,
+      "proxyBypassHint": ""
+    },
     "downloadDir": "/home/you/Downloads/nagare",
     "downloadDirIsDefault": true,
     "enabled": true,
+    "engine": "anacrolix",
+    "engineFallbackReason": "",
     "listenPort": 47850,
+    "peerFilterRuleUrl": "",
     "portForwarding": true,
     "restartRequired": false,
     "seeding": true,

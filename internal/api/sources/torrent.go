@@ -145,6 +145,10 @@ func (h *Handler) torrentCacheClear(w http.ResponseWriter, _ *http.Request) {
 	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"cacheBytes": h.deps.Torrent.CacheBytes()})
 }
 
+type backendInfoProvider interface {
+	BackendInfo() torrentstream.BackendInfo
+}
+
 // torrentConfig 落盘用户配置并更新引擎。端口与端口映射类改动在没有播放会话时
 // 会就地重建引擎，正在播时不动 —— 那种情况如实回 restartRequired，绝不假装已生效。
 func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
@@ -155,6 +159,8 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 		Seeding            *bool     `json:"seeding"`
 		Trackers           *[]string `json:"trackers"`
 		UseDefaultTrackers *bool     `json:"useDefaultTrackers"`
+		AutoUpdateTrackers *bool     `json:"autoUpdateTrackers"`
+		PeerFilterRuleURL  *string   `json:"peerFilterRuleUrl"`
 		PortForwarding     *bool     `json:"portForwarding"`
 		ListenPort         *int      `json:"listenPort"`
 		// DownloadDir 空串表示恢复默认目录；非空必须是绝对路径（只影响之后的新下载）
@@ -178,6 +184,14 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		*req.DownloadDir = dir
 	}
+	if req.PeerFilterRuleURL != nil {
+		cleanURL, problem := validatePeerFilterRuleURL(*req.PeerFilterRuleURL)
+		if problem != "" {
+			httpserver.WriteError(w, http.StatusBadRequest, problem)
+			return
+		}
+		*req.PeerFilterRuleURL = cleanURL
+	}
 	// tracker 的合法性判定只有一份实现（引擎侧），在边界上复用它，
 	// 这样被丢掉的行能当场告诉用户，而不是静默消失。
 	var rejected []string
@@ -196,6 +210,12 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.UseDefaultTrackers != nil {
 			c.DisableDefaultTrackers = !*req.UseDefaultTrackers
+		}
+		if req.AutoUpdateTrackers != nil {
+			c.DisableAutoUpdateTrackers = !*req.AutoUpdateTrackers
+		}
+		if req.PeerFilterRuleURL != nil {
+			c.PeerFilterRuleURL = *req.PeerFilterRuleURL
 		}
 		if req.PortForwarding != nil {
 			c.PortForwarding = *req.PortForwarding
@@ -223,14 +243,24 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 	httpserver.WriteJSON(w, http.StatusOK, view)
 }
 
+func validatePeerFilterRuleURL(raw string) (string, string) {
+	clean, err := torrentstream.ValidatePeerFilterRuleURL(raw)
+	if err != nil {
+		return "", "Peer 过滤规则地址必须是有效的公网 https:// 网址（不能超过 2048 个字符，且不能包含换行、账号信息或本机/内网地址）"
+	}
+	return clean, ""
+}
+
 // engineConfig 把持久化配置翻成引擎配置。两个类型故意不共用：store 管落盘形状，
 // torrentstream 管运行时形状，各自可以独立演进而不牵动对方。
 func engineConfig(c store.TorrentConfig) torrentstream.Config {
 	return torrentstream.Config{
-		Seeding:        c.Seeding,
-		Trackers:       torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers),
-		PortForwarding: c.PortForwarding,
-		ListenPort:     c.ListenPort,
+		Seeding:            c.Seeding,
+		Trackers:           torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers),
+		AutoUpdateTrackers: !c.DisableAutoUpdateTrackers,
+		PeerFilterRuleURL:  c.PeerFilterRuleURL,
+		PortForwarding:     c.PortForwarding,
+		ListenPort:         c.ListenPort,
 	}
 }
 
@@ -241,12 +271,26 @@ func torrentView(c store.TorrentConfig, eng TorrentAPI, cacheDir, defaultDownloa
 	if trackers == nil {
 		trackers = []string{} // 前端要数组，不要 null
 	}
+	engine := ""
+	engineFallbackReason := ""
+	if eng != nil {
+		engine = "anacrolix"
+		if p, ok := eng.(backendInfoProvider); ok {
+			info := p.BackendInfo()
+			if info.Engine != "" {
+				engine = info.Engine
+			}
+			engineFallbackReason = info.FallbackReason
+		}
+	}
 	view := map[string]any{
 		"enabled":              eng != nil,
 		"seeding":              c.Seeding,
 		"trackers":             trackers,
 		"useDefaultTrackers":   !c.DisableDefaultTrackers,
 		"defaultTrackers":      append([]string(nil), torrentstream.DefaultTrackers...),
+		"autoUpdateTrackers":   !c.DisableAutoUpdateTrackers,
+		"peerFilterRuleUrl":    c.PeerFilterRuleURL,
 		"portForwarding":       c.PortForwarding,
 		"listenPort":           c.ListenPort,
 		"cacheDir":             cacheDir,
@@ -254,6 +298,9 @@ func torrentView(c store.TorrentConfig, eng TorrentAPI, cacheDir, defaultDownloa
 		"downloadDir":          DownloadDir(c, defaultDownloadDir),
 		"downloadDirIsDefault": strings.TrimSpace(c.DownloadDir) == "",
 		"restartRequired":      false,
+		"engine":               engine,
+		"engineFallbackReason": engineFallbackReason,
+		"diagnostics":          defaultDiagnostics(),
 	}
 	if eng != nil {
 		view["cacheBytes"] = eng.CacheBytes()

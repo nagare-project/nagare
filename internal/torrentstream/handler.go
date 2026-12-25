@@ -8,6 +8,7 @@ package torrentstream
 import (
 	"context"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"path/filepath"
@@ -27,9 +28,10 @@ const (
 
 // streamTarget 是流处理器对「当前可服务的媒体」的全部需求。
 type streamTarget struct {
-	name string
-	size int64
-	open func(ctx context.Context, startAt int64) (io.ReadSeekCloser, error)
+	focused bool
+	name    string
+	size    int64
+	open    func(ctx context.Context, startAt int64) (io.ReadSeekCloser, error)
 	// openHead 开一个只读文件头 n 字节的 reader（弹幕哈希用）：它的优先级窗口与预读
 	// 都不越过 n，续播时不会拿 16MB 之后用不上的字节去和 mpv 的读位置抢带宽。
 	// 流处理器用不到它，测试替身可以不填。
@@ -61,7 +63,9 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	// 按 Range 起点开 reader：优先级窗口在 ServeContent 解析请求之前就挪到
 	// 请求区间，分片请求早一步发出去。
-	body, err := target.open(r.Context(), rangeStart(r.Header.Get("Range"), target.size))
+	offset := rangeStart(r.Header.Get("Range"), target.size)
+	started := time.Now()
+	body, err := target.open(r.Context(), offset)
 	if err != nil {
 		streamNotFound(w)
 		return
@@ -77,13 +81,20 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// io.CopyN -> body.Read() 阻塞期间卡住 FFmpeg 的 http_seek_internal（不收 206 头不关旧连接）。
 	// modtime 传零值：种子内容不可变，没有条件请求可谈。
 	// mpv 退出导致的读中断由 r.Context() 收敛，不是错误，不记日志。
-	http.ServeContent(&flushHeaderWriter{ResponseWriter: w}, r, target.name, time.Time{}, body)
+	writer := &flushHeaderWriter{ResponseWriter: w}
+	if target.focused {
+		writer.firstChunk = func() {
+			log.Printf("torrent: focused event=stream_first_byte index=%d offset=%d remaining=%d wait_ms=%d", index, offset, target.size-offset, time.Since(started).Milliseconds())
+		}
+	}
+	http.ServeContent(writer, r, target.name, time.Time{}, body)
 }
 
 // flushHeaderWriter 在 WriteHeader 后立刻把响应头 flush 出去，同时保持 Unwrap 与 Flusher 兼容。
 type flushHeaderWriter struct {
 	http.ResponseWriter
 	wroteHeader bool
+	firstChunk  func()
 }
 
 func (w *flushHeaderWriter) WriteHeader(code int) {
@@ -102,6 +113,10 @@ func (w *flushHeaderWriter) WriteHeader(code int) {
 func (w *flushHeaderWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
+	}
+	if len(p) > 0 && w.firstChunk != nil {
+		w.firstChunk()
+		w.firstChunk = nil
 	}
 	return w.ResponseWriter.Write(p)
 }
@@ -240,9 +255,13 @@ func (s *session) target(infohash string, index int) *streamTarget {
 	default:
 		return nil
 	}
+	if pm == nil && s.engine != nil && s.engine.focused {
+		return nil
+	}
 	return &streamTarget{
-		name: name,
-		size: file.Length(),
+		focused: pm != nil && pm.base.focused,
+		name:    name,
+		size:    file.Length(),
 		open: func(ctx context.Context, startAt int64) (io.ReadSeekCloser, error) {
 			return openReader(ctx, file, pm, startAt, 0), nil
 		},
@@ -292,7 +311,7 @@ func waitHeadPiecesComplete(ctx context.Context, file *torrent.File, limit int64
 	last := min(int((end-1)/pieceLen), tor.NumPieces()-1)
 	ready := func() bool {
 		for idx := first; idx <= last; idx++ {
-			if tor.PieceBytesMissing(idx) != 0 {
+			if !tor.PieceState(idx).Complete {
 				return false
 			}
 		}
@@ -319,13 +338,17 @@ func waitHeadPiecesComplete(ctx context.Context, file *torrent.File, limit int64
 func openReader(ctx context.Context, file *torrent.File, pm *priorityManager, startAt, end int64) io.ReadSeekCloser {
 	r := file.NewReader()
 	r.SetContext(ctx)
-	r.SetResponsive()
+	if pm == nil || !pm.base.focused {
+		r.SetResponsive()
+	}
 	if end > 0 {
 		// anacrolix 自己也会按预读把读位置之后的分片抬到 Readahead；有上界的 reader
 		// 预读到上界为止，否则读到 16MB 附近时还会去要后面 5MB 用不上的数据。
 		r.SetReadaheadFunc(func(rc torrent.ReadaheadContext) int64 {
 			return max(min(readerReadahead, end-rc.CurrentPos), 1)
 		})
+	} else if pm != nil && pm.base.focused {
+		r.SetReadahead(1)
 	} else {
 		r.SetReadahead(readerReadahead)
 	}

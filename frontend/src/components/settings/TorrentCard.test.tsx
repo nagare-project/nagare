@@ -14,7 +14,7 @@ const endpoints = vi.hoisted(() => ({
 }))
 vi.mock('../../lib/endpoints', () => endpoints)
 
-import { ENGINE_DOWN_HINT, PORT_HINT, TorrentCard } from './TorrentCard'
+import { ENGINE_DOWN_HINT, PEER_FILTER_URL_HINT, PORT_HINT, TorrentCard } from './TorrentCard'
 
 const SETTINGS: TorrentSettings = {
   enabled: true,
@@ -22,6 +22,8 @@ const SETTINGS: TorrentSettings = {
   trackers: [],
   useDefaultTrackers: true,
   defaultTrackers: ['udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce'],
+  autoUpdateTrackers: true,
+  peerFilterRuleUrl: '',
   portForwarding: true,
   listenPort: 6881,
   cacheDir: '/Users/you/Library/Application Support/nagare/cache/torrent',
@@ -29,6 +31,13 @@ const SETTINGS: TorrentSettings = {
   downloadDir: '/Users/you/Downloads/nagare',
   downloadDirIsDefault: true,
   restartRequired: false,
+  engine: 'anacrolix',
+  engineFallbackReason: '',
+  diagnostics: {
+    ipv6Available: true,
+    proxyDetected: false,
+    proxyBypassHint: '',
+  },
 }
 
 function configResult(overrides: Partial<TorrentConfigData> = {}): TorrentConfigData {
@@ -155,7 +164,7 @@ describe('TorrentCard · 受控行为', () => {
     )
   })
 
-  it('保存把六项一起发出去；tracker 按行拆分并丢掉空行；下载目录留空表示用默认目录', async () => {
+  it('保存把八项一起发出去；tracker 按行拆分并丢掉空行；下载目录留空表示用默认目录', async () => {
     const { container, onReload } = await mountCard()
     await act(async () => {
       toggle(container, '持续做种').click()
@@ -169,10 +178,55 @@ describe('TorrentCard · 受控行为', () => {
       listenPort: 6881,
       trackers: ['udp://a.invalid:80', 'udp://b.invalid:80'],
       useDefaultTrackers: true,
+      autoUpdateTrackers: true,
+      peerFilterRuleUrl: '',
       downloadDir: '',
     })
     expect(onReload).toHaveBeenCalledTimes(1)
     expect(status(container)).toBe('已保存')
+  })
+
+  it('自动更新公共 tracker 与 Peer 过滤规则地址可编辑、校验与保存', async () => {
+    endpoints.updateTorrentConfig.mockResolvedValue(
+      configResult({ autoUpdateTrackers: false, peerFilterRuleUrl: 'https://example.com/peers.txt' }),
+    )
+    const { container } = await mountCard()
+    expect(toggle(container, '自动更新公共 tracker').getAttribute('aria-checked')).toBe('true')
+
+    await act(async () => {
+      toggle(container, '自动更新公共 tracker').click()
+    })
+    await type(field(container, 'torrent-peer-filter-rule-url'), '  https://example.com/peers.txt  ')
+    expect(container.querySelector('.torrent-dirty')?.textContent).toBe('有未保存的改动')
+
+    await submit(container)
+    expect(endpoints.updateTorrentConfig).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        autoUpdateTrackers: false,
+        peerFilterRuleUrl: 'https://example.com/peers.txt',
+      }),
+    )
+    expect(field<HTMLInputElement>(container, 'torrent-peer-filter-rule-url').value).toBe('https://example.com/peers.txt')
+    expect(container.querySelector('.torrent-dirty')).toBeNull()
+  })
+
+  it.each<[string]>([
+    ['http://example.com/peers.txt'],
+    ['file:///etc/passwd'],
+    ['javascript:alert(1)'],
+    ['https://'],
+    ['https:///missing-host'],
+    ['https://user:pass@example.com/peers.txt'],
+    ['https://user@example.com/peers.txt'],
+    ['https://@example.com/peers.txt'],
+    ['not-a-url'],
+    [`https://example.com/${'a'.repeat(2040)}`],
+  ])('非法 Peer 过滤规则地址 %j 不发请求，给出中文说明', async (rawUrl) => {
+    const { container } = await mountCard()
+    await type(field(container, 'torrent-peer-filter-rule-url'), rawUrl)
+    await submit(container)
+    expect(endpoints.updateTorrentConfig).not.toHaveBeenCalled()
+    expect(container.querySelector('.result--err[role="status"]')?.textContent).toBe(PEER_FILTER_URL_HINT)
   })
 
   it('保存后以后端返回值回填，「未保存」提示消失', async () => {
@@ -483,8 +537,10 @@ describe('TorrentCard · 引擎不可用', () => {
 
     expect(toggle(container, '持续做种').disabled).toBe(true)
     expect(toggle(container, '自动端口映射').disabled).toBe(true)
+    expect(toggle(container, '自动更新公共 tracker').disabled).toBe(true)
     expect(field<HTMLInputElement>(container, 'torrent-listen-port').disabled).toBe(true)
     expect(field<HTMLTextAreaElement>(container, 'torrent-trackers').disabled).toBe(true)
+    expect(field<HTMLInputElement>(container, 'torrent-peer-filter-rule-url').disabled).toBe(true)
     expect(field<HTMLInputElement>(container, 'torrent-download-dir').disabled).toBe(true)
     expect(button(container, '浏览…').disabled).toBe(true)
     expect(button(container, '保存').disabled).toBe(true)
@@ -494,5 +550,33 @@ describe('TorrentCard · 引擎不可用', () => {
   it('引擎正常时不出这条提示', async () => {
     const { container } = await mountCard()
     expect(container.querySelector('.alert-warn')).toBeNull()
+  })
+})
+
+describe('TorrentCard · 引擎状态与网络诊断', () => {
+  it('展示当前磁力引擎与 IPv6 状态', async () => {
+    const { container } = await mountCard({
+      ...SETTINGS,
+      engine: 'rqbit',
+      diagnostics: { ipv6Available: true, proxyDetected: false, proxyBypassHint: '' },
+    })
+    expect(container.textContent).toContain('当前磁力引擎：rqbit')
+    expect(container.textContent).toContain('IPv6：可用')
+  })
+
+  it('展示引擎回退原因与代理绕过提示', async () => {
+    const { container } = await mountCard({
+      ...SETTINGS,
+      engine: 'anacrolix',
+      engineFallbackReason: 'rqbit 绑定端口失败',
+      diagnostics: {
+        ipv6Available: false,
+        proxyDetected: true,
+        proxyBypassHint: '检测到本地代理环境变量，请绕过 BT 流量。',
+      },
+    })
+    expect(container.textContent).toContain('IPv6：不可用（仅 IPv4）')
+    expect(container.textContent).toContain('磁力引擎已回退到 anacrolix：rqbit 绑定端口失败')
+    expect(container.textContent).toContain('检测到本地代理环境变量，请绕过 BT 流量。')
   })
 })

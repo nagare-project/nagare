@@ -155,6 +155,32 @@ test.describe('宽屏（1440px）', () => {
     await expect(page).toHaveURL((url) => url.pathname === '/anime/stardust')
   })
 
+  test('完结作品选择第二季第 2 集，跳过做种更多的第一季合集', async ({ page }) => {
+    await page.route('**/api/anime/1001', async route => {
+      const response = await route.fetch()
+      const body = await response.json()
+      await route.fulfill({ response, json: { ...body, data: { ...body.data, title: '星屑的旅人 第二季', status: 'FINISHED' } } })
+    })
+    await page.route('**/api/source-plugin', route => route.fulfill({ json: { success: true, data: {
+      config: { enabled: true }, status: { phase: 'ready', manifest: { capabilities: ['bt_releases'] } },
+      sources: [{ id: 'bt', kind: 'bt', name: '测试', enabled: true, tier: 1 }],
+    } } }))
+    const release = (season: number) => ({ event: 'item', item: {
+      title: '星屑的旅人 第' + (season === 1 ? '一' : '二') + '季 [01-12] BDRip', source: 'plugin:bt', kind: 'batch', season,
+      seeders: season === 1 ? 100 : 3, torrentUrl: 'https://tracker.invalid/' + season + '.torrent',
+      magnet: '', episodeRange: { low: 1, high: 12 },
+    } })
+    await page.route('**/api/search/plugin?*', route => route.fulfill({
+      contentType: 'application/x-ndjson',
+      body: [{ event: 'scope', scope: 'all' }, release(1), release(2), { event: 'done' }].map(event => JSON.stringify(event)).join('\n') + '\n',
+    }))
+    await openApp(page, ENTRY)
+    await page.getByRole('tab', { name: '在线播放' }).click()
+    const started = page.waitForRequest('**/api/torrent/play', { timeout: 6000 })
+    await page.getByRole('button', { name: '从本地插件查找第 2 集', exact: true }).click()
+    expect((await started).postDataJSON()).toMatchObject({ episodeHint: 2, seasonHint: 2, torrentUrl: 'https://tracker.invalid/2.torrent' })
+  })
+
   test('在线播放标签照常可用：切过去面板出现，没有错误', async ({ page }) => {
     const problems = watchProblems(page)
     await openApp(page, ENTRY)

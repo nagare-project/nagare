@@ -1,23 +1,31 @@
 package com.nagare.app.core
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.AssetManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.nagare.app.BuildConfig
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -27,12 +35,17 @@ import kotlinx.serialization.json.Json
 /**
  * App-scoped manager for the embedded Go core lifecycle.
  *
- * Automatically hooks [ProcessLifecycleOwner] so backgrounding suspends the loopback listener
- * and returning to the foreground resumes it cleanly.
+ * Automatically hooks [ProcessLifecycleOwner] and coordinates [TorrentForegroundService] via
+ * [TorrentForegroundCoordinator] so backgrounding suspends the loopback listener immediately
+ * when idle, or keeps it alive via a foreground service while torrent streaming/downloading
+ * is active.
  */
 class NagareCoreManager(
     private val bridge: CoreBridge = NativeCoreBridge,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val activityClient: TorrentActivityClient = HttpTorrentActivityClient(),
+    private val serviceControllerOverride: TorrentServiceController? = null,
+    private val activityPollIntervalMs: Long = DEFAULT_ACTIVITY_POLL_INTERVAL_MS,
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -43,9 +56,21 @@ class NagareCoreManager(
     private val transitionMutex = Mutex()
     private val lifecycleAttached = AtomicBoolean(false)
     private val desiredForeground = AtomicBoolean(true)
+    private val activityEpoch = AtomicLong(0L)
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var defaultServiceController: TorrentServiceController? = null
 
     @Volatile
     private var started = false
+
+    @Volatile
+    private var skipNextStopWorkCallback = false
+
+    private var activityMonitorJob: Job? = null
 
     val hasStartedOnce: Boolean
         get() = started
@@ -58,6 +83,44 @@ class NagareCoreManager(
 
     val currentEndpoint: CoreEndpoint?
         get() = (_state.value as? CoreState.Running)?.endpoint
+
+    private val coordinator = TorrentForegroundCoordinator(
+        actions = object : TorrentLifecycleActions {
+            override fun suspendCore(): Boolean = suspendCoreLocked()
+
+            override fun resumeCore() {
+                resumeCoreLocked()
+            }
+
+            override fun startForegroundService(
+                mode: TorrentForegroundMode,
+                activity: TorrentActivitySnapshot,
+            ) {
+                resolveServiceController()?.startOrUpdate(mode, activity)
+            }
+
+            override fun updateForegroundService(
+                mode: TorrentForegroundMode,
+                activity: TorrentActivitySnapshot,
+            ) {
+                resolveServiceController()?.updateNotification(mode, activity)
+            }
+
+            override fun stopForegroundService() {
+                resolveServiceController()?.stop()
+            }
+
+            override fun stopActiveTorrentWork() {
+                if (skipNextStopWorkCallback) return
+                val ep = currentEndpoint ?: return
+                scope.launch {
+                    activityClient.stopActiveWork(ep)
+                }
+            }
+        },
+    )
+
+    val torrentCoordinatorState: StateFlow<TorrentCoordinatorState> = coordinator.state
 
     private val processObserver = object : DefaultLifecycleObserver {
         override fun onStart(owner: LifecycleOwner) {
@@ -82,9 +145,12 @@ class NagareCoreManager(
         memoryLimitMiB: Long = CoreStartConfig.DEFAULT_MEMORY_LIMIT_MIB,
         attachProcessLifecycle: Boolean = true,
     ) {
-        val appContext = context.applicationContext
-        val dataDir = File(appContext.filesDir, "nagare").apply { mkdirs() }
-        val cacheDir = File(appContext.cacheDir, "nagare").apply { mkdirs() }
+        val resolvedAppContext = context.applicationContext
+        appContext = resolvedAppContext
+        coordinator.onNotificationPermissionUpdated(hasNotificationPermission(resolvedAppContext))
+
+        val dataDir = File(resolvedAppContext.filesDir, "nagare").apply { mkdirs() }
+        val cacheDir = File(resolvedAppContext.cacheDir, "nagare").apply { mkdirs() }
 
         if (attachProcessLifecycle) {
             attachToProcessLifecycle()
@@ -100,7 +166,7 @@ class NagareCoreManager(
         scope.launch {
             transitionMutex.withLock {
                 if (started) return@withLock
-                val bundled = prepareBundledSource(appContext, dataDir)
+                val bundled = prepareBundledSource(resolvedAppContext, dataDir)
                 val resolvedConfig = if (bundled != null) {
                     baseConfig.copy(
                         bundledSourceExecutable = bundled.first,
@@ -134,12 +200,13 @@ class NagareCoreManager(
     }
 
     /**
-     * Suspends the embedded HTTP listener while the app is in the background.
+     * Suspends the embedded HTTP listener while the app is in the background,
+     * deferring suspension if torrent streaming or downloading is currently active.
      */
     fun suspendCore() {
         desiredForeground.set(false)
         scope.launch {
-            suspendBlocking()
+            suspendIfBackgroundedBlocking()
         }
     }
 
@@ -149,7 +216,77 @@ class NagareCoreManager(
     fun resumeCore() {
         desiredForeground.set(true)
         scope.launch {
-            resumeBlocking()
+            resumeIfForegroundedBlocking()
+        }
+    }
+
+    /**
+     * Triggers an immediate poll of torrent streaming/download activity.
+     */
+    fun refreshTorrentActivity() {
+        scope.launch {
+            pollActivityOnce()
+        }
+    }
+
+    /**
+     * Returns whether `POST_NOTIFICATIONS` is granted (always true below Android 13).
+     */
+    fun hasNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * Returns true when a soft permission prompt is recommended on Android 13+ without blocking playback.
+     */
+    fun isNotificationPermissionPromptNeeded(): Boolean =
+        coordinator.currentState().notificationPermissionPromptNeeded
+
+    fun refreshNotificationPermission(context: Context) {
+        coordinator.onNotificationPermissionUpdated(hasNotificationPermission(context))
+    }
+
+    fun onNotificationPermissionResult(granted: Boolean) {
+        coordinator.onNotificationPermissionUpdated(granted)
+    }
+
+    fun dismissNotificationPermissionPrompt() {
+        coordinator.dismissNotificationPermissionPrompt()
+    }
+
+    internal fun onForegroundServiceStopAction() {
+        activityEpoch.incrementAndGet()
+        scope.launch {
+            transitionMutex.withLock {
+                activityEpoch.incrementAndGet()
+                stopActiveTorrentWorkSynchronouslyLocked()
+                try {
+                    skipNextStopWorkCallback = true
+                    coordinator.onNotificationStopAction()
+                } finally {
+                    skipNextStopWorkCallback = false
+                }
+            }
+        }
+    }
+
+    internal fun onForegroundServiceTimeout(startId: Int, fgsType: Int) {
+        activityEpoch.incrementAndGet()
+        scope.launch {
+            transitionMutex.withLock {
+                activityEpoch.incrementAndGet()
+                stopActiveTorrentWorkSynchronouslyLocked()
+                try {
+                    skipNextStopWorkCallback = true
+                    coordinator.onServiceTimeout(startId, fgsType)
+                } finally {
+                    skipNextStopWorkCallback = false
+                }
+            }
         }
     }
 
@@ -163,6 +300,7 @@ class NagareCoreManager(
      * Performs a full graceful shutdown of the embedded Go core.
      */
     fun stop() {
+        activityEpoch.incrementAndGet()
         scope.launch {
             stopBlocking()
         }
@@ -183,7 +321,7 @@ class NagareCoreManager(
         }
     }
 
-    private fun startLocked(config: CoreStartConfig) {
+    private suspend fun startLocked(config: CoreStartConfig) {
         _state.value = CoreState.Starting
         val payload = json.encodeToString(config)
         val resp = parseResponse(bridge.start(payload))
@@ -191,11 +329,17 @@ class NagareCoreManager(
         if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
             started = true
             _state.value = CoreState.Running(endpoint)
+            val epoch = activityEpoch.get()
+            val initialActivity = activityClient.fetchActivity(endpoint) ?: TorrentActivitySnapshot()
+            val resolvedActivity = if (activityEpoch.get() == epoch) {
+                initialActivity
+            } else {
+                TorrentActivitySnapshot()
+            }
+            coordinator.onCoreStarted(resolvedActivity)
+            startActivityMonitor()
             if (!desiredForeground.get()) {
-                val suspResp = parseResponse(bridge.suspend())
-                if (suspResp.ok) {
-                    _state.value = CoreState.Suspended
-                }
+                coordinator.onStop()
             }
         } else {
             _state.value = CoreState.Error(resp.error ?: "embedded core failed to start")
@@ -203,60 +347,172 @@ class NagareCoreManager(
     }
 
     internal suspend fun reconcileBlocking() {
+        var capturedEpoch = 0L
+        val runningEndpoint = transitionMutex.withLock {
+            if (!started) return
+            if (desiredForeground.get()) {
+                coordinator.onStart()
+                return
+            }
+            capturedEpoch = activityEpoch.get()
+            (_state.value as? CoreState.Running)?.endpoint
+        }
+
+        val refreshedActivity = if (runningEndpoint != null) {
+            activityClient.fetchActivity(runningEndpoint)
+        } else {
+            null
+        }
+
         transitionMutex.withLock {
             if (!started) return
-            val wantForeground = desiredForeground.get()
-            val cur = _state.value
-            if (wantForeground && cur is CoreState.Suspended) {
-                val resp = parseResponse(bridge.resume())
-                val endpoint = resp.endpoint
-                if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
-                    _state.value = CoreState.Running(endpoint)
-                } else {
-                    _state.value = CoreState.Error(resp.error ?: "embedded core failed to resume")
+            if (desiredForeground.get()) {
+                coordinator.onStart()
+            } else {
+                if (refreshedActivity != null &&
+                    _state.value is CoreState.Running &&
+                    activityEpoch.get() == capturedEpoch
+                ) {
+                    coordinator.onActivityChanged(refreshedActivity)
                 }
-            } else if (!wantForeground && cur is CoreState.Running) {
-                val resp = parseResponse(bridge.suspend())
-                if (resp.ok) {
-                    _state.value = CoreState.Suspended
-                } else {
-                    _state.value = CoreState.Error(resp.error ?: "embedded core failed to suspend")
-                }
+                coordinator.onStop()
             }
         }
     }
 
     internal suspend fun suspendBlocking() {
+        desiredForeground.set(false)
+        suspendIfBackgroundedBlocking()
+    }
+
+    private suspend fun suspendIfBackgroundedBlocking() {
+        var capturedEpoch = 0L
+        val runningEndpoint = transitionMutex.withLock {
+            if (!started || desiredForeground.get()) return
+            capturedEpoch = activityEpoch.get()
+            (_state.value as? CoreState.Running)?.endpoint
+        }
+
+        val refreshedActivity = if (runningEndpoint != null) {
+            activityClient.fetchActivity(runningEndpoint)
+        } else {
+            null
+        }
+
         transitionMutex.withLock {
             if (!started || desiredForeground.get()) return
-            val resp = parseResponse(bridge.suspend())
-            if (resp.ok) {
-                _state.value = CoreState.Suspended
-            } else {
-                _state.value = CoreState.Error(resp.error ?: "embedded core failed to suspend")
+            if (refreshedActivity != null &&
+                _state.value is CoreState.Running &&
+                activityEpoch.get() == capturedEpoch
+            ) {
+                coordinator.onActivityChanged(refreshedActivity)
             }
+            coordinator.onStop()
         }
     }
 
     internal suspend fun resumeBlocking() {
+        desiredForeground.set(true)
+        resumeIfForegroundedBlocking()
+    }
+
+    private suspend fun resumeIfForegroundedBlocking() {
         transitionMutex.withLock {
             if (!started || !desiredForeground.get()) return
-            val resp = parseResponse(bridge.resume())
-            val endpoint = resp.endpoint
-            if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
-                _state.value = CoreState.Running(endpoint)
-            } else {
-                _state.value = CoreState.Error(resp.error ?: "embedded core failed to resume")
-            }
+            coordinator.onStart()
         }
     }
 
     internal suspend fun stopBlocking() {
         transitionMutex.withLock {
+            activityEpoch.incrementAndGet()
             if (!started) return
+            stopActivityMonitor()
+            coordinator.onCoreStopped()
             bridge.stop()
             started = false
             _state.value = CoreState.Suspended
+        }
+    }
+
+    internal suspend fun pollActivityOnce() {
+        var capturedEpoch = 0L
+        val ep = transitionMutex.withLock {
+            if (!started) return
+            capturedEpoch = activityEpoch.get()
+            (_state.value as? CoreState.Running)?.endpoint
+        } ?: return
+
+        val snapshot = activityClient.fetchActivity(ep) ?: return
+        transitionMutex.withLock {
+            if (!started || _state.value !is CoreState.Running) return
+            if (activityEpoch.get() != capturedEpoch) return
+            coordinator.onActivityChanged(snapshot)
+        }
+    }
+
+    private suspend fun stopActiveTorrentWorkSynchronouslyLocked() {
+        val ep = (_state.value as? CoreState.Running)?.endpoint ?: return
+        activityClient.stopActiveWork(ep)
+    }
+
+    private fun suspendCoreLocked(): Boolean {
+        if (!started) return false
+        if (_state.value is CoreState.Suspended) {
+            stopActivityMonitor()
+            return true
+        }
+        val resp = parseResponse(bridge.suspend())
+        return if (resp.ok) {
+            _state.value = CoreState.Suspended
+            stopActivityMonitor()
+            true
+        } else {
+            _state.value = CoreState.Error(resp.error ?: "embedded core failed to suspend")
+            false
+        }
+    }
+
+    private fun resumeCoreLocked() {
+        if (!started) return
+        if (_state.value is CoreState.Running) {
+            startActivityMonitor()
+            return
+        }
+        val resp = parseResponse(bridge.resume())
+        val endpoint = resp.endpoint
+        if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
+            _state.value = CoreState.Running(endpoint)
+            startActivityMonitor()
+        } else {
+            _state.value = CoreState.Error(resp.error ?: "embedded core failed to resume")
+        }
+    }
+
+    private fun startActivityMonitor() {
+        if (activityPollIntervalMs <= 0L) return
+        if (activityMonitorJob?.isActive == true) return
+        activityMonitorJob = scope.launch {
+            while (isActive) {
+                delay(activityPollIntervalMs)
+                if (!started || _state.value !is CoreState.Running) break
+                pollActivityOnce()
+            }
+        }
+    }
+
+    private fun stopActivityMonitor() {
+        activityMonitorJob?.cancel()
+        activityMonitorJob = null
+    }
+
+    private fun resolveServiceController(): TorrentServiceController? {
+        if (serviceControllerOverride != null) return serviceControllerOverride
+        val existing = defaultServiceController
+        if (existing != null) return existing
+        val ctx = appContext ?: return null
+        return AndroidTorrentServiceController(ctx).also {
+            defaultServiceController = it
         }
     }
 
@@ -375,6 +631,7 @@ class NagareCoreManager(
         private const val TAG = "NagareCoreManager"
         private const val BUNDLED_ASSET_PREFIX = "nagare-source"
         private const val BUNDLED_SOURCE_BINARY_NAME = "libnagare_source.so"
+        const val DEFAULT_ACTIVITY_POLL_INTERVAL_MS = 2_000L
 
         val shared: NagareCoreManager by lazy { NagareCoreManager() }
     }

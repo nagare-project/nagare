@@ -1,0 +1,15 @@
+# 随安装包捆绑的 rqbit 引擎（桌面端磁力边下边播加速）。
+# 来源：https://github.com/ikatson/rqbit/releases/tag/v<version>
+#
+# 钉死步骤（rqbit 发新版后）：
+#   1. version=<tag 去掉 v>
+#   2. 从该 release 的资产 sha256 逐条抄入下方
+#   3. 本机跑 scripts/release/fetch-rqbit.sh darwin arm64 验证一次
+#
+# version 为空 = 本次构建不捆 rqbit（运行时透明回落内置 anacrolix 引擎）。
+# sha256 缺失或不符一律构建失败，不会降级成「跳过校验」。
+version=9.1.0
+sha256_MacOS_universal=de978a3ddd9732181745a76d054faccd4df3e3caaae98e487292fea6637f1f73
+sha256_Linux_x86_64=921061a82ee6a6b26754c6367886b5b6b4ce5916d3edd5db79c6cd5f2c23499f
+sha256_Linux_arm64=5247a363df062f429e53661b7242373bf70603e93efc4d0b459017e6fd209def
+sha256_Windows_x86_64=9fb0c0dbe63ea7ca04611039e0244e570d115e79d3a0d4ac2bba22b9d80f3cbc

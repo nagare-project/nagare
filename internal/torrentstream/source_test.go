@@ -111,7 +111,7 @@ func TestSourceSubPathsCopyAndWithMatchHints(t *testing.T) {
 	assert.Nil(t, src.SubPaths(), "无外挂字幕时返回 nil")
 
 	subs := []string{"/cache/nagare-subs/abc-3/ep01.sc.ass", "/cache/nagare-subs/abc-3/ep01.tc.ass"}
-	withSubs := src.sess.newSource(subs...)
+	withSubs := src.backend.(*session).newSource(subs...)
 	subs[0] = "/mutated"
 
 	got := withSubs.SubPaths()
@@ -145,4 +145,64 @@ func TestSourceHash16MFailsSoftlyWhenSessionGone(t *testing.T) {
 	require.ErrorAs(t, err, &e)
 	assert.Equal(t, errs.CategoryTorrent, e.Category)
 	assert.Contains(t, e.Recovery, "弹幕", "哈希失败只降级弹幕，不该影响播放")
+}
+
+type stubSourceBackend struct {
+	mpvPath  string
+	probeErr error
+	hash     string
+	hashErr  error
+	prev     *FileChoice
+	next     *FileChoice
+	sibling  *Source
+}
+
+func (b *stubSourceBackend) MPVPath(infohash string, index int) string {
+	if b.mpvPath != "" {
+		return b.mpvPath
+	}
+	return "http://127.0.0.1:8590/stream/test/t/" + infohash + "/" + string(rune('0'+index))
+}
+func (b *stubSourceBackend) Probe(context.Context, string, int) error { return b.probeErr }
+func (b *stubSourceBackend) Hash16M(context.Context, string, int) (string, error) {
+	return b.hash, b.hashErr
+}
+func (b *stubSourceBackend) Siblings(string, int) (*FileChoice, *FileChoice) { return b.prev, b.next }
+func (b *stubSourceBackend) OpenSibling(context.Context, *Source, int) (*Source, error) {
+	return b.sibling, nil
+}
+
+func TestNewSourceDelegatesToBackend(t *testing.T) {
+	ep := 2
+	discarded := false
+	backend := &stubSourceBackend{
+		mpvPath: "http://127.0.0.1:8590/stream/cap/t/" + testInfohash + "/1",
+		hash:    "0123456789abcdef",
+		next:    &FileChoice{Index: 2, Name: "ep02.mkv", Episode: &ep},
+	}
+	backend.sibling = NewSource(backend, library.Item{FileID: TorrentFileID(testInfohash, 2)}, testInfohash, 2, nil, nil)
+
+	src := NewSource(backend, library.Item{FileID: TorrentFileID(testInfohash, 1)}, testInfohash, 1, []string{"/tmp/sub.ass"}, func() { discarded = true })
+	src = src.WithMatchHints(42, []string{"Title"})
+
+	assert.Equal(t, backend.mpvPath, src.MPVPath())
+	require.NoError(t, src.Probe(context.Background()))
+	sum, err := src.Hash16M(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "0123456789abcdef", sum)
+	assert.Equal(t, []string{"/tmp/sub.ass"}, src.SubPaths())
+
+	prev, next := src.Siblings()
+	assert.Nil(t, prev)
+	require.NotNil(t, next)
+	assert.Equal(t, 2, next.Index)
+
+	sib, err := src.OpenSibling(context.Background(), 1)
+	require.NoError(t, err)
+	id, titles := sib.MatchHints()
+	assert.Equal(t, 42, id)
+	assert.Equal(t, []string{"Title"}, titles)
+
+	src.Discard()
+	assert.True(t, discarded)
 }

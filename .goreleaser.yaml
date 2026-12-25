@@ -64,6 +64,8 @@ builds:
       pre:
         - cmd: scripts/release/fetch-source-plugin.sh darwin {{ .Arch }}
           output: true
+        - cmd: scripts/release/fetch-rqbit.sh darwin {{ .Arch }}
+          output: true
 
   # macOS 桌面窗口版（Nagare.app 里的那个 nagare）：同一份代码多带 libmpv 构建标签（internal/desktop），
   # 进程内链接 nagare 自建的 libmpv（scripts/macos/libmpv/，release workflow 构建并验证后经 LIBMPV_DIR 交过来）。
@@ -113,6 +115,8 @@ builds:
           output: true
         - cmd: scripts/release/fetch-source-plugin.sh windows {{ .Arch }}
           output: true
+        - cmd: scripts/release/fetch-rqbit.sh windows {{ .Arch }}
+          output: true
       post:
         - cmd: scripts/windows/build-installer.sh "{{ .Path }}" "{{ .Version }}" dist
           output: true
@@ -131,6 +135,8 @@ builds:
     hooks:
       pre:
         - cmd: scripts/release/fetch-source-plugin.sh linux {{ .Arch }}
+          output: true
+        - cmd: scripts/release/fetch-rqbit.sh linux {{ .Arch }}
           output: true
 
 universal_binaries:
@@ -173,6 +179,8 @@ archives:
       # 加一份 repo，运行时按 GOARCH 挑（fetch 脚本合成 MacOS_universal）
       - src: dist/source-plugin/MacOS_universal/**
         dst: nagare-source
+      - src: dist/rqbit/MacOS_universal/rqbit
+        dst: .
 
   - id: linux
     ids: [linux]
@@ -184,6 +192,8 @@ archives:
       - THIRD_PARTY_NOTICES.md
       - src: 'dist/source-plugin/Linux_{{ if eq .Arch "amd64" }}x86_64{{ else }}{{ .Arch }}{{ end }}/**'
         dst: nagare-source
+      - src: 'dist/rqbit/Linux_{{ if eq .Arch "amd64" }}x86_64{{ else }}{{ .Arch }}{{ end }}/rqbit'
+        dst: .
 
   # 便携版：解压后 nagare.exe 旁边就是 mpv\mpv.exe，Go 侧按这个相对位置找内置 mpv。
   - id: windows
@@ -198,6 +208,8 @@ archives:
         dst: mpv
       - src: dist/source-plugin/Windows_x86_64/**
         dst: nagare-source
+      - src: dist/rqbit/Windows_x86_64/rqbit.exe
+        dst: .
 
 nfpms:
   - id: linux-packages
@@ -229,6 +241,10 @@ nfpms:
       # 捆绑的插件放 /usr/lib/nagare/nagare-source/；Go 侧从 /usr/bin 向 ../lib/nagare 找
       - src: 'dist/source-plugin/Linux_{{ if eq .Arch "amd64" }}x86_64{{ else }}{{ .Arch }}{{ end }}/'
         dst: /usr/lib/nagare/nagare-source
+      - src: 'dist/rqbit/Linux_{{ if eq .Arch "amd64" }}x86_64{{ else }}{{ .Arch }}{{ end }}/rqbit'
+        dst: /usr/lib/nagare/rqbit
+        file_info:
+          mode: 0755
 
 checksum:
   name_template: checksums.txt

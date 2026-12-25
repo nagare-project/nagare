@@ -81,7 +81,7 @@ func (p *Player) handleIPCEvent(msg ipcMessage) {
 		// sawEnd 也跟着复位：它的意思是「当前这个文件报过 end-file」。mpv 退出前总会给当前文件报一次
 		// end-file（被打断的加载也报），所以复位之后正常结束照样认得出来
 		p.sawEnd.Store(false)
-		p.setState(func(s *State) { s.TimePos, s.Duration = 0, 0 })
+		p.setState(func(s *State) { s.TimePos, s.Duration, s.CacheSeconds, s.Buffering = 0, 0, 0, false })
 		p.emit(Event{Kind: EventFileStarted})
 	case "file-loaded":
 		// path 属性此时才有值，异步取一次刷新快照（见上：不能同步 call）
@@ -117,6 +117,14 @@ func (p *Player) handlePropertyChange(msg ipcMessage) {
 			return
 		}
 		p.setState(func(s *State) { s.Duration = v })
+	case "demuxer-cache-duration":
+		seconds, _ := decodeFloat(msg.Data)
+		p.setState(func(s *State) { s.CacheSeconds = max(0, seconds) })
+	case "paused-for-cache":
+		var buffering bool
+		if json.Unmarshal(msg.Data, &buffering) == nil {
+			p.setState(func(s *State) { s.Buffering = buffering })
+		}
 	case "pause":
 		var paused bool
 		if json.Unmarshal(msg.Data, &paused) != nil {

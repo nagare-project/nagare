@@ -39,6 +39,7 @@ type PrepareRequest struct {
 	TorrentURL  string // Plugin API v1 的 .torrent 地址；与 Magnet 二选一
 	Title       string // 搜索结果标题，用于派生集号提示；可空
 	EpisodeHint int    // <=0 表示未指定
+	SeasonHint  int
 	// AltEpisodeHint 是同一集的另一种编号（跨季连续编号：第二季第 3 集在合集里叫 15）；
 	// <=0 表示没有。只在 EpisodeHint 也给了时才有意义，见 select.go。
 	AltEpisodeHint int
@@ -65,6 +66,7 @@ type PrepareResult struct {
 
 // session 是当前这一次播放。字段由 mu 保护，可被 Status / handler 并发读。
 type session struct {
+	started  time.Time
 	engine   *Engine
 	client   *torrent.Client
 	locator  string
@@ -112,6 +114,13 @@ type session struct {
 
 // Prepare 准备一次播放。同一时刻只有一个会话，开新的之前先停掉旧的。
 func (e *Engine) Prepare(ctx context.Context, req PrepareRequest) (PrepareResult, error) {
+	started := time.Now()
+	if e.focused {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, prepareLimit, errPrepareLimit)
+		defer cancel()
+		log.Printf("torrent: focused prepare")
+	}
 	req.Magnet = strings.TrimSpace(req.Magnet)
 	req.TorrentURL = strings.TrimSpace(req.TorrentURL)
 	if (req.Magnet == "") == (req.TorrentURL == "") {
@@ -142,7 +151,7 @@ func (e *Engine) Prepare(ctx context.Context, req PrepareRequest) (PrepareResult
 	// 选集回传时复用已经下载并解析好的 .torrent，不再次访问可能已经失效的地址。
 	if sess := e.reusableSession(locator); sess != nil {
 		sess.resume()
-		res, err := sess.run(ctx, req)
+		res, err := sess.run(ctx, req, started)
 		if err != nil {
 			e.Stop()
 			return PrepareResult{}, err
@@ -178,7 +187,7 @@ func (e *Engine) Prepare(ctx context.Context, req PrepareRequest) (PrepareResult
 	if err != nil {
 		return PrepareResult{}, err
 	}
-	res, err := sess.run(ctx, req)
+	res, err := sess.run(ctx, req, started)
 	if err != nil {
 		// 也包括 ctx 被取消：用户取消后不能留一个种子在后台继续下载。
 		e.Stop()
@@ -215,7 +224,11 @@ func (e *Engine) beginSession(locator, magnet string, metadata *metainfo.MetaInf
 	}
 	e.mu.Unlock()
 
-	e.Stop()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
+	if err := e.stopAndPurge(nil, false); err != nil {
+		return nil, err
+	}
 	client, err := e.activeClient()
 	if err != nil {
 		return nil, err
@@ -247,48 +260,46 @@ func (e *Engine) reusableSession(locator string) *session {
 
 // Stop 停止当前播放：取消会话、丢掉种子、删掉这次的分片。幂等，可并发调用。
 func (e *Engine) Stop() {
-	e.mu.Lock()
-	sess := e.sess
-	e.sess = nil
-	e.mu.Unlock()
-	e.finishSession(sess)
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
+	_ = e.stopAndPurge(nil, false)
 }
 
-// stopSession 只收掉【指定的那个】会话：它仍是当前会话才动手，否则什么都不做。
-//
-// 与 Stop 的区别是关键的。抢占（interrupt）与保留时限到点（expireAwaiting）都是
-// 「我观察到某个会话该收了」，而它们跑在 prepMu 之外 —— 期间完全可能已经换成了
-// 另一条磁力。无条件收「当前那个」就会把后来者误杀。
 func (e *Engine) stopSession(target *session) {
 	if target == nil {
 		return
 	}
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
+	_ = e.stopAndPurge(target, false)
+}
+
+// 调用方持有 cleanupMu，旧会话清理完之前不能发布新会话。
+func (e *Engine) stopAndPurge(target *session, force bool) error {
 	e.mu.Lock()
-	if e.sess != target {
+	sess := e.sess
+	if target != nil && target != sess {
 		e.mu.Unlock()
-		return
+		return nil
 	}
 	e.sess = nil
 	e.mu.Unlock()
-	e.finishSession(target)
-}
-
-// finishSession 收尾一个已经从 e.sess 上摘下来的会话。
-func (e *Engine) finishSession(sess *session) {
-	if sess == nil {
-		return
+	if sess != nil {
+		sess.close()
+	} else if !force {
+		return nil
 	}
-	sess.close()
-	// 停播即删（决议 M3-4）。一次只播一个种子，整目录删掉就是删掉这次的分片。
-	_ = e.purgeCache()
+	return e.purgeCache()
 }
 
 // run 跑完一次准备。
 //
 // 每个阶段的耗时都落日志：「缓冲时间长」这种反馈没有数字就只能猜。日志里只有
 // 耗时、peer 数与速率，没有种子名或 infohash（那是用户在看什么，不进日志）。
-func (s *session) run(ctx context.Context, req PrepareRequest) (PrepareResult, error) {
-	started := time.Now()
+func (s *session) run(ctx context.Context, req PrepareRequest, started time.Time) (PrepareResult, error) {
+	s.mu.Lock()
+	s.started = started
+	s.mu.Unlock()
 	tor, err := s.ensureTorrent(ctx)
 	if err != nil {
 		return PrepareResult{}, err
@@ -315,7 +326,7 @@ func (s *session) run(ctx context.Context, req PrepareRequest) (PrepareResult, e
 	s.setPhase(PhaseBuffering)
 	bufferStarted := time.Now()
 	readBefore := usefulBytesRead(tor)
-	if err := s.waitBuffered(ctx); err != nil {
+	if err := s.waitBufferedFrom(ctx, tor, bufferStarted, readBefore); err != nil {
 		return PrepareResult{}, err
 	}
 	s.openGate()
@@ -338,7 +349,7 @@ func usefulBytesRead(tor *torrent.Torrent) int64 {
 // 「8MB 门槛」实际要下满第一片；收到的远多于门槛，说明带宽被门槛之外的分片分走了。
 // 这两个数正是判断「起播慢是种子慢，还是优先级排错了」的依据。
 func (s *session) logBuffered(tor *torrent.Torrent, elapsed time.Duration, received int64) {
-	gate := int64(bufferStartBytes)
+	gate := gateSize(s.engine.focused)
 	s.mu.Lock()
 	if s.file != nil { // 会话可能刚被并发 Stop 掉
 		gate = min(gate, s.file.Length())
@@ -397,7 +408,7 @@ func (s *session) ensureTorrent(ctx context.Context) (*torrent.Torrent, error) {
 				"种子文件无法载入", "换一条资源后重试", err)
 		}
 		s.adopt(tor)
-		applyTrackers(tor, &info, s.engine.trackers())
+		applyTrackers(tor, &info, s.engine.trackersForAdd(&info))
 		s.noteName(tor.Name())
 		return tor, nil
 	}
@@ -419,7 +430,7 @@ func (s *session) ensureTorrent(ctx context.Context) (*torrent.Torrent, error) {
 	// 私有种子的顾虑在磁力这条路上不成立：private 标记只在 info 里，而磁力本来就要先靠
 	// DHT 公开找 peer 才拿得到 info，多报几个公共 tracker 并没有多暴露什么；passkey 只存在
 	// 于私有站自己的 announce 地址里，我们从不碰它。拿到 info 发现是私有种子照旧中止。
-	applyTrackers(tor, nil, s.engine.trackers())
+	applyTrackers(tor, nil, s.engine.trackersForAdd(nil))
 
 	timeout := time.NewTimer(metadataTimeout)
 	defer timeout.Stop()
@@ -438,7 +449,7 @@ func (s *session) ensureTorrent(ctx context.Context) (*torrent.Torrent, error) {
 		case <-tick.C:
 			s.refresh() // 等待期间也要有实时 peer 数与速度可显示
 		case <-ctx.Done():
-			return nil, errRequestCanceled(ctx.Err())
+			return nil, preparationError(ctx)
 		case <-s.ctx.Done():
 			return nil, errSessionStopped()
 		case <-timeout.C:
@@ -467,7 +478,7 @@ func (s *session) startFile(tor *torrent.Torrent, sel selection) error {
 
 	item := sel.Item
 	// FileID 稳定且跨会话可续播：同一条磁力的同一个文件永远是同一个 id。
-	item.FileID = torrentFileID(tor.InfoHash().HexString(), sel.Index)
+	item.FileID = TorrentFileID(tor.InfoHash().HexString(), sel.Index)
 
 	s.mu.Lock()
 	if s.closed { // 刚被并发 Stop 掉：别把文件挂回一个已经收掉的会话上
@@ -507,6 +518,7 @@ func (s *session) startFile(tor *torrent.Torrent, sel selection) error {
 
 	// 缓冲期只有门槛可请求，文件其余部分先保持 None，等门槛放行再打开（见 openGate）。
 	pm := newPriorityManager(windowInput{
+		focused:     s.engine.focused,
 		pieceLength: info.PieceLength,
 		fileOffset:  file.Offset(),
 		fileLength:  file.Length(),
@@ -517,6 +529,11 @@ func (s *session) startFile(tor *torrent.Torrent, sel selection) error {
 	}, nil)
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		pm.close()
+		return errSessionStopped()
+	}
 	s.pm = pm
 	s.mu.Unlock()
 	return nil
@@ -545,12 +562,45 @@ func (s *session) openGate() {
 		return // 会话刚被并发 Stop 掉
 	}
 	pm.openGate()
+	if s.engine.focused {
+		pm.scheduleProbeEnd()
+		return
+	}
 	// 只下要播的这一集：其余文件保持 PiecePriorityNone。
 	file.Download()
 }
 
-// waitBuffered 等起播缓冲到齐。
+// waitBuffered 等切集的起播缓冲到齐。首次起播已有采样基线，直接走 waitBufferedFrom。
 func (s *session) waitBuffered(ctx context.Context) error {
+	if !s.engine.focused {
+		return s.waitForGate(ctx)
+	}
+	tor := s.currentTorrent()
+	if tor == nil {
+		return errSessionStopped()
+	}
+	return s.waitBufferedFrom(ctx, tor, time.Now(), usefulBytesRead(tor))
+}
+
+func (s *session) waitBufferedFrom(ctx context.Context, tor *torrent.Torrent, started time.Time, readBefore int64) error {
+	if !s.engine.focused {
+		return s.waitForGate(ctx)
+	}
+	s.mu.Lock()
+	pm := s.pm
+	s.mu.Unlock()
+	if err := s.waitForGate(ctx); err != nil {
+		return err
+	}
+	if pm != nil {
+		received := usefulBytesRead(tor) - readBefore
+		pm.recordPreparationRate(received, time.Since(started).Seconds())
+	}
+	return nil
+}
+
+// waitForGate 等起播缓冲到齐。
+func (s *session) waitForGate(ctx context.Context) error {
 	timeout := time.NewTimer(bufferTimeout)
 	defer timeout.Stop()
 	tick := time.NewTicker(gatePollInterval)
@@ -560,9 +610,14 @@ func (s *session) waitBuffered(ctx context.Context) error {
 	// 门槛按 gatePollInterval 查（门槛一齐就放行，swarm 不空等）；完整的状态刷新
 	// （速度、peer 数、整集进度）仍按 statusPollInterval，界面按秒轮询，不必更勤。
 	lastFull := time.Time{}
+	var nextDiagnostic time.Time
 	for {
 		if now := time.Now(); now.Sub(lastFull) >= statusPollInterval {
 			s.refresh()
+			if s.engine.focused && now.After(nextDiagnostic) {
+				s.logFocusedBuffer()
+				nextDiagnostic = now.Add(5 * time.Second)
+			}
 			lastFull = now
 		} else {
 			s.refreshGate()
@@ -576,7 +631,7 @@ func (s *session) waitBuffered(ctx context.Context) error {
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
-			return errRequestCanceled(ctx.Err())
+			return preparationError(ctx)
 		case <-s.ctx.Done():
 			return errSessionStopped()
 		case <-timeout.C:
@@ -595,12 +650,15 @@ func (s *session) close() {
 	}
 	s.closed = true
 	s.stopAwaitTimerLocked()
-	tor := s.tor
+	tor, pm := s.tor, s.pm
 	s.tor, s.file, s.pm, s.retired = nil, nil, nil, nil
 	s.phase = PhaseIdle
 	s.mu.Unlock()
 
 	s.cancel()
+	if pm != nil && s.engine.focused {
+		pm.close()
+	}
 	if tor != nil {
 		tor.Drop()
 	}

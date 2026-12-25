@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/library"
@@ -37,43 +38,104 @@ func isExtraKind(kind string) bool {
 	return ok
 }
 
-// fileEntry 是选集逻辑对种子内文件的全部需求。
-// 不直接吃 *torrent.File：这样表驱动测试不必构造真实种子。
-type fileEntry struct {
+// FileEntry describes a file inside a torrent for selection and subtitle matching.
+// It avoids coupling selection logic to *torrent.File.
+type FileEntry struct {
 	Index int
 	Path  string // 种子内路径，'/' 分隔
 	Size  int64
 }
 
-// candidate 是一个可播放的候选（已过解析链、已排除花絮）。
-type candidate struct {
-	index int
-	item  library.Item
+type fileEntry = FileEntry
+
+// Candidate represents a playable non-extra video file inside a torrent.
+type Candidate struct {
+	Index int
+	Item  library.Item
 }
 
-// selection 是选集结果。Need 为真时 Index/Item 无意义，改交用户手选。
-type selection struct {
+type candidate = Candidate
+
+// Selection holds the result of file selection. When Need is true, Index and Item
+// are unset and the caller should present Files to the user.
+type Selection struct {
 	Index int
 	Item  library.Item
 	Files []FileChoice
 	Need  bool
 	// cands 是这个种子里全部可播放的候选（出错时为空）。会话留着它，合集里找上一集 / 下一集用。
-	cands []candidate
+	cands []Candidate
+}
+
+type selection = Selection
+
+// Candidates returns a copy of all playable candidates found during selection.
+func (s Selection) Candidates() []Candidate {
+	return append([]Candidate(nil), s.cands...)
+}
+
+// SelectFile chooses which file in entries to play according to req.
+func SelectFile(entries []FileEntry, req PrepareRequest) (Selection, error) {
+	if len(entries) > maxTorrentFiles {
+		return Selection{}, errs.New(errs.CategoryInput, "torrentstream.select",
+			"这条资源的文件数异常，可能不是正常的影视发布", "换一条资源试试")
+	}
+	cands, videoCount := buildCandidates(entries)
+	if req.SeasonHint > 0 && req.FileIndex < 0 && len(cands) > 0 {
+		// 全集的插件下标可能指向另一季，必须由季号和集号唯一确定。
+		req.SuggestedFileIndex = nil
+		scoped := seasonCandidates(cands, req.SeasonHint)
+		if len(scoped) > 0 {
+			sel, err := chooseFile(scoped, videoCount, req)
+			if err != nil {
+				return selection{}, err
+			}
+			if !sel.Need {
+				sel.cands = scoped
+				return sel, nil
+			}
+		}
+		return selection{Need: true, Files: toChoices(cands)}, nil
+	}
+	sel, err := chooseFile(cands, videoCount, req)
+	if err != nil {
+		return Selection{}, err
+	}
+	sel.cands = cands
+	return sel, nil
+}
+
+// 单季包可以只标集号。存在其他季时，目录和文件名必须能明确归属到目标季。
+func seasonCandidates(cands []candidate, season int) []candidate {
+	var marked []candidate
+	foreign := false
+	for _, c := range cands {
+		match := false
+		for _, part := range strings.FieldsFunc(c.Item.RelativePath, func(r rune) bool { return r == '/' || r == '\\' }) {
+			n := library.ParseSeason(part)
+			if n == nil {
+				continue
+			}
+			if *n != season {
+				foreign = true
+				match = false
+				break
+			}
+			match = true
+		}
+		if match {
+			marked = append(marked, c)
+		}
+	}
+	if !foreign {
+		return cands
+	}
+	return marked
 }
 
 // selectFile 按「过滤 → 手选 → 插件指明 → 唯一 → 集号命中 → 交给用户」决定播哪个文件。
 func selectFile(entries []fileEntry, req PrepareRequest) (selection, error) {
-	if len(entries) > maxTorrentFiles {
-		return selection{}, errs.New(errs.CategoryInput, "torrentstream.select",
-			"这条资源的文件数异常，可能不是正常的影视发布", "换一条资源试试")
-	}
-	cands, videoCount := buildCandidates(entries)
-	sel, err := chooseFile(cands, videoCount, req)
-	if err != nil {
-		return selection{}, err
-	}
-	sel.cands = cands
-	return sel, nil
+	return SelectFile(entries, req)
 }
 
 // chooseFile 是 selectFile 去掉解析之后的那一半：在候选里挑要播的那一个。
@@ -92,8 +154,8 @@ func chooseFile(cands []candidate, videoCount int, req PrepareRequest) (selectio
 	// 用户已经手选过：只接受候选列表里给出过的下标。
 	if req.FileIndex >= 0 {
 		for _, c := range cands {
-			if c.index == req.FileIndex {
-				return selection{Index: c.index, Item: c.item}, nil
+			if c.Index == req.FileIndex {
+				return selection{Index: c.Index, Item: c.Item}, nil
 			}
 		}
 		return selection{}, errs.New(errs.CategoryInput, "torrentstream.select",
@@ -104,15 +166,15 @@ func chooseFile(cands []candidate, videoCount int, req PrepareRequest) (selectio
 	// 用户从没见过选集列表，不能拿「选中的文件不在这条资源里」去回他。
 	if suggested := req.SuggestedFileIndex; suggested != nil {
 		for _, c := range cands {
-			if c.index == *suggested {
-				return selection{Index: c.index, Item: c.item}, nil
+			if c.Index == *suggested {
+				return selection{Index: c.Index, Item: c.Item}, nil
 			}
 		}
 	}
 
 	hints := episodeHints(req)
 	if len(cands) == 1 && len(hints) == 0 {
-		return selection{Index: cands[0].index, Item: cands[0].item}, nil
+		return selection{Index: cands[0].Index, Item: cands[0].Item}, nil
 	}
 
 	// 集号命中且【唯一】才自动选。多个命中说明种子里同一集有多个版本
@@ -121,12 +183,12 @@ func chooseFile(cands []candidate, videoCount int, req PrepareRequest) (selectio
 	if len(hints) > 0 {
 		var matched []candidate
 		for _, c := range cands {
-			if c.item.Episode != nil && slices.Contains(hints, *c.item.Episode) {
+			if c.Item.Episode != nil && slices.Contains(hints, *c.Item.Episode) {
 				matched = append(matched, c)
 			}
 		}
 		if len(matched) == 1 {
-			return selection{Index: matched[0].index, Item: matched[0].item}, nil
+			return selection{Index: matched[0].Index, Item: matched[0].Item}, nil
 		}
 	}
 
@@ -156,17 +218,17 @@ func buildCandidates(entries []fileEntry) (cands []candidate, videoCount int) {
 		if !ok {
 			continue
 		}
-		cands = append(cands, candidate{index: idx, item: it})
+		cands = append(cands, candidate{Index: idx, Item: it})
 	}
 	// BuildItems 只按集号排序，同集号那一档保持种子内的原始顺序。合集里同集号
 	// 有多个文件是常事（多分辨率、多语种、简繁双版本），那时种子内顺序毫无意义，
 	// 再按文件名自然序定一次，选集弹窗里的次序才稳定且符合直觉。
 	sort.SliceStable(cands, func(i, j int) bool {
-		ei, ej := episodeOrLast(cands[i].item.Episode), episodeOrLast(cands[j].item.Episode)
+		ei, ej := episodeOrLast(cands[i].Item.Episode), episodeOrLast(cands[j].Item.Episode)
 		if ei != ej {
 			return ei < ej
 		}
-		return library.CompareFileNames(cands[i].item.FileName, cands[j].item.FileName) < 0
+		return library.CompareFileNames(cands[i].Item.FileName, cands[j].Item.FileName) < 0
 	})
 	return cands, videoCount
 }
@@ -204,11 +266,11 @@ func toChoices(cands []candidate) []FileChoice {
 	out := make([]FileChoice, 0, len(cands))
 	for _, c := range cands {
 		out = append(out, FileChoice{
-			Index:   c.index,
-			Name:    c.item.FileName,
-			Path:    c.item.RelativePath,
-			Size:    c.item.Size,
-			Episode: c.item.Episode,
+			Index:   c.Index,
+			Name:    c.Item.FileName,
+			Path:    c.Item.RelativePath,
+			Size:    c.Item.Size,
+			Episode: c.Item.Episode,
 		})
 	}
 	return out

@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,6 +94,10 @@ type Config struct {
 	Seeding bool
 	// Trackers 只对【公开】种子补充，默认空、不硬编码。
 	Trackers []string
+	// AutoUpdateTrackers enables automatic public tracker updates when supported by the backend.
+	AutoUpdateTrackers bool
+	// PeerFilterRuleURL specifies an optional remote peer-filter rule list URL.
+	PeerFilterRuleURL string
 	// PortForwarding：UPnP/NAT-PMP 自动端口映射。
 	PortForwarding bool
 	// ListenPort 是 BT 监听端口；0 表示交由系统分配。
@@ -116,18 +122,47 @@ func (c Config) needsNewClient(other Config) bool {
 
 // Options 是构造引擎的输入。
 type Options struct {
+	FocusedStartup bool
 	// CacheDir 是分片落盘目录，调用方给 <配置目录>/cache/torrent。
 	// 不用系统临时目录：那里可能被系统在播放中途清理掉。
 	CacheDir string
+	// DHTCacheDir is the directory for persisted DHT routing state when supported.
+	DHTCacheDir string
+	// Version is the application version string exposed to torrent user agents.
+	Version string
 	// StreamBase 返回 "http://127.0.0.1:<port>/stream/<capability>"（不带尾斜杠）。
 	// 用函数而不是字符串：能力段每进程轮换，取值必须是调用时的最新值。
 	StreamBase func() string
 	Config     Config
 }
 
+// BackendInfo identifies the active torrent runtime implementation.
+type BackendInfo struct {
+	Engine         string `json:"engine"`                   // "rqbit" or "anacrolix"
+	FallbackReason string `json:"fallbackReason,omitempty"` // populated if rqbit fell back to anacrolix
+}
+
+// Runtime is the common interface implemented by torrentstream engines.
+type Runtime interface {
+	Prepare(ctx context.Context, req PrepareRequest) (PrepareResult, error)
+	Stop()
+	Status() Status
+	CacheBytes() int64
+	ClearCache() error
+	SetConfig(c Config) (bool, error)
+	RestartRequired() bool
+	Handler() http.Handler
+	Close() error
+	BackendInfo() BackendInfo
+}
+
+var _ Runtime = (*Engine)(nil)
+
 // Engine 是磁力播放引擎。方法可并发调用。
 type Engine struct {
+	focused    bool
 	cacheDir   string
+	version    string
 	streamBase func() string
 
 	// rootCtx 跟随 New/Close，是所有会话 ctx 的父。
@@ -136,9 +171,16 @@ type Engine struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
+	dhtStore    *dhtNodeStore
+	blocklist   *TTLIPBlocklist
+	peerFilter  *PeerFilter
+	trackerSync *trackerSyncer
+	bgWg        sync.WaitGroup
+
 	// prepMu 串行化 Prepare 与 client 重建：一次只播一个种子，
 	// 两次准备没有并行的意义，重建期间也不能有人来开播。
-	prepMu sync.Mutex
+	prepMu    sync.Mutex
+	cleanupMu sync.Mutex
 
 	mu  sync.Mutex
 	cfg Config
@@ -163,31 +205,139 @@ type Engine struct {
 
 // New 建立引擎：清空并重建缓存目录，然后起 torrent client。
 func New(opts Options) (*Engine, error) {
-	if opts.CacheDir == "" {
+	if strings.TrimSpace(opts.CacheDir) == "" {
 		return nil, errs.New(errs.CategoryInternal, "torrentstream.new",
 			"磁力缓存目录未配置", "这是 nagare 自身的问题，请反馈")
 	}
+	cacheDir := filepath.Clean(opts.CacheDir)
 	base := opts.StreamBase
 	if base == nil {
 		base = func() string { return "" }
 	}
 	cfg := opts.Config.normalized()
 
-	engine := &Engine{cacheDir: opts.CacheDir, streamBase: base, cfg: cfg, fetchMetaInfo: fetchTorrentMetaInfo}
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	dhtDir := defaultDHTCacheDir(cacheDir, opts.DHTCacheDir)
+	rulesDir := filepath.Join(filepath.Dir(dhtDir), "torrent-rules")
+	trackerDir := filepath.Join(filepath.Dir(cacheDir), "torrent-trackers")
+
+	dhtStore := newDHTNodeStore(dhtDir)
+	blocklist := NewTTLIPBlocklist(rootCtx, defaultBlocklistTTL, defaultBlocklistMaxEntries)
+	peerFilter := NewPeerFilter(rootCtx, blocklist, rulesDir)
+	if cfg.PeerFilterRuleURL != "" {
+		if err := peerFilter.SetRuleURL(cfg.PeerFilterRuleURL); err != nil {
+			log.Printf("torrent/peerfilter: 忽略无效的规则 URL：%v", err)
+		}
+	}
+	trackerSync := newTrackerSyncer(rootCtx, trackerDir)
+	if cfg.AutoUpdateTrackers {
+		trackerSync.EnsureFresh()
+	}
+
+	engine := &Engine{
+		focused:       opts.FocusedStartup,
+		cacheDir:      cacheDir,
+		version:       normalizeClientVersion(opts.Version),
+		streamBase:    base,
+		cfg:           cfg,
+		fetchMetaInfo: fetchTorrentMetaInfo,
+		rootCtx:       rootCtx,
+		rootCancel:    rootCancel,
+		dhtStore:      dhtStore,
+		blocklist:     blocklist,
+		peerFilter:    peerFilter,
+		trackerSync:   trackerSync,
+	}
 	// 启动即清空（决议 M3-4）：分片完成状态只在内存里，残留文件对下一次播放
 	// 没有任何价值。先删后建，「磁盘被逐次播放写满」这类故障在结构上消失，
 	// 也就不需要 LRU 记账。
 	if err := engine.purgeCache(); err != nil {
+		engine.shutdownBackground()
 		return nil, err
 	}
-	client, err := newClient(opts.CacheDir, cfg)
+	client, err := engine.createClient(cfg)
 	if err != nil {
+		engine.shutdownBackground()
 		return nil, err
 	}
 	engine.client = client
 	engine.liveCfg = cfg
-	engine.rootCtx, engine.rootCancel = context.WithCancel(context.Background())
+	engine.startDHTFlushLoop()
 	return engine, nil
+}
+
+type clientHardeningOptions struct {
+	version    string
+	dhtStore   *dhtNodeStore
+	blocklist  *TTLIPBlocklist
+	peerFilter *PeerFilter
+}
+
+func (e *Engine) clientHardeningOpts() clientHardeningOptions {
+	return clientHardeningOptions{
+		version:    e.version,
+		dhtStore:   e.dhtStore,
+		blocklist:  e.blocklist,
+		peerFilter: e.peerFilter,
+	}
+}
+
+func (e *Engine) createClient(cfg Config) (*torrent.Client, error) {
+	if reflect.ValueOf(newClient).Pointer() == reflect.ValueOf(newTorrentClient).Pointer() {
+		return newTorrentClientWithOptions(e.cacheDir, cfg, e.clientHardeningOpts())
+	}
+	return newClient(e.cacheDir, cfg)
+}
+
+func (e *Engine) startDHTFlushLoop() {
+	if e.dhtStore == nil {
+		return
+	}
+	e.bgWg.Add(1)
+	go func() {
+		defer e.bgWg.Done()
+		ticker := time.NewTicker(dhtFlushInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-e.rootCtx.Done():
+				return
+			case <-ticker.C:
+				e.flushDHTNodes()
+			}
+		}
+	}()
+}
+
+func (e *Engine) flushDHTNodes() {
+	if e.dhtStore == nil {
+		return
+	}
+	e.mu.Lock()
+	client := e.client
+	e.mu.Unlock()
+	if client == nil {
+		return
+	}
+	if err := e.dhtStore.SaveFromClient(client); err != nil {
+		log.Printf("torrent/dht: 定时持久化节点失败：%v", err)
+	}
+}
+
+func (e *Engine) shutdownBackground() {
+	if e.rootCancel != nil {
+		e.rootCancel()
+	}
+	e.bgWg.Wait()
+	if e.peerFilter != nil {
+		e.peerFilter.Close()
+	}
+	if e.trackerSync != nil {
+		e.trackerSync.Wait()
+	}
+	if e.blocklist != nil {
+		<-e.blocklist.gcDone
+	}
 }
 
 // newClient 是 torrent client 的构造点。做成变量是为了让集成测试注入一个
@@ -196,6 +346,10 @@ var newClient = newTorrentClient
 
 // newTorrentClient 按配置组装 anacrolix client。
 func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
+	return newTorrentClientWithOptions(cacheDir, cfg, clientHardeningOptions{})
+}
+
+func newTorrentClientWithOptions(cacheDir string, cfg Config, opts clientHardeningOptions) (*torrent.Client, error) {
 	tc := torrent.NewDefaultClientConfig()
 	tc.DataDir = cacheDir
 	// 分片完成状态放内存（NewMapPieceCompletion）：磁盘上只剩媒体文件本身，
@@ -204,15 +358,10 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 		ClientBaseDir:   cacheDir,
 		PieceCompletion: storage.NewMapPieceCompletion(),
 	})
-	tc.Seed = cfg.Seeding
 	tc.NoDefaultPortForwarding = !cfg.PortForwarding
 	tc.ListenPort = cfg.ListenPort
-	tc.MaxUnverifiedBytes = maxUnverifiedBytes
 	// 边下边播在国内网络下经常遇到不可达海外节点，缩短拨号/握手超时并扩大半开槽位，
 	// 避免死节点占满默认 25 槽长达 20 秒拖慢 metadata 与起播缓冲。
-	tc.EstablishedConnsPerTorrent = 80
-	tc.HalfOpenConnsPerTorrent = 40
-	tc.TotalHalfOpenConns = 80
 	tc.NominalDialTimeout = 8 * time.Second
 	tc.MinDialTimeout = 3 * time.Second
 	tc.HandshakesTimeout = 4 * time.Second
@@ -229,6 +378,18 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 	// 每个 peer 只挂它 1.5 秒送得完的请求：做种的人少或网络 QoS 突降时，慢 peer 手上挂着的
 	// 一大批请求里只要有一块是播放位置的下一块，mpv 就要干等它整批发完（见 pacer.go）。
 	installRequestPacer(tc)
+	hOpts := hardeningOptions{
+		Version:    opts.version,
+		Seeding:    cfg.Seeding,
+		PeerFilter: opts.peerFilter,
+	}
+	if opts.blocklist != nil {
+		hOpts.IPBlocklist = opts.blocklist
+	}
+	applyTorrentHardening(tc, hOpts)
+	if opts.dhtStore != nil {
+		opts.dhtStore.ConfigureClient(tc)
+	}
 
 	// anacrolix 默认把大量调试日志刷到 stderr，会淹掉 nagare 自己的日志；
 	// 而 tracker/peer 地址里可能带 passkey 一类凭证，也不该落盘。整条丢弃。
@@ -247,6 +408,11 @@ func newTorrentClient(cacheDir string, cfg Config) (*torrent.Client, error) {
 // Handler 返回流端点处理器，由 httpserver 在校验完能力段后转发进来。
 func (e *Engine) Handler() http.Handler { return streamHandler{src: e} }
 
+// BackendInfo returns metadata describing the active torrent engine.
+func (e *Engine) BackendInfo() BackendInfo {
+	return BackendInfo{Engine: "anacrolix"}
+}
+
 // SetConfig 更新配置。
 //
 // Trackers 立即生效（下一次补 tracker 时读新值）。Seeding / ListenPort /
@@ -264,7 +430,18 @@ func (e *Engine) SetConfig(c Config) (bool, error) {
 	e.cfg = c
 	rebuild := c.needsNewClient(old)
 	active := e.sess != nil
+	ruleURLChanged := c.PeerFilterRuleURL != old.PeerFilterRuleURL
+	autoTrackersEnabled := c.AutoUpdateTrackers && !old.AutoUpdateTrackers
 	e.mu.Unlock()
+
+	if ruleURLChanged && e.peerFilter != nil {
+		if err := e.peerFilter.SetRuleURL(c.PeerFilterRuleURL); err != nil {
+			log.Printf("torrent/peerfilter: 忽略无效的规则 URL：%v", err)
+		}
+	}
+	if autoTrackersEnabled && e.trackerSync != nil {
+		e.trackerSync.EnsureFresh()
+	}
 
 	switch {
 	case !rebuild:
@@ -284,6 +461,8 @@ func (e *Engine) SetConfig(c Config) (bool, error) {
 func (e *Engine) rebuildClient(next, prev Config) (bool, error) {
 	e.prepMu.Lock()
 	defer e.prepMu.Unlock()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
 
 	e.mu.Lock()
 	if e.closed {
@@ -299,12 +478,17 @@ func (e *Engine) rebuildClient(next, prev Config) (bool, error) {
 	e.client = nil
 	e.mu.Unlock()
 
+	if e.dhtStore != nil && old != nil {
+		if err := e.dhtStore.SaveFromClient(old); err != nil {
+			log.Printf("torrent/dht: 重建前持久化节点失败：%v", err)
+		}
+	}
 	closeClient(old)
 	if err := e.purgeCache(); err != nil {
 		log.Printf("torrent: 重建磁力引擎时清理缓存失败：%v", err)
 	}
 
-	client, err := newClientAfterRelease(e.cacheDir, next)
+	client, err := e.createClientAfterRelease(next)
 	if err == nil {
 		e.mu.Lock()
 		if e.closed {
@@ -322,7 +506,7 @@ func (e *Engine) rebuildClient(next, prev Config) (bool, error) {
 	// 这两条失败都要落日志：返回值只到得了那一次设置保存的响应里，而回滚失败
 	// 的后果（引擎死态）要到用户下一次点播放才暴露，那时没有任何线索可查。
 	log.Printf("torrent: 按新配置重建磁力引擎失败，回滚到旧配置：%v", err)
-	fallback, rollbackErr := newClientAfterRelease(e.cacheDir, prev)
+	fallback, rollbackErr := e.createClientAfterRelease(prev)
 	e.mu.Lock()
 	e.client = fallback           // 回滚也失败时是 nil
 	e.cfg, e.liveCfg = prev, prev // 生效的是旧配置，存的也必须是旧配置
@@ -347,11 +531,11 @@ const (
 	rebindInterval = 50 * time.Millisecond
 )
 
-// newClientAfterRelease 在 EADDRINUSE 上短暂重试；其他错误原样立刻返回。
-func newClientAfterRelease(cacheDir string, cfg Config) (*torrent.Client, error) {
+// createClientAfterRelease 在 EADDRINUSE 上短暂重试；其他错误原样立刻返回。
+func (e *Engine) createClientAfterRelease(cfg Config) (*torrent.Client, error) {
 	deadline := time.Now().Add(rebindGrace)
 	for {
-		client, err := newClient(cacheDir, cfg)
+		client, err := e.createClient(cfg)
 		if err == nil || !isAddrInUse(err) || time.Now().After(deadline) {
 			return client, err
 		}
@@ -399,12 +583,20 @@ func (e *Engine) Close() error {
 	// 监听端口与 DHT 会一直活到进程退出。
 	e.prepMu.Lock()
 	defer e.prepMu.Unlock()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
 
 	e.mu.Lock()
 	client := e.client
 	e.client = nil
 	e.mu.Unlock()
+	if e.dhtStore != nil && client != nil {
+		if err := e.dhtStore.SaveFromClient(client); err != nil {
+			log.Printf("torrent/dht: 退出时持久化节点失败：%v", err)
+		}
+	}
 	closeClient(client)
+	e.shutdownBackground()
 
 	// 退出清空（决议 M3-4）。删不掉不致命：Windows 上文件可能还被占用，
 	// 下次启动的「启动即清空」会把它收拾干净。
@@ -429,8 +621,15 @@ func (e *Engine) CacheBytes() int64 {
 
 // ClearCache 停掉当前会话并清空缓存目录。
 func (e *Engine) ClearCache() error {
-	e.Stop()
-	return e.purgeCache()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
+	e.mu.Lock()
+	closed := e.closed
+	e.mu.Unlock()
+	if closed {
+		return errEngineClosed()
+	}
+	return e.stopAndPurge(nil, true)
 }
 
 // purgeCache 删掉整个缓存目录再重建。一次只播一个种子，
@@ -482,9 +681,9 @@ func removeAllRetrying(dir string) error {
 	}
 }
 
-// dirSize 累加目录下所有普通文件的大小。读不到的条目跳过 —— 这是给界面看的
-// 占用估计，不值得为一个瞬时消失的临时文件整体失败。
-func dirSize(dir string) int64 {
+// DirBytes returns the total size in bytes of all regular files under dir.
+// Unreadable entries are skipped.
+func DirBytes(dir string) int64 {
 	var total int64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -496,6 +695,12 @@ func dirSize(dir string) int64 {
 		return nil
 	})
 	return total
+}
+
+// dirSize 累加目录下所有普通文件的大小。读不到的条目跳过 —— 这是给界面看的
+// 占用估计，不值得为一个瞬时消失的临时文件整体失败。
+func dirSize(dir string) int64 {
+	return DirBytes(dir)
 }
 
 // activeClient 取当前可用的 client，取不到时给出分类错误而不是返回 nil。
@@ -520,11 +725,28 @@ func errEngineClosed() error {
 		"磁力引擎已关闭", "重启 nagare 后重试")
 }
 
-// trackers 返回当前配置里的 tracker 列表副本。
+// trackers 返回当前配置里的 tracker 列表副本；开启自动更新时合并同步到的公共 tracker。
 func (e *Engine) trackers() []string {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.cfg.Trackers...)
+	base := append([]string(nil), e.cfg.Trackers...)
+	autoUpdate := e.cfg.AutoUpdateTrackers
+	e.mu.Unlock()
+
+	if !autoUpdate || e.trackerSync == nil {
+		return base
+	}
+	e.trackerSync.EnsureFresh()
+	synced := e.trackerSync.Trackers()
+	merged := make([]string, 0, len(base)+len(synced))
+	merged = append(merged, base...)
+	merged = append(merged, synced...)
+	kept, _ := NormalizeTrackers(merged)
+	return kept
+}
+
+// trackersForAdd 返回指定种子可补充的 tracker 列表；BEP 27 私有种子永远返回 nil。
+func (e *Engine) trackersForAdd(info *metainfo.Info) []string {
+	return trackersFor(info, e.trackers())
 }
 
 // RestartRequired 表示「已保存的配置里，有构造期参数还没被正在跑的 client 采纳」。

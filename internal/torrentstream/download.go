@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,6 +46,10 @@ type Downloader struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	blocklist   *TTLIPBlocklist
+	peerFilter  *PeerFilter
+	trackerSync *trackerSyncer
+
 	mu     sync.Mutex
 	moveMu sync.Mutex // 串行化落盘改名，避免并发完成同名任务时撞名
 	client *torrent.Client
@@ -74,6 +79,14 @@ type DownloaderOptions struct {
 	PortForwarding func() bool
 	// OnComplete 在一条任务下完、文件挪进 root 之后调用（把 root 加进媒体库并重扫）。在后台 goroutine 里调。
 	OnComplete func(root string)
+	// Version 是暴露给 BT 扩展握手的客户端版本（可选，默认 "dev"）。
+	Version string
+	// PeerFilterRuleURL 是可选的远程反吸血规则列表 URL（HTTPS）。
+	PeerFilterRuleURL string
+	// CacheDir 是规则与公共 tracker 缓存的可选目录；为空时仅内存生效。
+	CacheDir string
+	// AutoUpdateTrackers 可选：是否启用自动更新公共 tracker。
+	AutoUpdateTrackers func() bool
 }
 
 // DownloadRequest 是新加一条下载：磁力或种子文件地址二选一。
@@ -147,13 +160,16 @@ var newDownloadClient = newDownloadTorrentClient
 // 而 anacrolix 必须整批收完才发下一批（isLowOnRequests），在公网 RTT 下会把单节点吞吐锁死在几十 KB/s。
 // 整部下载没有顺序播放头，不需要牺牲管道深度去防单个播放块阻塞。
 func newDownloadClientConfig(portForwarding bool) *torrent.ClientConfig {
+	return newDownloadClientConfigWithOptions(portForwarding, "", nil, nil)
+}
+
+func newDownloadClientConfigWithOptions(portForwarding bool, version string, blocklist *TTLIPBlocklist, peerFilter *PeerFilter) *torrent.ClientConfig {
 	tc := torrent.NewDefaultClientConfig()
 	// 每个任务自带存储（见 start），默认存储不会被用到；显式给一个，免得 anacrolix 按 DataDir 在工作目录建文件
 	tc.DefaultStorage = newCompatFileStorage(storage.NewFileClientOpts{
 		ClientBaseDir:   os.TempDir(),
 		PieceCompletion: storage.NewMapPieceCompletion(),
 	})
-	tc.Seed = false
 	// 端口交给系统分配：固定端口归边下边播那个 client
 	tc.ListenPort = 0
 	tc.NoDefaultPortForwarding = !portForwarding
@@ -171,13 +187,27 @@ func newDownloadClientConfig(portForwarding bool) *torrent.ClientConfig {
 	tc.PieceHashersPerTorrent = downloadPieceHashers
 	tc.DisableWebseeds = true
 	tc.DisableWebtorrent = true
+	hOpts := hardeningOptions{
+		Version:                version,
+		Seeding:                false,
+		PreserveDownloadLimits: true,
+		PeerFilter:             peerFilter,
+	}
+	if blocklist != nil {
+		hOpts.IPBlocklist = blocklist
+	}
+	applyTorrentHardening(tc, hOpts)
 	// 只保留分片校验失败与分片存储告警（不放行 tracker/peer 地址，遵循 client.go 防凭证落盘约定）
 	tc.Slogger = slog.New(newDownloadLogHandler(log.Printf))
 	return tc
 }
 
 func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
-	client, err := torrent.NewClient(newDownloadClientConfig(portForwarding))
+	return newDownloadTorrentClientWithOptions(portForwarding, "", nil, nil)
+}
+
+func newDownloadTorrentClientWithOptions(portForwarding bool, version string, blocklist *TTLIPBlocklist, peerFilter *PeerFilter) (*torrent.Client, error) {
+	client, err := torrent.NewClient(newDownloadClientConfigWithOptions(portForwarding, version, blocklist, peerFilter))
 	if err != nil {
 		return nil, errs.Wrap(errs.CategoryTorrent, "torrentstream.download-client",
 			"下载引擎启动失败", "稍后重试；反复失败请查看日志", err)
@@ -188,7 +218,36 @@ func newDownloadTorrentClient(portForwarding bool) (*torrent.Client, error) {
 // NewDownloader 建下载器。不起 client、不碰网络：Resume 或 Add 时才按需起。
 func NewDownloader(opts DownloaderOptions) *Downloader {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Downloader{opts: opts, ctx: ctx, cancel: cancel, tasks: map[string]*downloadTask{}, adding: map[string]bool{}}
+	var rulesDir, trackerDir string
+	if base := strings.TrimSpace(opts.CacheDir); base != "" {
+		clean := filepath.Clean(base)
+		rulesDir = filepath.Join(clean, "torrent-rules")
+		trackerDir = filepath.Join(clean, "torrent-trackers")
+	}
+	blocklist := NewTTLIPBlocklist(ctx, defaultBlocklistTTL, defaultBlocklistMaxEntries)
+	peerFilter := NewPeerFilter(ctx, blocklist, rulesDir)
+	if strings.TrimSpace(opts.PeerFilterRuleURL) != "" {
+		if err := peerFilter.SetRuleURL(opts.PeerFilterRuleURL); err != nil {
+			log.Printf("download/peerfilter: 忽略无效的规则 URL：%v", err)
+		}
+	}
+	var trackerSync *trackerSyncer
+	if opts.AutoUpdateTrackers != nil {
+		trackerSync = newTrackerSyncer(ctx, trackerDir)
+		if opts.AutoUpdateTrackers() {
+			trackerSync.EnsureFresh()
+		}
+	}
+	return &Downloader{
+		opts:        opts,
+		ctx:         ctx,
+		cancel:      cancel,
+		tasks:       map[string]*downloadTask{},
+		adding:      map[string]bool{},
+		blocklist:   blocklist,
+		peerFilter:  peerFilter,
+		trackerSync: trackerSync,
+	}
 }
 
 // Resume 接着下上次没下完的任务（启动时调一次）。单条失败只记在那条任务上。
@@ -299,6 +358,24 @@ func (d *Downloader) List() []DownloadView {
 	return out
 }
 
+// RemoveStoredDownload removes a download record from st and cleans up any
+// incomplete staging data when no active Downloader task is running.
+func RemoveStoredDownload(st DownloadStore, id string) (bool, error) {
+	if st == nil {
+		return false, nil
+	}
+	id = strings.ToLower(strings.TrimSpace(id))
+	rec, ok := st.Download(id)
+	if !ok {
+		return false, nil
+	}
+	if rec.State != store.DownloadDone && rec.Root != "" {
+		_ = os.RemoveAll(stagingDir(rec.Root, id))
+		dropIncompleteParentDir(rec.Root)
+	}
+	return st.DeleteDownload(id)
+}
+
 // Remove 删掉一条任务：没下完的停下并删掉暂存数据；下完的只删记录，文件留在媒体库里。
 func (d *Downloader) Remove(id string) (bool, error) {
 	id = strings.ToLower(strings.TrimSpace(id))
@@ -343,6 +420,15 @@ func (d *Downloader) Close() error {
 	d.mu.Unlock()
 	if client != nil {
 		client.Close()
+	}
+	if d.peerFilter != nil {
+		d.peerFilter.Close()
+	}
+	if d.trackerSync != nil {
+		d.trackerSync.Wait()
+	}
+	if d.blocklist != nil {
+		<-d.blocklist.gcDone
 	}
 	return nil
 }
@@ -585,7 +671,13 @@ func (d *Downloader) ensureClient() (*torrent.Client, error) {
 		return d.client, nil
 	}
 	forwarding := d.opts.PortForwarding != nil && d.opts.PortForwarding()
-	client, err := newDownloadClient(forwarding)
+	var client *torrent.Client
+	var err error
+	if reflect.ValueOf(newDownloadClient).Pointer() == reflect.ValueOf(newDownloadTorrentClient).Pointer() {
+		client, err = newDownloadTorrentClientWithOptions(forwarding, d.opts.Version, d.blocklist, d.peerFilter)
+	} else {
+		client, err = newDownloadClient(forwarding)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -594,10 +686,20 @@ func (d *Downloader) ensureClient() (*torrent.Client, error) {
 }
 
 func (d *Downloader) trackers() []string {
-	if d.opts.Trackers == nil {
-		return nil
+	var base []string
+	if d.opts.Trackers != nil {
+		base = d.opts.Trackers()
 	}
-	return d.opts.Trackers()
+	if d.opts.AutoUpdateTrackers != nil && d.opts.AutoUpdateTrackers() && d.trackerSync != nil {
+		d.trackerSync.EnsureFresh()
+		synced := d.trackerSync.Trackers()
+		merged := make([]string, 0, len(base)+len(synced))
+		merged = append(merged, base...)
+		merged = append(merged, synced...)
+		kept, _ := NormalizeTrackers(merged)
+		return kept
+	}
+	return base
 }
 
 // listenPort 是下载 client 的 BT 监听端口（测试接做种方用）；没起 client 时为 0。
@@ -863,6 +965,10 @@ func (h *downloadLogHandler) WithGroup(name string) slog.Handler {
 
 // dropIncompleteParent 在 .nagare-incomplete 空了以后把它删掉，下载目录里不留空的隐藏目录。
 func (d *Downloader) dropIncompleteParent(root string) {
+	dropIncompleteParentDir(root)
+}
+
+func dropIncompleteParentDir(root string) {
 	if root == "" {
 		return
 	}

@@ -213,7 +213,7 @@ func (m *Manager) commitSwitch(w *windowLoop, res prepResult) {
 	startAt := m.resumeAt(item.FileID)
 	st := pb.player.State()
 	premature := w.loop.premature || prematureEOF(old.src, st, w.loop.sawEOF)
-	if err := pb.player.LoadNext(mpv.NextFile{Path: src.MPVPath(), Title: title, StartAt: startAt}); err != nil {
+	if err := pb.player.LoadNext(mpv.NextFile{Path: src.MPVPath(), Title: title, StartAt: startAt, CacheWaitSeconds: torrentCacheWait(src)}); err != nil {
 		w.nav.phase = switchIdle
 		discardOpened(res) // 留在这一集：磁力要把种子换回来
 		failed := loadFailedMsg(res.dir)

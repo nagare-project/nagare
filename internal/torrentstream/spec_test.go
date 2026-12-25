@@ -167,3 +167,64 @@ func TestNoDirectMagnetOrMetaInfoAdds(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeMagnetURI(t *testing.T) {
+	cleanURI, ih, dn, trs, err := SanitizeMagnetURI("  " + hostileMagnet() + "  ")
+	require.NoError(t, err)
+	assert.Equal(t, specTestHash, ih)
+	assert.Equal(t, "Some Show - 01", dn)
+	assert.Equal(t, []string{"udp://tracker.example:1337/announce"}, trs)
+
+	u, err := url.Parse(cleanURI)
+	require.NoError(t, err)
+	assert.Equal(t, "magnet", u.Scheme)
+	assert.Contains(t, cleanURI, "xt=urn:btih:"+specTestHash)
+	q := u.Query()
+	assert.Equal(t, []string{"Some Show - 01"}, q["dn"])
+	assert.Equal(t, []string{"udp://tracker.example:1337/announce"}, q["tr"])
+	assert.Empty(t, q["ws"])
+	assert.Empty(t, q["xs"])
+	assert.Empty(t, q["as"])
+	assert.Empty(t, q["x.pe"])
+
+	_, _, _, _, err = SanitizeMagnetURI("http://example.com/a.torrent")
+	assert.Error(t, err)
+}
+
+func TestParseTorrentBytes(t *testing.T) {
+	t.Run("public torrent", func(t *testing.T) {
+		mi := buildHostileMetaInfo(t)
+		var buf strings.Builder
+		require.NoError(t, mi.Write(&buf))
+
+		parsed, priv, err := ParseTorrentBytes([]byte(buf.String()))
+		require.NoError(t, err)
+		assert.False(t, priv)
+		assert.Equal(t, mi.HashInfoBytes(), parsed.HashInfoBytes())
+	})
+
+	t.Run("private torrent", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "priv.mkv")
+		require.NoError(t, os.WriteFile(p, deterministicBytes(64*1024, 5), 0o600))
+		privFlag := true
+		info := metainfo.Info{PieceLength: testPieceLength, Private: &privFlag}
+		require.NoError(t, info.BuildFromFilePath(p))
+		infoBytes, err := bencode.Marshal(info)
+		require.NoError(t, err)
+		mi := &metainfo.MetaInfo{InfoBytes: infoBytes}
+		var buf strings.Builder
+		require.NoError(t, mi.Write(&buf))
+
+		_, priv, err := ParseTorrentBytes([]byte(buf.String()))
+		require.NoError(t, err)
+		assert.True(t, priv)
+	})
+
+	t.Run("invalid bytes", func(t *testing.T) {
+		_, _, err := ParseTorrentBytes(nil)
+		assert.Error(t, err)
+		_, _, err = ParseTorrentBytes([]byte("not bencode"))
+		assert.Error(t, err)
+	})
+}

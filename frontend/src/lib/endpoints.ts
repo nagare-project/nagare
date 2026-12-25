@@ -1108,6 +1108,7 @@ export type TorrentPlayRequest = ({ magnet: string; torrentUrl?: never } | { mag
    * 缺席时后端从 `title` 派生（合集标题除外：「[01-28]」会被读成第 1 集）。
    */
   episodeHint?: number
+  seasonHint?: number
   /** 同一集在跨季连续编号下的编号（第二季第 3 集在合集里叫 15）；只与 episodeHint 一起用 */
   altEpisodeHint?: number
   /** 用户在选集弹窗里选定的文件序号（第二次请求才带） */
@@ -1135,6 +1136,16 @@ export type TorrentPlayData =
    */
   | { needSelection: false; fileId?: string; playbackId?: string; title: string; danmaku: DanmakuStatus }
 
+/** 本机磁力网络环境诊断结果 */
+export interface TorrentDiagnostics {
+  ipv6Available: boolean
+  proxyDetected: boolean
+  proxyBypassHint: string
+}
+
+/** 当前启用的磁力引擎（引擎未启用时为空串） */
+export type TorrentEngine = 'rqbit' | 'anacrolix' | ''
+
 /** 磁力配置与缓存占用（GET /api/settings 的 torrent 字段） */
 export interface TorrentSettings {
   /**
@@ -1150,6 +1161,10 @@ export interface TorrentSettings {
   useDefaultTrackers: boolean
   /** 内置公共 tracker 组的内容，只读展示 */
   defaultTrackers: string[]
+  /** 是否自动更新公共 tracker 列表 */
+  autoUpdateTrackers: boolean
+  /** 远程 Peer 过滤规则列表地址（https://，留空表示仅使用内置规则） */
+  peerFilterRuleUrl: string
   /** UPnP / NAT-PMP 自动端口映射 */
   portForwarding: boolean
   listenPort: number
@@ -1161,6 +1176,12 @@ export interface TorrentSettings {
   downloadDirIsDefault: boolean
   /** 端口 / 映射类改动要重启 nagare 才生效（改过、还没重启时为 true） */
   restartRequired: boolean
+  /** 当前启用的磁力引擎 */
+  engine: TorrentEngine
+  /** 若从 rqbit 回退到 anacrolix，这里记录回退原因（无回退时为空串） */
+  engineFallbackReason: string
+  /** 本机网络环境诊断（IPv6 可用性与代理检测） */
+  diagnostics: TorrentDiagnostics
 }
 
 /** POST /api/torrent/config 的 data 载荷：与设置载荷里的 torrent 一项同形（配置全量 + 是否需要重启才生效） */
@@ -1171,6 +1192,8 @@ export interface TorrentConfigPatch {
   seeding?: boolean
   trackers?: string[]
   useDefaultTrackers?: boolean
+  autoUpdateTrackers?: boolean
+  peerFilterRuleUrl?: string
   portForwarding?: boolean
   listenPort?: number
   /** 空串表示恢复默认目录；只影响之后的新下载 */

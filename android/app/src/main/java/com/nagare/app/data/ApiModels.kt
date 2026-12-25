@@ -824,12 +824,24 @@ data class PlayerConfigResponse(
 // ---------- Torrent Settings & Streaming ----------
 
 @Serializable
+data class TorrentDiagnostics(
+    val ipv6Available: Boolean = false,
+    val proxyDetected: Boolean = false,
+    val proxyBypassHint: String = "",
+)
+
+@Serializable
 data class TorrentSettings(
     val enabled: Boolean = false,
     val seeding: Boolean = false,
     val trackers: List<String> = emptyList(),
     val useDefaultTrackers: Boolean = true,
     val defaultTrackers: List<String> = emptyList(),
+    val autoUpdateTrackers: Boolean = false,
+    val diagnostics: TorrentDiagnostics? = null,
+    val engine: String = "",
+    val engineFallbackReason: String = "",
+    val peerFilterRuleUrl: String = "",
     val portForwarding: Boolean = false,
     val listenPort: Int = 0,
     val cacheDir: String = "",
