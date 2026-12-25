@@ -274,7 +274,7 @@ class TorrentForegroundServiceCoordinatorTest {
         coordinator.onStop()
         assertEquals(1, actions.startServiceCalls.size)
         assertEquals(0, actions.updateServiceCalls.size)
-        assertEquals(0, actions.suspendCalls)
+        assertEquals(1, actions.suspendCalls)
 
         // Metadata change with same mode -> updates notification without restarting service.
         coordinator.onActivityChanged(TorrentActivitySnapshot(streamingActive = true, activeTitle = "EP05"))

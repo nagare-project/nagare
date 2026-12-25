@@ -206,7 +206,7 @@ class NagareCoreManager(
     fun suspendCore() {
         desiredForeground.set(false)
         scope.launch {
-            suspendBlocking()
+            suspendIfBackgroundedBlocking()
         }
     }
 
@@ -216,7 +216,7 @@ class NagareCoreManager(
     fun resumeCore() {
         desiredForeground.set(true)
         scope.launch {
-            resumeBlocking()
+            resumeIfForegroundedBlocking()
         }
     }
 
@@ -381,6 +381,11 @@ class NagareCoreManager(
     }
 
     internal suspend fun suspendBlocking() {
+        desiredForeground.set(false)
+        suspendIfBackgroundedBlocking()
+    }
+
+    private suspend fun suspendIfBackgroundedBlocking() {
         var capturedEpoch = 0L
         val runningEndpoint = transitionMutex.withLock {
             if (!started || desiredForeground.get()) return
@@ -407,6 +412,11 @@ class NagareCoreManager(
     }
 
     internal suspend fun resumeBlocking() {
+        desiredForeground.set(true)
+        resumeIfForegroundedBlocking()
+    }
+
+    private suspend fun resumeIfForegroundedBlocking() {
         transitionMutex.withLock {
             if (!started || !desiredForeground.get()) return
             coordinator.onStart()

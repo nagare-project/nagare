@@ -316,6 +316,9 @@ class ApiGoldenContractTest {
         val settingsEnv = decodeStrict("desktop-settings.json", SettingsResponse.serializer())
         val torrent = requireNotNull(settingsEnv.data?.torrent)
         assertTrue(torrent.enabled)
+        assertTrue(torrent.autoUpdateTrackers)
+        assertEquals("anacrolix", torrent.engine)
+        assertEquals(true, torrent.diagnostics?.ipv6Available)
         assertEquals(47850, torrent.listenPort)
         assertEquals(16, torrent.defaultTrackers.size)
 
