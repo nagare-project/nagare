@@ -17,6 +17,7 @@ import (
 
 func TestCacheWaitPolicy(t *testing.T) {
 	const size = (512 << 10) * (24 * 60) // Estimated consumption is 512 KiB/s.
+	const highBitrateSize = (1_024 << 10) * (24 * 60)
 	tests := []struct {
 		name     string
 		size     int64
@@ -27,24 +28,25 @@ func TestCacheWaitPolicy(t *testing.T) {
 		index    int
 		want     int
 	}{
-		{name: "below bitrate", size: 1_477_837_572, rate: 377 << 10, want: 8},
-		{name: "near bitrate from below", size: size, rate: 500 << 10, want: 8},
-		{name: "at bitrate", size: size, rate: 512 << 10, want: 8},
-		{name: "near bitrate from above", size: size, rate: 525 << 10, want: 8},
-		{name: "moderate shortfall capped", size: size, rate: 400 << 10, want: 8},
-		{name: "ample headroom capped", size: 433_508_725, rate: 700 << 10, want: 8},
-		{name: "just below cap", size: size, rate: 170 << 10, want: 7},
-		{name: "reaches cap", size: size, rate: 171 << 10, want: 8},
-		{name: "just below first extra second", size: size, rate: 42 << 10, want: 4},
-		{name: "first extra second", size: size, rate: 43 << 10, want: 5},
-		{name: "barely transferring", size: math.MaxInt64, rate: 1, want: 4},
-		{name: "just below fast cutoff", size: 1, rate: (1 << 20) - 1, want: 8},
-		{name: "fast cutoff", size: size, rate: 1 << 20},
-		{name: "fast even for a large file", size: math.MaxInt64, rate: 2 << 20},
+		{name: "below 0.75x bitrate", size: 1_477_837_572, rate: 377 << 10, want: minSlowStreamCacheSeconds},
+		{name: "just below 0.75x bitrate", size: size, rate: (384 << 10) - 1, want: minSlowStreamCacheSeconds},
+		{name: "at 0.75x bitrate", size: size, rate: 384 << 10, want: maxSlowStreamCacheSeconds},
+		{name: "near bitrate from below", size: size, rate: 500 << 10, want: maxSlowStreamCacheSeconds},
+		{name: "at bitrate", size: size, rate: 512 << 10, want: maxSlowStreamCacheSeconds},
+		{name: "near bitrate from above", size: size, rate: 525 << 10, want: maxSlowStreamCacheSeconds},
+		{name: "just below 1.25x bitrate", size: size, rate: (640 << 10) - 1, want: maxSlowStreamCacheSeconds},
+		{name: "at 1.25x bitrate", size: size, rate: 640 << 10, want: 0},
+		{name: "ample headroom on 630MB episode", size: 630_994_808, rate: 700 << 10, want: 0},
+		{name: "ample headroom on 433MB episode", size: 433_508_725, rate: 700 << 10, want: 0},
+		{name: "barely transferring", size: math.MaxInt64, rate: 1, want: minSlowStreamCacheSeconds},
+		{name: "just below fast cutoff with headroom", size: 1, rate: (1 << 20) - 1, want: 0},
+		{name: "just below fast cutoff near bitrate", size: highBitrateSize, rate: (1 << 20) - 1, want: maxSlowStreamCacheSeconds},
+		{name: "fast cutoff", size: highBitrateSize, rate: 1 << 20, want: 0},
+		{name: "fast even for a large file", size: math.MaxInt64, rate: 2 << 20, want: 0},
 		{name: "unknown rate", size: size},
 		{name: "invalid rate", size: size, rate: -1},
-		{name: "unknown size", rate: 512 << 10, want: 8},
-		{name: "almost complete", size: size, rate: 512 << 10, progress: 0.999, want: 8},
+		{name: "unknown size", rate: 512 << 10, want: minSlowStreamCacheSeconds},
+		{name: "almost complete", size: size, rate: 512 << 10, progress: 0.999, want: maxSlowStreamCacheSeconds},
 		{name: "complete", size: size, rate: 512 << 10, progress: 1},
 		{name: "inactive", size: size, rate: 512 << 10, inactive: true},
 		{name: "closed", size: size, rate: 512 << 10, closed: true},
@@ -122,7 +124,7 @@ func TestCacheWaitUsesRQBitDownloadSpeed(t *testing.T) {
 	if got, want := status.DownRate, int64(377<<10); got != want {
 		t.Fatalf("downRate = %d B/s, want %d B/s", got, want)
 	}
-	if got := s.newSource().CacheWaitSeconds(); got != 8 {
-		t.Errorf("CacheWaitSeconds() = %d, want 8", got)
+	if got := s.newSource().CacheWaitSeconds(); got != maxSlowStreamCacheSeconds {
+		t.Errorf("CacheWaitSeconds() = %d, want %d", got, maxSlowStreamCacheSeconds)
 	}
 }

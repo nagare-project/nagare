@@ -457,7 +457,7 @@ func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL
 	limit := min(int64(library.Hash16MBytes), fileSize)
 	rangeHdr := fmt.Sprintf("bytes=0-%d", limit-1)
 
-	resp, err := s.backend.api.OpenStream(ctx, baseURL, tid, fileIdx, rangeHdr)
+	resp, err := s.backend.api.OpenStartupStream(ctx, baseURL, tid, fileIdx, rangeHdr)
 	if err != nil {
 		s.trace.event("head_headers", "index=%d result=%s", fileIdx, diagnosticResult(err))
 		hp.finish("", err)
@@ -475,6 +475,7 @@ func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL
 	h := md5.New()
 	buf := make([]byte, 32*1024)
 	var total int64
+	tailStarted := false
 	for total < limit {
 		toRead := int64(len(buf))
 		if rem := limit - total; rem < toRead {
@@ -484,10 +485,6 @@ func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL
 		if n > 0 {
 			if total == 0 {
 				s.trace.event("head_first_byte", "index=%d", fileIdx)
-				// 首块可读后才预热尾部索引。和头部共用文件级取消信号，不影响连续缓冲门槛。
-				if tailLen > 0 {
-					go s.runTailPrefetch(ctx, baseURL, tid, fileIdx, fileSize, tailLen)
-				}
 			}
 			_, _ = h.Write(buf[:n])
 			total += int64(n)
@@ -495,6 +492,11 @@ func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL
 			hp.read = total
 			hp.mu.Unlock()
 			if total >= gate {
+				if !tailStarted && tailLen > 0 {
+					tailStarted = true
+					// 首段连续门槛通过后再预热尾部索引，避免启动期与头部争抢调度优先级。
+					go s.runTailPrefetch(ctx, baseURL, tid, fileIdx, fileSize, tailLen)
+				}
 				hp.closeGate(nil)
 			}
 		}
@@ -1070,15 +1072,17 @@ func switchWord(dir int) string {
 
 const (
 	slowStreamRate            = 1 << 20
-	maxSlowStreamCacheSeconds = 8
-	shortCacheSeconds         = 4
+	minSlowStreamCacheSeconds = 3
+	maxSlowStreamCacheSeconds = 4
 	episodeEstimateSeconds    = 24 * 60
-	extraCacheFillBudget      = 15 // Seconds at 80% of the reported rate.
-	usableDownloadFraction    = 0.8
+	headroomNum               = 5
+	headroomDen               = 4
+	deficitNum                = 3
+	deficitDen                = 4
 )
 
 // FileCacheWaitSeconds 用准备阶段的下载速率选择 mpv 的连续缓存时长。
-// 返回的是媒体时长。填充时间预算只用于估算目标，实际等待由 mpv 控制。
+// 返回的是媒体时长。吞吐已明显高于估算码率时返回 0 沿用 mpv 默认值。
 func (s *session) FileCacheWaitSeconds(index int) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1086,11 +1090,15 @@ func (s *session) FileCacheWaitSeconds(index int) int {
 		return 0
 	}
 	if s.fileSize <= 0 {
-		return maxSlowStreamCacheSeconds
+		return minSlowStreamCacheSeconds
 	}
 
-	// 以 24 分钟估算码率，在原有 4 秒基础上加上预算内能下载的媒体时长。
-	extraBytes := s.downRate * (extraCacheFillBudget * usableDownloadFraction)
-	extraSeconds := extraBytes * episodeEstimateSeconds / s.fileSize
-	return int(min(maxSlowStreamCacheSeconds, shortCacheSeconds+extraSeconds))
+	estBitrate := max(int64(1), s.fileSize/episodeEstimateSeconds)
+	if s.downRate*headroomDen >= estBitrate*headroomNum {
+		return 0
+	}
+	if s.downRate*deficitDen < estBitrate*deficitNum {
+		return minSlowStreamCacheSeconds
+	}
+	return maxSlowStreamCacheSeconds
 }

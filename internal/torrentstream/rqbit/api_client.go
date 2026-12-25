@@ -277,6 +277,10 @@ func (c *apiClient) OpenStream(ctx context.Context, baseURL string, id, fileIdx 
 	return c.openStream(ctx, http.MethodGet, baseURL, id, fileIdx, rangeHeader, "auxiliary")
 }
 
+func (c *apiClient) OpenStartupStream(ctx context.Context, baseURL string, id, fileIdx int, rangeHeader string) (*http.Response, error) {
+	return c.openStream(ctx, http.MethodGet, baseURL, id, fileIdx, rangeHeader, "startup")
+}
+
 func (c *apiClient) openStream(ctx context.Context, method, baseURL string, id, fileIdx int, rangeHeader, role string) (*http.Response, error) {
 	endpoint := fmt.Sprintf("%s/torrents/%d/stream/%d", strings.TrimSuffix(baseURL, "/"), id, fileIdx)
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)

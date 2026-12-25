@@ -81,6 +81,11 @@ func TestSidecarSeparatesPlaybackAndAuxiliaryReads(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	require.Equal(t, "auxiliary", <-roles)
+
+	resp, err = api.OpenStartupStream(t.Context(), upstream.URL, 0, 0, "bytes=0-63")
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, "startup", <-roles)
 }
 
 func TestSeekProxyDisconnectReleasesOnlyItsRange(t *testing.T) {

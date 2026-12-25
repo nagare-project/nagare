@@ -48,27 +48,32 @@ func testRqbitSeekWindow(t *testing.T, playback bool) {
 	const pieceCount = 80
 	const oldPiece = 12
 	const seekPiece = 40
+	const probePiece = pieceCount - 1
 	const seekOffset = seekPiece * pieceBytes
 	bin := resolveSmokeRqbitBinary(t)
 	type seekCase struct {
 		name          string
+		mode          string
 		rangeEnd      string
 		available     []int
 		wantRequested int
 		keepOld       bool
 	}
 	tests := []seekCase{
-		{"open range inside window", "", []int{0, seekPiece + 31}, seekPiece + 31, false},
-		{"one-byte range inside window", strconv.Itoa(seekOffset), []int{0, seekPiece + 31}, seekPiece + 31, false},
-		{"one-byte range at window boundary", strconv.Itoa(seekOffset), []int{0, seekPiece + 32}, 0, false},
+		{name: "open range inside window", available: []int{0, seekPiece + 31}, wantRequested: seekPiece + 31},
+		{name: "one-byte range inside window", rangeEnd: strconv.Itoa(seekOffset), available: []int{0, seekPiece + 31}, wantRequested: seekPiece + 31},
+		{name: "one-byte range at window boundary", rangeEnd: strconv.Itoa(seekOffset), available: []int{0, seekPiece + 32}, wantRequested: 0},
 	}
 	if playback {
 		tests = []seekCase{
-			{"bounded probe does not prefetch beyond its range", strconv.Itoa(seekOffset), []int{0, seekPiece + 31}, 0, false},
-			{"playback does not prefetch past eight MiB", "", []int{0, seekPiece + 8}, 0, false},
-			{"new playback jumps ahead of an active old reader", "", []int{0, oldPiece, seekPiece}, seekPiece, true},
-			{"old reader remains eligible when target is unavailable", "", []int{0, oldPiece, seekPiece + 8}, oldPiece, true},
-			{"pending old read runs before playback lookahead", "", []int{0, oldPiece, seekPiece + 1}, oldPiece, true},
+			{name: "bounded probe does not prefetch beyond its range", rangeEnd: strconv.Itoa(seekOffset), available: []int{0, seekPiece + 31}, wantRequested: 0},
+			{name: "playback does not prefetch past eight MiB", available: []int{0, seekPiece + 8}, wantRequested: 0},
+			{name: "new playback jumps ahead of an active old reader", available: []int{0, oldPiece, seekPiece}, wantRequested: seekPiece, keepOld: true},
+			{name: "old reader remains eligible when target is unavailable", available: []int{0, oldPiece, seekPiece + 8}, wantRequested: oldPiece, keepOld: true},
+			{name: "demoted old playback yields to playback critical prefix", available: []int{0, oldPiece, seekPiece + 1}, wantRequested: seekPiece + 1, keepOld: true},
+			{name: "bounded probe runs before playback critical prefix", mode: "bounded_probe", available: []int{0, probePiece, seekPiece + 1}, wantRequested: probePiece, keepOld: true},
+			{name: "startup stream gets >2 MiB lookahead", mode: "startup_lookahead", available: []int{3, probePiece}, wantRequested: 3},
+			{name: "startup stream yields to new playback stream", mode: "startup_yields", available: []int{0, 3, seekPiece}, wantRequested: seekPiece},
 		}
 	}
 	for _, tc := range tests {
@@ -119,19 +124,56 @@ func testRqbitSeekWindow(t *testing.T, playback bool) {
 				require.Equal(t, http.StatusPartialContent, resp.StatusCode)
 				return resp
 			}
-			old := open(http.MethodGet, fmt.Sprintf("bytes=%d-", oldPiece*pieceBytes))
-			waitForRqbitStreamEvent(t, logPath, 0, "poll pending, not have")
-			newRange := fmt.Sprintf("bytes=%d-%s", seekOffset, tc.rangeEnd)
-			open(http.MethodGet, newRange)
-			waitForRqbitStreamEvent(t, logPath, 1, "poll pending, not have")
+			openStartup := func() {
+				t.Helper()
+				resp, err := api.OpenStartupStream(ctx, base, *added.ID, 0, fmt.Sprintf("bytes=0-%d", (16<<20)-1))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				require.Equal(t, http.StatusPartialContent, resp.StatusCode)
+			}
 
-			if !tc.keepOld {
-				require.NoError(t, old.Body.Close())
-				waitForRqbitStreamEvent(t, logPath, 0, "dropping stream")
+			newRange := fmt.Sprintf("bytes=%d-%s", seekOffset, tc.rangeEnd)
+			nextStreamID := 0
+			switch tc.mode {
+			case "startup_lookahead":
+				newRange = fmt.Sprintf("bytes=0-%d", (16<<20)-1)
+				openStartup()
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+			case "startup_yields":
+				openStartup()
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+				open(http.MethodGet, newRange)
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+			case "bounded_probe":
+				open(http.MethodGet, fmt.Sprintf("bytes=%d-", oldPiece*pieceBytes))
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+				open(http.MethodGet, newRange)
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+				probeOffset := probePiece * pieceBytes
+				probeRange := fmt.Sprintf("bytes=%d-%d", probeOffset, probeOffset)
+				open(http.MethodGet, probeRange)
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+			default:
+				old := open(http.MethodGet, fmt.Sprintf("bytes=%d-", oldPiece*pieceBytes))
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+				open(http.MethodGet, newRange)
+				waitForRqbitStreamEvent(t, logPath, nextStreamID, "poll pending, not have")
+				nextStreamID++
+				if !tc.keepOld {
+					require.NoError(t, old.Body.Close())
+					waitForRqbitStreamEvent(t, logPath, 0, "dropping stream")
+				}
 			}
 			head := open(http.MethodHead, "bytes=0-0")
 			require.Equal(t, int64(1), head.ContentLength)
-			waitForRqbitStreamEvent(t, logPath, 2, "dropping stream")
+			waitForRqbitStreamEvent(t, logPath, nextStreamID, "dropping stream")
 
 			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 			require.NoError(t, err)

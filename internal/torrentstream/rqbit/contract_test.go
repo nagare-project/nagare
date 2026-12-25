@@ -52,8 +52,10 @@ type rqbitTwin struct {
 	streamDelay     time.Duration
 	streamHangHead  bool
 	streamHangAfter int64
+	streamRelease   chan struct{}
 	streamHeadCalls int
 	streamRanges    []string
+	streamRoles     map[string]string
 	fetchedBytes    *uint64
 	zeroLivePeers   bool
 	paused          bool
@@ -282,6 +284,10 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		rng := r.Header.Get("Range")
 		if rng != "" {
 			tw.streamRanges = append(tw.streamRanges, rng)
+			if tw.streamRoles == nil {
+				tw.streamRoles = make(map[string]string)
+			}
+			tw.streamRoles[rng] = r.Header.Get("X-Nagare-Stream-Role")
 		}
 		isHead := strings.HasPrefix(rng, "bytes=0-")
 		if isHead {
@@ -289,8 +295,10 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		hang := tw.streamHangHead && isHead
 		hangAfter := int64(-1)
+		var release chan struct{}
 		if isHead && tw.streamHangAfter > 0 {
 			hangAfter = tw.streamHangAfter
+			release = tw.streamRelease
 		}
 		tw.mu.Unlock()
 
@@ -306,6 +314,15 @@ func (tw *rqbitTwin) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(data[:hangAfter])
 			if fl, ok := w.(http.Flusher); ok {
 				fl.Flush()
+			}
+			if release != nil {
+				select {
+				case <-release:
+					_, _ = w.Write(data[hangAfter:])
+					return
+				case <-r.Context().Done():
+					return
+				}
 			}
 			<-r.Context().Done()
 			return
@@ -1118,18 +1135,21 @@ func TestInvalidHaves(t *testing.T) {
 func TestStreamCacheWait(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
+		fileSize int64
 		speed    int64
 		progress float64
 		want     int
 	}{
-		{"slow", 377 << 10, 0, 8},
-		{"variable", 700 << 10, 0, 8},
-		{"fast", 2 << 20, 0, 0},
-		{"cached", 377 << 10, 1, 0},
-		{"unknown", 0, 0, 0},
+		{"unknown size slow", 0, 377 << 10, 0, minSlowStreamCacheSeconds},
+		{"below 0.75x bitrate", 1_477_837_572, 377 << 10, 0, minSlowStreamCacheSeconds},
+		{"near bitrate", 630_994_808, 377 << 10, 0, maxSlowStreamCacheSeconds},
+		{"above 1.25x bitrate", 630_994_808, 700 << 10, 0, 0},
+		{"fast", 1_477_837_572, 2 << 20, 0, 0},
+		{"cached", 630_994_808, 377 << 10, 1, 0},
+		{"unknown speed", 630_994_808, 0, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &session{index: 1, downRate: tc.speed, progress: tc.progress, hasTorrent: true}
+			s := &session{index: 1, fileSize: tc.fileSize, downRate: tc.speed, progress: tc.progress, hasTorrent: true}
 			src := torrentstream.NewSource(s, library.Item{}, "", 1, nil, nil)
 			assert.Equal(t, tc.want, src.CacheWaitSeconds())
 			s.index = 2
@@ -1138,15 +1158,17 @@ func TestStreamCacheWait(t *testing.T) {
 	}
 }
 
-func TestWarmTailBeforeHeadGate(t *testing.T) {
+func TestWarmTailStartsAfterHeadGate(t *testing.T) {
 	for _, ext := range []string{".mkv", ".mp4"} {
 		t.Run(ext, func(t *testing.T) {
 			const size = 18 << 20
 			name := "Show - 01" + ext
 			tw := newRQBitTwin(t, testInfohash, name, []twinFile{{path: name, data: deterministicBytes(size, 12)}})
+			release := make(chan struct{})
 			tw.streamHangAfter = 256 << 10
+			tw.streamRelease = release
 			b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
@@ -1155,31 +1177,37 @@ func TestWarmTailBeforeHeadGate(t *testing.T) {
 			}()
 			tail := tailPrefetchBytes
 			if ext == ".mkv" {
-				tail = 64 << 10
+				tail = mkvTailBytes
 			}
 			want := fmt.Sprintf("bytes=%d-%d", size-tail, size-1)
-			assert.Eventually(t, func() bool {
-				tw.mu.Lock()
-				defer tw.mu.Unlock()
-				for _, r := range tw.streamRanges {
-					if r == want {
-						return true
-					}
-				}
-				return false
+			require.Eventually(t, func() bool {
+				return b.Status().Buffered >= 0.12
 			}, time.Second, 10*time.Millisecond)
+			time.Sleep(50 * time.Millisecond)
+			tw.mu.Lock()
+			for _, r := range tw.streamRanges {
+				assert.NotEqual(t, want, r, "tail prefetch must not start before head gate passes")
+			}
+			tw.mu.Unlock()
 			select {
 			case <-done:
 				t.Fatal("head gate bypassed")
 			default:
 			}
-			cancel()
-			select {
-			case err := <-done:
-				require.Error(t, err)
-			case <-time.After(2 * time.Second):
-				t.Fatal("prepare did not stop")
-			}
+
+			close(release)
+			require.NoError(t, <-done)
+			headRange := fmt.Sprintf("bytes=0-%d", library.Hash16MBytes-1)
+			assert.Eventually(t, func() bool {
+				tw.mu.Lock()
+				defer tw.mu.Unlock()
+				for _, r := range tw.streamRanges {
+					if r == want {
+						return tw.streamRoles[headRange] == "startup" && tw.streamRoles[want] == "auxiliary"
+					}
+				}
+				return false
+			}, 2*time.Second, 10*time.Millisecond)
 		})
 	}
 }
@@ -1222,9 +1250,14 @@ func TestTruncatedHeadIsReadError(t *testing.T) {
 }
 
 func TestLowThroughputLargeFileWait(t *testing.T) {
-	s := &session{hasTorrent: true, downRate: 377 << 10, fileSize: 1477837572}
-	assert.Equal(t, 8, s.FileCacheWaitSeconds(0))
+	s := &session{hasTorrent: true, downRate: 377 << 10, fileSize: 1_477_837_572}
+	assert.Equal(t, minSlowStreamCacheSeconds, s.FileCacheWaitSeconds(0))
+	s.downRate = 900 << 10
+	assert.Equal(t, maxSlowStreamCacheSeconds, s.FileCacheWaitSeconds(0))
 	s.downRate = 700 << 10
-	s.fileSize = 433508725
-	assert.Equal(t, 8, s.FileCacheWaitSeconds(0))
+	s.fileSize = 433_508_725
+	assert.Equal(t, 0, s.FileCacheWaitSeconds(0))
+	s.downRate = 377 << 10
+	s.fileSize = 630_994_808
+	assert.Equal(t, maxSlowStreamCacheSeconds, s.FileCacheWaitSeconds(0))
 }
