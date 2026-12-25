@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const infohashHexLen = 40
+const startupStreamLimit = 8
 
 type streamHandler struct {
 	backend *Backend
@@ -35,7 +37,7 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		streamNotFound(w)
 		return
 	}
-	baseURL, tid, fileIdx, fileName, _, ok := s.target(infohash, index)
+	baseURL, tid, fileIdx, fileName, _, current, ok := s.target(infohash, index)
 	if !ok || baseURL == "" {
 		streamNotFound(w)
 		return
@@ -46,12 +48,31 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stopWatch := context.AfterFunc(s.ctx, cancel)
 	defer stopWatch()
 
-	resp, err := h.backend.api.OpenStream(streamCtx, baseURL, tid, fileIdx, r.Header.Get("Range"))
+	started := time.Now()
+	var requestID uint64
+	if r.Method == http.MethodGet {
+		requestID = s.streams.Add(1)
+	}
+	diagnose := requestID > 0 && requestID <= startupStreamLimit
+	if diagnose {
+		s.trace.event("stream", "request=%d index=%d requested=%s", requestID, fileIdx, numericRange(r.Header.Get("Range"), false))
+	}
+	role := "auxiliary"
+	if current {
+		role = "playback"
+	}
+	resp, err := h.backend.api.openStream(streamCtx, r.Method, baseURL, tid, fileIdx, r.Header.Get("Range"), role)
 	if err != nil {
+		if diagnose {
+			s.trace.event("stream_headers", "request=%d result=%s", requestID, diagnosticResult(err))
+		}
 		streamNotFound(w)
 		return
 	}
 	defer resp.Body.Close()
+	if diagnose {
+		s.trace.event("stream_headers", "request=%d status=%d duration_ms=%d returned=%s", requestID, resp.StatusCode, time.Since(started).Milliseconds(), numericRange(resp.Header.Get("Content-Range"), true))
+	}
 
 	if resp.StatusCode == http.StatusNotFound {
 		streamNotFound(w)
@@ -68,15 +89,29 @@ func (h streamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = io.Copy(&flushWriter{w: w, rc: rc}, resp.Body)
+	writer := &flushWriter{w: w, rc: rc}
+	if diagnose {
+		writer.onFirstChunk = func() {
+			s.trace.event("stream_first_byte", "request=%d index=%d duration_ms=%d", requestID, fileIdx, time.Since(started).Milliseconds())
+		}
+	}
+	written, copyErr := io.Copy(writer, resp.Body)
+	if diagnose {
+		s.trace.event("stream_end", "request=%d index=%d bytes=%d duration_ms=%d result=%s", requestID, fileIdx, written, time.Since(started).Milliseconds(), diagnosticResult(copyErr))
+	}
 }
 
 type flushWriter struct {
-	w  io.Writer
-	rc *http.ResponseController
+	w            io.Writer
+	rc           *http.ResponseController
+	onFirstChunk func()
 }
 
 func (fw *flushWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && fw.onFirstChunk != nil {
+		fw.onFirstChunk()
+		fw.onFirstChunk = nil
+	}
 	n, err := fw.w.Write(p)
 	if n > 0 && fw.rc != nil {
 		_ = fw.rc.Flush()
@@ -154,4 +189,35 @@ func isLowerHex(s string) bool {
 		}
 	}
 	return true
+}
+
+func numericRange(header string, response bool) string {
+	if header == "" {
+		return "none"
+	}
+	prefix := "bytes="
+	if response {
+		prefix = "bytes "
+	}
+	if !strings.HasPrefix(header, prefix) {
+		return "unknown"
+	}
+	span, size, hasSize := strings.Cut(header[len(prefix):], "/")
+	left, right, ok := strings.Cut(span, "-")
+	if !ok || response != hasSize || left == "" && right == "" {
+		return "unknown"
+	}
+	start, startErr := strconv.ParseUint(left, 10, 63)
+	end, endErr := strconv.ParseUint(right, 10, 63)
+	if (response || left != "") && startErr != nil || (response || right != "") && endErr != nil || left != "" && right != "" && end < start {
+		return "unknown"
+	}
+	if response {
+		total, err := strconv.ParseUint(size, 10, 63)
+		if err != nil || total <= end {
+			return "unknown"
+		}
+		return header[len(prefix):]
+	}
+	return span
 }

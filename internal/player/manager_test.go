@@ -666,3 +666,24 @@ func TestResolveDanmakuLogsFailuresWithoutNoise(t *testing.T) {
 	<-sess3.danmakuReady
 	assert.Empty(t, buf.String())
 }
+
+type bufferedStream struct{ *streamSource }
+
+func (bufferedStream) CacheWaitSeconds() int { return 16 }
+
+func TestStreamCacheWaitLaunch(t *testing.T) {
+	m, _, _ := newTestManager(t, &fakeClient{})
+	var launched []int
+	m.opts.Launch = func(_ context.Context, opts mpv.LaunchOptions) (*mpv.Player, error) {
+		assert.True(t, opts.NetworkStream)
+		assert.Equal(t, len(launched) == 0, opts.TorrentStream)
+		launched = append(launched, opts.CacheWaitSeconds)
+		return nil, errors.New("stub launch")
+	}
+	src := torrentLike(1, "Show", 1, nil)
+	_, err := m.Play(context.Background(), bufferedStream{src}, "")
+	require.Error(t, err)
+	_, err = m.Play(context.Background(), src, "")
+	require.Error(t, err)
+	assert.Equal(t, []int{16, 0}, launched)
+}

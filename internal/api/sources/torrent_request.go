@@ -25,6 +25,7 @@ type torrentPlayRequest struct {
 	TorrentURL  string `json:"torrentUrl"`
 	Title       string `json:"title"`
 	EpisodeHint int    `json:"episodeHint"`
+	SeasonHint  int    `json:"seasonHint"`
 	// AltEpisodeHint 是同一集在跨季连续编号下的编号（第二季第 3 集在合集里叫 15）。
 	AltEpisodeHint int `json:"altEpisodeHint"`
 	// FileIndex 是用户在选集弹窗里选定的文件。用指针：0 是合法下标，零值分不出
@@ -48,6 +49,9 @@ func (req torrentPlayRequest) prepare() (prep torrentstream.PrepareRequest, titl
 	if !validEpisodeHint(req.EpisodeHint) || !validEpisodeHint(req.AltEpisodeHint) {
 		return prep, nil, "集号超出范围"
 	}
+	if req.SeasonHint < 0 || req.SeasonHint > 99 || (req.SeasonHint > 0 && req.EpisodeHint == 0) {
+		return prep, nil, "季号或集号无效"
+	}
 	titles, ok := matchTitles(req.AnilistID, req.Titles)
 	if !ok {
 		return prep, nil, "作品身份字段无效"
@@ -57,6 +61,7 @@ func (req torrentPlayRequest) prepare() (prep torrentstream.PrepareRequest, titl
 		TorrentURL:     req.TorrentURL,
 		Title:          req.Title,
 		EpisodeHint:    req.EpisodeHint,
+		SeasonHint:     req.SeasonHint,
 		AltEpisodeHint: req.AltEpisodeHint,
 		FileIndex:      -1,
 	}

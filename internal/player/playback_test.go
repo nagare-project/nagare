@@ -411,3 +411,28 @@ func TestPlayReplacesPlayEndsOldWindowBeforeLaunch(t *testing.T) {
 	assert.NotEqual(t, first.id, second.id)
 	assert.Len(t, h.fake.CommandsWith("quit"), 1, "旧窗口要被关掉")
 }
+
+func TestStartupProgressExcludesSeekAndDuplicate(t *testing.T) {
+	var progress startupProgress
+	for _, pos := range []float64{0, 100, 100, 100.1, 100.2} {
+		assert.False(t, progress.advanced(pos))
+	}
+	assert.True(t, progress.advanced(100.3))
+	assert.False(t, progress.advanced(100.4))
+}
+
+type slowFingerprint struct{ MediaSource }
+
+func (slowFingerprint) Hash16M(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestFocusedHashTimeoutAllowsNameMatch(t *testing.T) {
+	_, err := focusedFingerprint(context.Background(), slowFingerprint{}, time.Millisecond)
+	require.ErrorIs(t, err, ErrNoFingerprint)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = focusedFingerprint(ctx, slowFingerprint{}, time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+}

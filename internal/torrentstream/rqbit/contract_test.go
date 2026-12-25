@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -807,14 +808,87 @@ func TestContractPrepareWallTimeoutReturnsCleanBufferError(t *testing.T) {
 	assert.Contains(t, ce.UserMsg, "缓冲超时")
 }
 
-func TestContractPreparePrefetchesTailForLargeMedia(t *testing.T) {
-	prevGate := bufferStartBytes
-	bufferStartBytes = 64 * 1024
-	t.Cleanup(func() { bufferStartBytes = prevGate })
+func TestPlaybackDiagnostics(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
+			prevWall := prepareWallTimeout
+			prepareWallTimeout = 2 * time.Second
+			if stalled {
+				prepareWallTimeout = 350 * time.Millisecond
+			}
+			t.Cleanup(func() { prepareWallTimeout = prevWall })
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			twin := newRQBitTwin(t, testInfohash, "SensitiveTitle", []twinFile{
+				{path: "SensitiveTitle - 01.mkv", data: deterministicBytes(65536, 1)},
+			})
+			twin.streamHangHead = stalled
+			fetched := uint64(123456)
+			twin.fetchedBytes = &fetched
+			backend, _, _ := newTestBackendWithTwin(t, twin, torrentstream.Config{})
+			result, err := backend.Prepare(context.Background(), torrentstream.PrepareRequest{
+				Magnet:    "magnet:?xt=urn:btih:" + testInfohash + "&dn=SensitiveTitle",
+				FileIndex: -1,
+			})
+			if stalled {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				_, err = result.Source.Hash16M(context.Background())
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodGet, "/t/"+testInfohash+"/0", nil)
+				req.Header.Set("Range", "bytes=0-1023")
+				recorder := httptest.NewRecorder()
+				backend.Handler().ServeHTTP(recorder, req)
+				require.Equal(t, http.StatusPartialContent, recorder.Code)
+			}
+			log.SetOutput(previous)
+			output := logs.String()
+			for _, field := range []string{"rqbit: play=", "source=magnet", "event=metadata", "event=buffer", "gate_bytes=65536", "elapsed_ms="} {
+				assert.Contains(t, output, field)
+			}
+			if stalled {
+				for _, field := range []string{"result=deadline", "head_bytes=0", "fetched_bytes=123456", "peers=5", "seeders=3"} {
+					assert.Contains(t, output, field)
+				}
+			} else {
+				assert.Contains(t, output, "event=ready")
+				assert.Contains(t, output, "event=hash")
+				assert.Contains(t, output, "event=stream_first_byte")
+				assert.Contains(t, output, "status=206")
+				assert.Contains(t, output, "requested=0-1023")
+				assert.Contains(t, output, "head_bytes=65536")
+			}
+			for _, private := range []string{testInfohash, "SensitiveTitle", "magnet:", "127.0.0.1", "cap123"} {
+				assert.NotContains(t, output, private)
+			}
+		})
+	}
+}
 
-	// 256 KiB > 2 * 64 KiB triggers tail prefetch for MP4 ONLY after head gate completes.
+func TestDiagnosticResultOmitsPrivateErrorDetails(t *testing.T) {
+	for _, test := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "ok"},
+		{context.Canceled, "canceled"},
+		{fmt.Errorf("private: %w", context.DeadlineExceeded), "deadline"},
+		{&apiStatusError{StatusCode: 500, Body: "private"}, "http_500"},
+		{io.ErrUnexpectedEOF, "short_read"},
+		{fmt.Errorf("private"), "error"},
+	} {
+		assert.Equal(t, test.want, diagnosticResult(test.err))
+	}
+}
+
+func TestContractPreparePrefetchesTailForLargeMedia(t *testing.T) {
+	const fileSize = 18 << 20
+	wantRange := fmt.Sprintf("bytes=%d-%d", fileSize-tailPrefetchBytes, fileSize-1)
 	tw := newRQBitTwin(t, testInfohash, "Show - 01.mp4", []twinFile{
-		{path: "Show - 01.mp4", data: deterministicBytes(256*1024, 17)},
+		{path: "Show - 01.mp4", data: deterministicBytes(fileSize, 17)},
 	})
 	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
 
@@ -833,7 +907,7 @@ func TestContractPreparePrefetchesTailForLargeMedia(t *testing.T) {
 			if strings.HasPrefix(r, "bytes=0-") {
 				hasHead = true
 			}
-			if strings.HasSuffix(r, "-262143") && !strings.HasPrefix(r, "bytes=0-") {
+			if r == wantRange {
 				hasTail = true
 			}
 		}
@@ -903,7 +977,7 @@ func TestContractWaitBufferedDoesNotHandoffWhenHeadUnverified(t *testing.T) {
 	assert.Contains(t, ce.UserMsg, "缓冲超时")
 }
 
-func TestContractStatusBufferedSurfacesLiveFetchedBytesForLargeMKVPiece(t *testing.T) {
+func TestContractStatusBufferedExcludesUnverifiedBytes(t *testing.T) {
 	prevGate := bufferStartBytes
 	bufferStartBytes = 64 * 1024
 	t.Cleanup(func() { bufferStartBytes = prevGate })
@@ -932,18 +1006,17 @@ func TestContractStatusBufferedSurfacesLiveFetchedBytesForLargeMKVPiece(t *testi
 
 	require.Eventually(t, func() bool {
 		st := b.Status()
-		return st.Active && st.Phase == torrentstream.PhaseBuffering && st.Buffered >= 0.70
+		return st.Active && st.Phase == torrentstream.PhaseBuffering && st.Peers > 0
 	}, 2*time.Second, 20*time.Millisecond)
 
 	st := b.Status()
-	assert.LessOrEqual(t, st.Buffered, 0.95, "unverified FetchedBytes estimate must cap below 100%")
+	assert.Zero(t, st.Buffered)
 
-	// Verify monotonicity and cap at 95% even if wire bytes exceed gate before verification.
 	tw.mu.Lock()
 	fetched = uint64(512 * 1024)
 	tw.mu.Unlock()
 	st2 := b.Status()
-	assert.InDelta(t, 0.95, st2.Buffered, 0.001)
+	assert.Zero(t, st2.Buffered)
 
 	prepCancel()
 	<-errCh
@@ -981,4 +1054,177 @@ func TestContractStatusShowsMetadataPhaseDuringListOnly(t *testing.T) {
 	got := <-doneCh
 	require.NoError(t, got.err)
 	require.NotNil(t, got.res.Source)
+}
+
+func TestHeadCoverage(t *testing.T) {
+	// File starts three bytes into piece 7. Piece 8 is missing.
+	window := headWindow{offset: 31, size: 8, piece: 4}
+	gap, complete, prefix := window.coverage([]byte{1, 0x40})
+	assert.EqualValues(t, 8, gap)
+	assert.EqualValues(t, 2, complete)
+	assert.EqualValues(t, 1, prefix)
+	gap, complete, prefix = window.coverage([]byte{1, 0xc0})
+	assert.EqualValues(t, -1, gap)
+	assert.EqualValues(t, 3, complete)
+	assert.EqualValues(t, 8, prefix)
+}
+
+func TestDiagnosticRange(t *testing.T) {
+	for _, invalid := range []string{"bytes=secret", "bytes=1-2,3-4", "bytes=5-2", "bytes=0-1/2secret", "bytes=-"} {
+		assert.Equal(t, "unknown", numericRange(invalid, false))
+	}
+	assert.Equal(t, "123-", numericRange("bytes=123-", false))
+	assert.Equal(t, "10-29/30", numericRange("bytes 10-29/30", true))
+	assert.Equal(t, "unknown", numericRange("bytes 10-30/30", true))
+}
+
+func TestVerifiedHeadGate(t *testing.T) {
+	for _, size := range []int64{512 << 10, 2 << 20} {
+		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
+			twin := newRQBitTwin(t, testInfohash, "Show.mkv", []twinFile{{path: "Show.mkv", data: deterministicBytes(8<<20, 1)}})
+			twin.streamHangAfter = size
+			backend, _, _ := newTestBackendWithTwin(t, twin, torrentstream.Config{})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := backend.Prepare(ctx, torrentstream.PrepareRequest{Magnet: "magnet:?xt=urn:btih:" + testInfohash, FileIndex: -1})
+				done <- err
+			}()
+			if size == 2<<20 {
+				require.NoError(t, <-done)
+				return
+			}
+			require.Eventually(t, func() bool { return backend.Status().Buffered == 0.25 }, time.Second, 10*time.Millisecond)
+			cancel()
+			require.Error(t, <-done)
+		})
+	}
+}
+
+func TestInvalidHaves(t *testing.T) {
+	for _, length := range []string{"", "0", "-1", "9", "9999999999"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "application/octet-stream", r.Header.Get("Accept"))
+			w.Header().Set("X-Bitfield-Len", length)
+			_, _ = w.Write([]byte{0xff})
+		}))
+		_, _, err := newAPIClient().haves(context.Background(), server.URL, 1)
+		server.Close()
+		require.Error(t, err)
+	}
+}
+
+func TestStreamCacheWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		speed    int64
+		progress float64
+		want     int
+	}{
+		{"slow", 377 << 10, 0, 8},
+		{"variable", 700 << 10, 0, 8},
+		{"fast", 2 << 20, 0, 0},
+		{"cached", 377 << 10, 1, 0},
+		{"unknown", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &session{index: 1, downRate: tc.speed, progress: tc.progress, hasTorrent: true}
+			src := torrentstream.NewSource(s, library.Item{}, "", 1, nil, nil)
+			assert.Equal(t, tc.want, src.CacheWaitSeconds())
+			s.index = 2
+			assert.Zero(t, src.CacheWaitSeconds())
+		})
+	}
+}
+
+func TestWarmTailBeforeHeadGate(t *testing.T) {
+	for _, ext := range []string{".mkv", ".mp4"} {
+		t.Run(ext, func(t *testing.T) {
+			const size = 18 << 20
+			name := "Show - 01" + ext
+			tw := newRQBitTwin(t, testInfohash, name, []twinFile{{path: name, data: deterministicBytes(size, 12)}})
+			tw.streamHangAfter = 256 << 10
+			b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := b.Prepare(ctx, torrentstream.PrepareRequest{Magnet: "magnet:?xt=urn:btih:" + testInfohash, FileIndex: -1})
+				done <- err
+			}()
+			tail := tailPrefetchBytes
+			if ext == ".mkv" {
+				tail = 64 << 10
+			}
+			want := fmt.Sprintf("bytes=%d-%d", size-tail, size-1)
+			assert.Eventually(t, func() bool {
+				tw.mu.Lock()
+				defer tw.mu.Unlock()
+				for _, r := range tw.streamRanges {
+					if r == want {
+						return true
+					}
+				}
+				return false
+			}, time.Second, 10*time.Millisecond)
+			select {
+			case <-done:
+				t.Fatal("head gate bypassed")
+			default:
+			}
+			cancel()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("prepare did not stop")
+			}
+		})
+	}
+}
+
+func TestCacheWaitFreshPrefetch(t *testing.T) {
+	s := &session{ctx: context.Background(), baseURL: "http://127.0.0.1", hasTorrent: true, downRate: 377 << 10}
+	hp, _ := s.startHeadPrefetch()
+	require.NotNil(t, hp)
+	defer hp.cancel()
+	assert.Zero(t, s.FileCacheWaitSeconds(0))
+}
+
+func TestCanceledParentCannotAcceptReadyHead(t *testing.T) {
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{{path: "Show - 01.mkv", data: deterministicBytes(128<<10, 12)}})
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+	_, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{Magnet: "magnet:?xt=urn:btih:" + testInfohash, FileIndex: -1})
+	require.NoError(t, err)
+	s := b.currentSession()
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	// 让已就绪的 gate 与外层取消同时可见，内层等待上下文保持有效。
+	err = s.waitBuffered(parent, context.Background())
+	require.Error(t, err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Nil(t, s.prefetch)
+}
+
+func TestTruncatedHeadIsReadError(t *testing.T) {
+	tw := newRQBitTwin(t, testInfohash, "Show - 01.mkv", []twinFile{{path: "Show - 01.mkv", data: deterministicBytes(128<<10, 12)}})
+	b, _, _ := newTestBackendWithTwin(t, tw, torrentstream.Config{})
+	_, err := b.Prepare(context.Background(), torrentstream.PrepareRequest{Magnet: "magnet:?xt=urn:btih:" + testInfohash, FileIndex: -1})
+	require.NoError(t, err)
+	s := b.currentSession()
+	s.mu.Lock()
+	s.fileSize = 1 << 20
+	s.mu.Unlock()
+	err = s.waitBuffered(context.Background(), context.Background())
+	require.ErrorContains(t, err, "起播缓冲读取失败")
+}
+
+func TestLowThroughputLargeFileWait(t *testing.T) {
+	s := &session{hasTorrent: true, downRate: 377 << 10, fileSize: 1477837572}
+	assert.Equal(t, 8, s.FileCacheWaitSeconds(0))
+	s.downRate = 700 << 10
+	s.fileSize = 433508725
+	assert.Equal(t, 8, s.FileCacheWaitSeconds(0))
 }

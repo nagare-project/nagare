@@ -153,3 +153,24 @@ func TestLaunchSpecMultipleSubPaths(t *testing.T) {
 	assert.Contains(t, extraOnly.Argv(), "--sub-file=/subs/a.ass")
 	assert.Contains(t, extraOnly.Argv(), "--sub-file=/subs/b.ass")
 }
+
+func TestStreamCacheWaitOverride(t *testing.T) {
+	opts := LaunchOptions{MediaPath: "http://127.0.0.1/t/hash/0", NetworkStream: true, CacheWaitSeconds: 16}
+	args := buildArgs(opts, "/tmp/mpv.sock")
+	assert.Contains(t, args, "--cache-pause-wait=16")
+	assert.NotContains(t, args, "--cache-pause-wait=2")
+	opts.NetworkStream = false
+	assert.NotContains(t, buildArgs(opts, "/tmp/mpv.sock"), "--cache-pause-wait=16")
+	assert.Contains(t, buildArgs(LaunchOptions{NetworkStream: true}, "/tmp/mpv.sock"), "--cache-pause-wait=2")
+}
+
+func TestTorrentSeekCache(t *testing.T) {
+	opts := LaunchOptions{MediaPath: "http://127.0.0.1/t/hash/0", NetworkStream: true, TorrentStream: true}
+	args := buildArgs(opts, "/tmp/mpv.sock")
+	assert.Contains(t, args, "--demuxer-seekable-cache=yes")
+	assert.Contains(t, args, "--demuxer-max-back-bytes=112MiB")
+	assert.Contains(t, args, "--demuxer-max-bytes=192MiB")
+	assert.NotContains(t, args, "--demuxer-max-bytes=256MiB")
+	opts.TorrentStream = false
+	assert.NotContains(t, buildArgs(opts, "/tmp/mpv.sock"), "--demuxer-max-back-bytes=112MiB")
+}

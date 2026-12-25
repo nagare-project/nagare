@@ -274,13 +274,20 @@ func (c *apiClient) DeleteTorrent(ctx context.Context, baseURL string, id int) e
 }
 
 func (c *apiClient) OpenStream(ctx context.Context, baseURL string, id, fileIdx int, rangeHeader string) (*http.Response, error) {
+	return c.openStream(ctx, http.MethodGet, baseURL, id, fileIdx, rangeHeader, "auxiliary")
+}
+
+func (c *apiClient) openStream(ctx context.Context, method, baseURL string, id, fileIdx int, rangeHeader, role string) (*http.Response, error) {
 	endpoint := fmt.Sprintf("%s/torrents/%d/stream/%d", strings.TrimSuffix(baseURL, "/"), id, fileIdx)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
+	}
+	if method == http.MethodGet {
+		req.Header.Set("X-Nagare-Stream-Role", role)
 	}
 	return c.streamClient.Do(req)
 }
@@ -313,4 +320,34 @@ func (e *apiStatusError) Error() string {
 		return fmt.Sprintf("rqbit HTTP %d: %s", e.StatusCode, e.Body)
 	}
 	return fmt.Sprintf("rqbit HTTP %d", e.StatusCode)
+}
+
+func (c *apiClient) haves(ctx context.Context, baseURL string, id int) ([]byte, int64, error) {
+	const maxBytes = 1 << 20
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/torrents/%d/haves", strings.TrimSuffix(baseURL, "/"), id), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	resp, err := c.controlClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("haves status %d", resp.StatusCode)
+	}
+	count, err := strconv.ParseInt(resp.Header.Get("X-Bitfield-Len"), 10, 64)
+	if err != nil || count <= 0 || count > maxBytes*8 {
+		return nil, 0, fmt.Errorf("invalid piece count")
+	}
+	size := (count + 7) / 8
+	data, err := io.ReadAll(io.LimitReader(resp.Body, size+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(len(data)) != size {
+		return nil, 0, fmt.Errorf("unexpected bitfield length %d for %d pieces", len(data), count)
+	}
+	return data, count, nil
 }

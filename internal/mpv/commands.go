@@ -183,6 +183,7 @@ func (p *Player) SetKeepOpen(on bool) error {
 
 // NextFile 是同一个窗口里接着播的下一个文件。
 type NextFile struct {
+	CacheWaitSeconds int
 	// Path 是交给 mpv 的路径或 URL（与 LaunchOptions.MediaPath 同义）。
 	Path string
 	// Title 是窗口标题与界面顶栏的 media-title；空串时只清掉上一集强制的 media-title（顶栏显示文件名），
@@ -250,6 +251,9 @@ func (p *Player) LoadNext(f NextFile) error {
 	}
 
 	after := []propReset{{"force-media-title", f.Title}}
+	if f.CacheWaitSeconds > 0 {
+		after = append(after, propReset{"cache-pause-wait", f.CacheWaitSeconds})
+	}
 	if f.Title != "" {
 		// 没给标题时窗口标题不复位：mpv 默认的窗口标题是一串属性展开式，与其照抄过来，
 		// 不如留着上一集的（调用方总会给标题，这里只是兜底）。media-title 清空即可显示文件名。

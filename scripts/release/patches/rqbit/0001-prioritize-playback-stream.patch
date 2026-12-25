@@ -1,0 +1,263 @@
+diff --git a/crates/librqbit/src/http_api/handlers/streaming.rs b/crates/librqbit/src/http_api/handlers/streaming.rs
+index eab3d0c..c1066e5 100644
+--- a/crates/librqbit/src/http_api/handlers/streaming.rs
++++ b/crates/librqbit/src/http_api/handlers/streaming.rs
+@@ -80,6 +80,18 @@ pub async fn h_torrent_stream_file(
+             Some((start, end))
+         });
+ 
++    const CONTAINER_PROBE_BYTES: u64 = 2 * 1024 * 1024;
++    let primary = match headers
++        .get("x-nagare-stream-role")
++        .map(HeaderValue::as_bytes)
++    {
++        Some(b"playback") => Some(range.is_none_or(|(start, end)| {
++            end.is_none() && stream.len().saturating_sub(start) > CONTAINER_PROBE_BYTES
++        })),
++        Some(b"auxiliary") => Some(false),
++        _ => None,
++    };
++
+     let stream: Box<dyn AsyncRead + Send + Unpin> = if let Some((start, end)) = range {
+         status = StatusCode::PARTIAL_CONTENT;
+ 
+@@ -89,6 +101,9 @@ pub async fn h_torrent_stream_file(
+         }
+ 
+         let end = end.unwrap_or(stream.len());
++        if let Some(primary) = primary {
++            stream.set_http_playback_priority(primary, end);
++        }
+ 
+         stream
+             .seek(SeekFrom::Start(start))
+@@ -113,6 +128,9 @@ pub async fn h_torrent_stream_file(
+         );
+         Box::new(stream.take(to_take))
+     } else {
++        if let Some(primary) = primary {
++            stream.set_http_playback_priority(primary, stream.len());
++        }
+         output_headers.insert(
+             http::header::CONTENT_LENGTH,
+             HeaderValue::from_maybe_shared(Bytes::from(stream.len().to_string())).unwrap(),
+diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
+index 804ef26..c0142e1 100644
+--- a/crates/librqbit/src/torrent_state/live/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/mod.rs
+@@ -217,6 +217,10 @@ pub struct TorrentStateLive {
+ }
+ 
+ impl TorrentStateLive {
++    pub(super) fn notify_stream_read(&self) {
++        self.new_pieces_notify.notify_waiters();
++    }
++
+     fn max_request_window(&self) -> usize {
+         self.shared
+             .options
+diff --git a/crates/librqbit/src/torrent_state/streaming.rs b/crates/librqbit/src/torrent_state/streaming.rs
+index 5326170..1a21de6 100644
+--- a/crates/librqbit/src/torrent_state/streaming.rs
++++ b/crates/librqbit/src/torrent_state/streaming.rs
+@@ -25,14 +25,24 @@ use super::{ManagedTorrentHandle, TorrentMetadata};
+ 
+ type StreamId = usize;
+ 
+-// 32 mb lookahead by default.
+ const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
++const PLAYBACK_LOOKAHEAD: u64 = 8 * 1024 * 1024;
++const AUXILIARY_LOOKAHEAD: u64 = 2 * 1024 * 1024;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum StreamPriority {
++    Default,
++    Playback,
++    Auxiliary,
++}
+ 
+ struct StreamState {
+     file_id: usize,
+-    file_len: u64,
+     file_abs_offset: u64,
+     position: u64,
++    end: u64,
++    priority: StreamPriority,
++    active: bool,
+     waker: Option<Waker>,
+ }
+ 
+@@ -41,13 +51,24 @@ impl StreamState {
+         lengths.compute_current_piece(self.position, self.file_abs_offset)
+     }
+ 
+-    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+-        let start = self.file_abs_offset + self.position;
+-        let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
+-        let dpl = lengths.default_piece_length();
+-        let start_id = (start / dpl as u64).try_into().unwrap();
+-        let end_id = end.div_ceil(dpl as u64).try_into().unwrap();
+-        (start_id..end_id).filter_map(|i| lengths.validate_piece_index(i))
++    fn queue<'a>(
++        &self,
++        lengths: &'a Lengths,
++        lookahead: u64,
++    ) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
++        let end = self.position.saturating_add(lookahead).min(self.end);
++        let piece_len = lengths.default_piece_length() as u64;
++        let first = (self.file_abs_offset + self.position) / piece_len;
++        let past_last = if end <= self.position {
++            first
++        } else {
++            (self.file_abs_offset + end).div_ceil(piece_len)
++        };
++        (first..past_last).filter_map(|i| {
++            i.try_into()
++                .ok()
++                .and_then(|i| lengths.validate_piece_index(i))
++        })
+     }
+ }
+ 
+@@ -69,7 +90,7 @@ impl TorrentStreams {
+         }
+     }
+ 
+-    // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
++    // Serve the playback gap, other immediate reads, then playback lookahead.
+     pub(crate) fn iter_next_pieces<'a>(
+         &'a self,
+         lengths: &'a Lengths,
+@@ -92,13 +113,45 @@ impl TorrentStreams {
+             }
+         }
+ 
+-        let mut all: Vec<_> = self.streams.iter().map(|s| s.queue(lengths)).collect();
++        let primary = self
++            .streams
++            .iter()
++            .filter(|s| s.active && s.priority == StreamPriority::Playback && s.position < s.end)
++            .map(|s| *s.key())
++            .max();
++        let mut primary_queue = None;
++        let mut immediate = Vec::new();
++        let mut others = Vec::new();
++        for stream in self.streams.iter().filter(|s| s.active) {
++            if primary == Some(*stream.key()) {
++                primary_queue = Some(stream.queue(lengths, PLAYBACK_LOOKAHEAD));
++                continue;
++            }
++            let lookahead = match stream.priority {
++                StreamPriority::Default => PER_STREAM_BUF_DEFAULT,
++                StreamPriority::Auxiliary if primary.is_none() => AUXILIARY_LOOKAHEAD,
++                // Index and seek probes need their current piece even during playback.
++                _ => {
++                    immediate.push(stream.queue(lengths, 1));
++                    continue;
++                }
++            };
++            others.push(stream.queue(lengths, lookahead));
++        }
+ 
+-        // Shuffle to decrease determinism and make queueing fairer.
+         use rand::seq::SliceRandom;
+-        all.shuffle(&mut rand::rng());
+-
+-        Interleave { all: all.into() }
++        let mut playback = primary_queue.into_iter().flatten();
++        let first_piece = playback.next();
++        immediate.shuffle(&mut rand::rng());
++        others.shuffle(&mut rand::rng());
++
++        first_piece
++            .into_iter()
++            .chain(Interleave {
++                all: immediate.into(),
++            })
++            .chain(playback)
++            .chain(Interleave { all: others.into() })
+     }
+ 
+     pub(crate) fn wake_streams_on_piece_completed(
+@@ -137,6 +190,7 @@ pub struct FileStream {
+     stream_id: usize,
+     file_id: usize,
+     position: u64,
++    read_started: bool,
+ 
+     // file params
+     file_len: u64,
+@@ -170,8 +224,7 @@ impl AsyncRead for FileStream {
+         cx: &mut std::task::Context<'_>,
+         tbuf: &mut tokio::io::ReadBuf<'_>,
+     ) -> Poll<std::io::Result<()>> {
+-        // if the file is over, return 0
+-        if self.position == self.file_len {
++        if self.position == self.file_len || tbuf.remaining() == 0 {
+             debug!(
+                 stream_id = self.stream_id,
+                 file_id = self.file_id,
+@@ -180,6 +233,25 @@ impl AsyncRead for FileStream {
+             return Poll::Ready(Ok(()));
+         }
+ 
++        if !self.read_started {
++            self.read_started = true;
++            let wake_requesters =
++                self.streams
++                    .streams
++                    .get_mut(&self.stream_id)
++                    .is_some_and(|mut s| {
++                        s.active = true;
++                        s.priority != StreamPriority::Default
++                    });
++            if wake_requesters {
++                self.torrent.with_state(|state| {
++                    if let crate::ManagedTorrentState::Live(live) = state {
++                        live.notify_stream_read();
++                    }
++                });
++            }
++        }
++
+         let current = poll_try_io!(
+             self.metadata
+                 .lengths()
+@@ -354,6 +426,7 @@ impl ManagedTorrent {
+             streams: streams.clone(),
+             file_id,
+             position: 0,
++            read_started: false,
+ 
+             file_len: fd_len,
+             file_torrent_abs_offset: fd_offset,
+@@ -368,7 +441,9 @@ impl ManagedTorrent {
+                 file_id,
+                 position: 0,
+                 waker: None,
+-                file_len: fd_len,
++                active: false,
++                priority: StreamPriority::Default,
++                end: fd_len,
+                 file_abs_offset: fd_offset,
+             },
+         );
+@@ -398,6 +473,18 @@ impl FileStream {
+             .position = new_pos;
+     }
+ 
++    #[cfg(feature = "http-api")]
++    pub(crate) fn set_http_playback_priority(&mut self, primary: bool, end: u64) {
++        if let Some(mut stream) = self.streams.streams.get_mut(&self.stream_id) {
++            stream.priority = if primary {
++                StreamPriority::Playback
++            } else {
++                StreamPriority::Auxiliary
++            };
++            stream.end = end;
++        }
++    }
++
+     pub fn len(&self) -> u64 {
+         self.file_len
+     }

@@ -1108,6 +1108,7 @@ export type TorrentPlayRequest = ({ magnet: string; torrentUrl?: never } | { mag
    * 缺席时后端从 `title` 派生（合集标题除外：「[01-28]」会被读成第 1 集）。
    */
   episodeHint?: number
+  seasonHint?: number
   /** 同一集在跨季连续编号下的编号（第二季第 3 集在合集里叫 15）；只与 episodeHint 一起用 */
   altEpisodeHint?: number
   /** 用户在选集弹窗里选定的文件序号（第二次请求才带） */

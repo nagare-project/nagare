@@ -64,7 +64,7 @@ func (s *session) refresh() {
 	var buffered, progress float64
 	var open bool
 	if file != nil {
-		buffered, open = gateProgress(tor, file)
+		buffered, open = gateProgress(tor, file, s.engine.focused)
 		progress = fileProgress(file)
 	}
 
@@ -95,7 +95,7 @@ func (s *session) refreshGate() {
 	if tor == nil || file == nil {
 		return
 	}
-	buffered, open := gateProgress(tor, file)
+	buffered, open := gateProgress(tor, file, s.engine.focused)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.file == file {
@@ -141,8 +141,8 @@ const pendingGateCap = 0.99
 //     16MB 分片的合集要下满第一片进度条才会动一下，等待的几十秒里一直显示 0%，
 //     看起来和卡死一样。anacrolix 只公开每片缺多少字节、不公开缺的是哪几块，
 //     所以按比例摊到门槛内的那一段上 —— 这是估计，只用于显示。
-func gateProgress(tor *torrent.Torrent, file *torrent.File) (fraction float64, open bool) {
-	target := min(bufferStartBytes, file.Length())
+func gateProgress(tor *torrent.Torrent, file *torrent.File, focused bool) (fraction float64, open bool) {
+	target := min(gateSize(focused), file.Length())
 	info := tor.Info()
 	if target <= 0 {
 		return 1, true
@@ -157,6 +157,13 @@ func gateProgress(tor *torrent.Torrent, file *torrent.File) (fraction float64, o
 	var whole, partial int64
 	for idx := int(begin / pieceLen); idx <= int((end-1)/pieceLen) && idx < total; idx++ {
 		lo, hi := max(int64(idx)*pieceLen, begin), min(int64(idx+1)*pieceLen, end)
+		if focused {
+			if !tor.PieceState(idx).Complete {
+				break
+			}
+			whole += hi - lo
+			continue
+		}
 		missing := tor.PieceBytesMissing(idx)
 		if missing == 0 {
 			whole += hi - lo

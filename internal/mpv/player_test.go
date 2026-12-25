@@ -15,12 +15,14 @@ func TestAttach_ObservesProperties(t *testing.T) {
 	f := newFakeMPV(t)
 	p := attachTestPlayer(t, f, "/fake/a.mkv")
 
-	// attach 返回即代表四条 observe_property 已应答完毕，记录是确定的
+	// attach 返回即代表全部 observe_property 已应答完毕，记录是确定的
 	require.Equal(t, [][]any{
 		{"observe_property", float64(1), "time-pos"},
 		{"observe_property", float64(2), "pause"},
 		{"observe_property", float64(3), "duration"},
 		{"observe_property", float64(4), "eof-reached"},
+		{"observe_property", float64(5), "demuxer-cache-duration"},
+		{"observe_property", float64(6), "paused-for-cache"},
 	}, f.commands())
 
 	require.Equal(t, "/fake/a.mkv", p.State().Path)

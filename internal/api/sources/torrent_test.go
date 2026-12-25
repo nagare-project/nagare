@@ -149,10 +149,11 @@ func TestTorrentPlayCarriesCatalogIdentity(t *testing.T) {
 	env.player.playRes = player.PlayResult{FileID: "t:abc/2", Title: "葬送的芙莉莲 第3集", PlaybackID: "0123abcd"}
 
 	rec := env.do(t, http.MethodPost, "/api/torrent/play",
-		`{"magnet":"magnet:?xt=urn:btih:abc","title":"[G] 合集 [01-28]","episodeHint":3,"altEpisodeHint":15,"suggestedFileIndex":4,"anilistId":154587,"titles":["葬送的芙莉莲"," Frieren ","","FRIEREN"]}`)
+		`{"magnet":"magnet:?xt=urn:btih:abc","title":"[G] 合集 [01-28]","episodeHint":3,"seasonHint":2,"altEpisodeHint":15,"suggestedFileIndex":4,"anilistId":154587,"titles":["葬送的芙莉莲"," Frieren ","","FRIEREN"]}`)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	assert.Equal(t, 3, env.torrent.lastReq.EpisodeHint)
+	assert.Equal(t, 2, env.torrent.lastReq.SeasonHint)
 	assert.Equal(t, 15, env.torrent.lastReq.AltEpisodeHint)
 	require.NotNil(t, env.torrent.lastReq.SuggestedFileIndex)
 	assert.Equal(t, 4, *env.torrent.lastReq.SuggestedFileIndex, "插件指明的文件只是建议，与用户手选分开传")
@@ -202,6 +203,8 @@ func TestTorrentPlayRejectsInvalidIdentityAndEpisode(t *testing.T) {
 		`{"magnet":"magnet:?xt=urn:btih:abc","anilistId":1,"titles":["a","b","c","d","e"]}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","anilistId":1,"titles":["` + long + `"]}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","episodeHint":-2}`,
+		`{"magnet":"magnet:?xt=urn:btih:abc","episodeHint":3,"seasonHint":100}`,
+		`{"magnet":"magnet:?xt=urn:btih:abc","seasonHint":2}`,
 		`{"magnet":"magnet:?xt=urn:btih:abc","episodeHint":3,"altEpisodeHint":100000}`,
 	} {
 		env := newEnv(t)

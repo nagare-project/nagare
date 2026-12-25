@@ -161,3 +161,17 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 	}
 	return sum, nil
 }
+
+func (s *Source) TracePlayback(advancing bool) {
+	if observer, ok := s.backend.(interface{ TraceFilePlayback(int, bool) }); ok {
+		observer.TraceFilePlayback(s.index, advancing)
+	}
+}
+
+// CacheWaitSeconds 返回流后端建议的起播和断流恢复缓存时长。零值沿用播放器默认设置。
+func (s *Source) CacheWaitSeconds() int {
+	if backend, ok := s.backend.(interface{ FileCacheWaitSeconds(int) int }); ok {
+		return backend.FileCacheWaitSeconds(s.index)
+	}
+	return 0
+}

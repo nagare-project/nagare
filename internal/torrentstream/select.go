@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/library"
@@ -80,12 +81,56 @@ func SelectFile(entries []FileEntry, req PrepareRequest) (Selection, error) {
 			"这条资源的文件数异常，可能不是正常的影视发布", "换一条资源试试")
 	}
 	cands, videoCount := buildCandidates(entries)
+	if req.SeasonHint > 0 && req.FileIndex < 0 && len(cands) > 0 {
+		// 全集的插件下标可能指向另一季，必须由季号和集号唯一确定。
+		req.SuggestedFileIndex = nil
+		scoped := seasonCandidates(cands, req.SeasonHint)
+		if len(scoped) > 0 {
+			sel, err := chooseFile(scoped, videoCount, req)
+			if err != nil {
+				return selection{}, err
+			}
+			if !sel.Need {
+				sel.cands = scoped
+				return sel, nil
+			}
+		}
+		return selection{Need: true, Files: toChoices(cands)}, nil
+	}
 	sel, err := chooseFile(cands, videoCount, req)
 	if err != nil {
 		return Selection{}, err
 	}
 	sel.cands = cands
 	return sel, nil
+}
+
+// 单季包可以只标集号。存在其他季时，目录和文件名必须能明确归属到目标季。
+func seasonCandidates(cands []candidate, season int) []candidate {
+	var marked []candidate
+	foreign := false
+	for _, c := range cands {
+		match := false
+		for _, part := range strings.FieldsFunc(c.Item.RelativePath, func(r rune) bool { return r == '/' || r == '\\' }) {
+			n := library.ParseSeason(part)
+			if n == nil {
+				continue
+			}
+			if *n != season {
+				foreign = true
+				match = false
+				break
+			}
+			match = true
+		}
+		if match {
+			marked = append(marked, c)
+		}
+	}
+	if !foreign {
+		return cands
+	}
+	return marked
 }
 
 // selectFile 按「过滤 → 手选 → 插件指明 → 唯一 → 集号命中 → 交给用户」决定播哪个文件。

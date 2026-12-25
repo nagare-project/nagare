@@ -6,7 +6,7 @@ import {
   fetchSourcePlugin,
   fetchPlayerStatus,
   playSourceCandidate,
-  streamSourceCandidates,
+  streamPluginMagnets, streamSourceCandidates,
 } from '../../lib/endpoints'
 import type { SourceCandidate, SourcePluginView } from '../../lib/endpoints'
 import type { TorrentPlayState } from '../../hooks/useTorrentPlay'
@@ -16,11 +16,11 @@ import { SourcePlaybackProvider } from './SourcePlaybackContext'
 // 磁力播放会话的替身：测试改 shared.torrent 再 rerender，就是状态条那份会话往前走了一步
 const shared = vi.hoisted(() => ({ play: vi.fn(), torrent: { state: { phase: 'idle' } as TorrentPlayState, zeroPeerSeconds: 0 } }))
 vi.mock('../torrent/TorrentPlayContext', () => ({
-  useTorrentPlayback: () => ({ state: shared.torrent.state, status: null, zeroPeerSeconds: shared.torrent.zeroPeerSeconds, busy: false, play: shared.play, selectFile: vi.fn(), retry: vi.fn(), cancel: vi.fn() }),
+  useTorrentPlayback: () => ({ state: shared.torrent.state, status: null, zeroPeerSeconds: shared.torrent.zeroPeerSeconds, busy: false, play: shared.play, selectFile: vi.fn(), retry: vi.fn(), cancel: vi.fn(async () => {}) }),
 }))
 vi.mock('../../lib/endpoints', async original => ({
   ...await original<typeof import('../../lib/endpoints')>(),
-  fetchPlayerStatus: vi.fn(), fetchSourcePlugin: vi.fn(), playSourceCandidate: vi.fn(), streamSourceCandidates: vi.fn(),
+  fetchPlayerStatus: vi.fn(), fetchSourcePlugin: vi.fn(), playSourceCandidate: vi.fn(), streamPluginMagnets: vi.fn(), streamSourceCandidates: vi.fn(),
 }))
 
 const media = {
@@ -231,7 +231,7 @@ describe('目录作品的本地插件找源', () => {
     await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="从本地插件查找第 2 集"]')!.click())
     await act(async () => {})
     expect(shared.play).toHaveBeenCalledWith(
-      { magnet: expect.stringContaining('magnet:?xt=urn%3Abtih%3A0123456789abcdef'), title: '测试动画', episodeHint: 2, suggestedFileIndex: undefined, anilistId: 7, titles: ['测试动画', 'テスト'] },
+      { magnet: expect.stringContaining('magnet:?xt=urn%3Abtih%3A0123456789abcdef'), title: '测试动画', episodeHint: 2, seasonHint: 1, anilistId: 7, titles: ['测试动画', 'テスト'] },
       '测试动画',
     )
     expect(playSourceCandidate).not.toHaveBeenCalled()
@@ -299,7 +299,7 @@ describe('目录作品的本地插件找源', () => {
     await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="从本地插件查找第 2 集"]')!.click())
     await act(async () => {})
     expect(shared.play).toHaveBeenCalledWith(
-      { torrentUrl: 'https://tracker.invalid/release.torrent', title: '测试动画', episodeHint: 2, suggestedFileIndex: undefined, anilistId: 7, titles: ['测试动画', 'テスト'] },
+      { torrentUrl: 'https://tracker.invalid/release.torrent', title: '测试动画', episodeHint: 2, seasonHint: 1, anilistId: 7, titles: ['测试动画', 'テスト'] },
       '测试动画',
     )
     await unmount()
@@ -372,6 +372,88 @@ describe('BT 回退：mpv 打开前没人分享、起播失败就换下一条', 
     shared.torrent = { state, zeroPeerSeconds }
     await mounted.rerender(<SourcePlaybackProvider><MediaSourceButton media={media} /></SourcePlaybackProvider>)
   }
+
+  function batches() {
+    vi.mocked(fetchSourcePlugin).mockResolvedValue({
+      ...plugin, status: { ...plugin.status, manifest: { ...plugin.status.manifest!, capabilities: ['candidates', 'bt_releases'] } },
+      sources: [...plugin.sources, { ...plugin.sources[0]!, kind: 'bt', id: 'bt' }],
+    })
+    vi.mocked(streamPluginMagnets).mockImplementation(async (_, __, emit) => {
+      const batch = {
+        title: '[组] 测试动画 [01-03] BDRip', kind: 'batch', source: 'plugin:bt', seeders: 5,
+        size: '', fansub: null, date: null, fileIndex: 0, episodeRange: { low: 1, high: 3 },
+        magnet: 'magnet:?xt=urn:btih:' + 'a'.repeat(40), torrentUrl: 'https://tracker.invalid/show.torrent',
+      }
+      emit({ event: 'scope', scope: 'all' })
+      emit({ event: 'item', item: { ...batch, season: 2, seeders: 100, torrentUrl: 'https://tracker.invalid/s2' } })
+      emit({ event: 'item', item: { ...batch, title: '测试动画外传 BDRip', seeders: 99, torrentUrl: 'https://tracker.invalid/extra' } })
+      emit({ event: 'item', item: batch })
+      emit({ event: 'done' })
+    })
+  }
+
+  it('完结番按作品找合集，按用户选集播放，忽略整包的文件下标，失败后恢复常规找源', async () => {
+    batches()
+    const mounted = await start()
+    const magnet = 'https://tracker.invalid/show.torrent'
+    expect(shared.play).toHaveBeenCalledWith(expect.objectContaining({ torrentUrl: magnet, episodeHint: 2, seasonHint: 1 }), media.title)
+    expect(shared.play.mock.calls[0]![0].suggestedFileIndex).toBeUndefined()
+    expect(playSourceCandidate).not.toHaveBeenCalled()
+    await step(mounted, { phase: 'error', magnet, title: media.title, message: '超时' })
+    expect(playSourceCandidate).toHaveBeenCalledOnce()
+    await mounted.unmount()
+  })
+
+  it('合集超时后不再重试同一磁力', async () => {
+    batches()
+    onlyBT([bt('a', 'a'), bt('b', 'b')])
+    const mounted = await start()
+    await step(mounted, { phase: 'starting', magnet: 'https://tracker.invalid/show.torrent', title: media.title }, 15)
+    expect(started(1)).toContain('b'.repeat(40))
+    await mounted.unmount()
+  })
+
+  it('常规 BT 回退跳过其他季、其他集，也要按季核对种子文件', async () => {
+    onlyBT([
+      bt('a', 'a', { title: '测试动画 S02E02', seeders: 100 }),
+      bt('b', 'b', { episode: 3, seeders: 90 }),
+      bt('c', 'c', { title: '测试动画 S01E02', seeders: 3 }),
+    ])
+    const mounted = await start()
+    expect(started(0)).toContain('c'.repeat(40))
+    expect(shared.play.mock.calls[0]![0]).toMatchObject({ seasonHint: 1, episodeHint: 2 })
+    await mounted.unmount()
+  })
+
+  it('查合集时退出，迟到的结果不会拉起播放器', async () => {
+    batches()
+    let finish!: () => void
+    const pending = new Promise<void>(done => { finish = done })
+    vi.mocked(streamPluginMagnets).mockImplementationOnce(async (_, __, emit) => {
+      await pending
+      emit({ event: 'scope', scope: 'all' })
+      emit({ event: 'item', item: { title: '测试动画 BDRip', kind: 'batch', source: 'plugin:bt', seeders: 9,
+        size: '', fansub: null, date: null, magnet: 'magnet:?xt=urn:btih:' + 'a'.repeat(40) } })
+    })
+    const mounted = await start()
+    await mounted.unmount()
+    await act(async () => { finish() })
+    expect(shared.play).not.toHaveBeenCalled()
+    expect(streamSourceCandidates).not.toHaveBeenCalled()
+  })
+
+  it('零做种合集不抢在线播放', async () => {
+    batches()
+    vi.mocked(streamPluginMagnets).mockImplementationOnce(async (_, __, emit) => {
+      emit({ event: 'scope', scope: 'all' })
+      emit({ event: 'item', item: { title: '测试动画 BDRip', kind: 'batch', source: 'plugin:bt', seeders: 0,
+        size: '', fansub: null, date: null, magnet: 'magnet:?xt=urn:btih:' + 'a'.repeat(40) } })
+    })
+    const mounted = await start()
+    expect(shared.play).not.toHaveBeenCalled()
+    expect(playSourceCandidate).toHaveBeenCalledOnce()
+    await mounted.unmount()
+  })
 
   it('15 秒连不上分享者就换下一条；不同来源报的同一个种子不重复试', async () => {
     onlyBT([bt('a', 'a', { seeders: 9 }), { ...bt('a-dup', 'a', { seeders: 8 }), sourceId: 'mikan' }, bt('b', 'b', { seeders: 1 })])

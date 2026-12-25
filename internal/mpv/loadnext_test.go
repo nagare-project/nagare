@@ -191,3 +191,12 @@ func TestFakeHookPushesEventsAfterReply(t *testing.T) {
 	waitEventKind(t, p, EventFileStarted)
 	waitEventKind(t, p, EventFileLoaded)
 }
+
+func TestLoadNextCacheWait(t *testing.T) {
+	f := newFakeMPV(t)
+	p := attachTestPlayer(t, f, "/a.mkv")
+	for _, wait := range []int{4, 16, 2} {
+		require.NoError(t, p.LoadNext(NextFile{Path: "http://127.0.0.1/t/hash/1", CacheWaitSeconds: wait}))
+		assert.Contains(t, f.commands(), []any{"set_property", "cache-pause-wait", float64(wait)})
+	}
+}

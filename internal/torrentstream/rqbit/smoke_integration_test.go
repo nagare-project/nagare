@@ -220,6 +220,14 @@ func TestSmokeRealRqbitLoopbackStreaming(t *testing.T) {
 	require.False(t, res.NeedSelection)
 	require.NotNil(t, res.Source)
 	prepareDur := time.Since(start)
+	live := b.currentSession()
+	live.mu.Lock()
+	base, taskID := live.baseURL, live.torrentID
+	live.mu.Unlock()
+	bits, count, err := b.api.haves(ctx, base, taskID)
+	require.NoError(t, err)
+	require.EqualValues(t, 73, count)
+	require.EqualValues(t, 255, bits[0])
 	require.Positive(t, announceHits.Load(), "rqbit must discover seeder via loopback tracker")
 
 	// Capture live sidecar PID before Stop/Close.

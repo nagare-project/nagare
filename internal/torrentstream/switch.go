@@ -112,6 +112,11 @@ func (s *Source) Discard() {
 
 // switchFile 在 from 所在的会话里换到 dir 方向的那一集。
 func (e *Engine) switchFile(ctx context.Context, from *Source, dir int) (*Source, error) {
+	if e.focused {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, prepareLimit, errPrepareLimit)
+		defer cancel()
+	}
 	e.prepMu.Lock()
 	defer e.prepMu.Unlock()
 
@@ -160,6 +165,9 @@ func (e *Engine) switchFile(ctx context.Context, from *Source, dir int) (*Source
 		return nil, switchFailure(ctx, sess, dir, err)
 	}
 	sess.openGate()
+	sess.mu.Lock()
+	sess.started = started
+	sess.mu.Unlock()
 	sess.logBuffered(tor, time.Since(started), usefulBytesRead(tor)-readBefore)
 	subPaths := sess.downloadSubtitles(ctx, tor, target.Index, target.Item)
 	sess.setPhase(PhaseReady)
@@ -186,7 +194,7 @@ func windowFile(live fileState, fromIndex int) (fileState, bool) {
 	}
 	// 文件这一级回到放行门槛之后的 Normal（同 session.openGate）；交出过 Source 的都放行过
 	prio := torrent.PiecePriorityNone
-	if r.pm != nil && r.pm.hasOpenedGate() {
+	if r.pm != nil && !r.pm.base.focused && r.pm.hasOpenedGate() {
 		prio = torrent.PiecePriorityNormal
 	}
 	return fileState{file: r.file, index: r.index, item: r.item, pm: r.pm, phase: live.phase, prio: prio}, true
@@ -361,6 +369,8 @@ func siblingOf(cands []candidate, infohash string, index, dir int) (candidate, b
 // switchFailure 把换集途中的失败翻成界面上的说法（屏幕提示与错误卡片直接用 UserMsg / Recovery）。
 func switchFailure(ctx context.Context, sess *session, dir int, cause error) error {
 	switch {
+	case errors.Is(context.Cause(ctx), errPrepareLimit):
+		return preparationError(ctx)
 	case ctx.Err() != nil:
 		return errs.Wrap(errs.CategoryTorrent, opSwitch, "切换"+switchWord(dir)+"已取消", "", cause)
 	case sess.ctx.Err() != nil || sess.isClosed():

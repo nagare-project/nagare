@@ -314,7 +314,10 @@ func (m *Manager) Play(ctx context.Context, src MediaSource, subPath string) (Pl
 	}
 	configDir, noConfig, volume := m.uiLaunchOptions()
 	firstSub, extraSubs := sidecarSubPaths(src, subPath)
+	cacheWait := torrentCacheWait(src)
 	pl, err := m.opts.Launch(ctx, mpv.LaunchOptions{
+		CacheWaitSeconds:       cacheWait,
+		TorrentStream:          cacheWait > 0,
 		MPVPath:                mpvPath,
 		MediaPath:              src.MPVPath(),
 		SubPath:                firstSub,
@@ -363,6 +366,18 @@ func (m *Manager) resumeAt(fileID string) float64 {
 		return p.PositionSec
 	}
 	return 0
+}
+
+// 返回零表示普通媒体，磁力流切集时也要显式恢复默认等待值。
+func torrentCacheWait(src MediaSource) int {
+	stream, ok := src.(interface{ CacheWaitSeconds() int })
+	if !ok {
+		return 0
+	}
+	if seconds := stream.CacheWaitSeconds(); seconds > 0 {
+		return seconds
+	}
+	return 2
 }
 
 // isNetworkStream 判断交给 mpv 的是不是一条 HTTP 流（磁力边下边播、在线候选），

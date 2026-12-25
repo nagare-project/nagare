@@ -103,6 +103,9 @@ func (m *Manager) newSession(pb *playback, src MediaSource, item library.Item, t
 // 弹幕轨编排要等两个条件都满足：mpv 已加载文件（能 sub-add）+ 后台弹幕已解析
 // 完（assPath 定型）。任一先到都不动手，避免对空 assPath 或未就绪的播放器操作。
 type episodeLoop struct {
+	startup         startupProgress
+	cacheTick       <-chan time.Time
+	cacheTimer      *time.Ticker
 	sess            *session
 	fileLoaded      bool
 	danmakuResolved bool
@@ -136,14 +139,27 @@ type episodeLoop struct {
 }
 
 func newEpisodeLoop(sess *session) *episodeLoop {
-	return &episodeLoop{
+	loop := &episodeLoop{
 		sess:         sess,
 		danmakuReady: sess.danmakuReady,
 		fallback:     time.NewTimer(trackArrangeFallback),
 	}
+	if observer, ok := sess.src.(cacheObserver); ok && observer.MonitorsCache() {
+		loop.cacheTimer = time.NewTicker(500 * time.Millisecond)
+		loop.cacheTick = loop.cacheTimer.C
+	}
+	return loop
+}
+
+type cacheObserver interface {
+	MonitorsCache() bool
+	ObserveCache(duration, cache float64, buffering bool)
 }
 
 func (l *episodeLoop) stop() {
+	if l.cacheTimer != nil {
+		l.cacheTimer.Stop()
+	}
 	l.fallback.Stop()
 	l.stopParkGrace()
 }
@@ -212,6 +228,13 @@ func (m *Manager) watchWindow(pb *playback) {
 
 	for {
 		select {
+		case <-w.loop.cacheTick:
+			if !w.loop.fenced && w.loop.fileLoaded {
+				state := pb.player.State()
+				if observer, ok := w.loop.sess.src.(cacheObserver); ok {
+					observer.ObserveCache(state.Duration, state.CacheSeconds, state.Buffering)
+				}
+			}
 		case ev := <-pb.player.Events():
 			m.handleEvent(w, ev)
 		case <-w.loop.danmakuReady:
@@ -266,6 +289,16 @@ func (m *Manager) handleEvent(w *windowLoop, ev mpv.Event) {
 		return
 	}
 	loop.note(ev, w.nav.keepOpen)
+	if observer, ok := loop.sess.src.(interface{ TracePlayback(bool) }); ok {
+		switch ev.Kind {
+		case mpv.EventFileLoaded:
+			observer.TracePlayback(false)
+		case mpv.EventTimePos:
+			if loop.startup.advanced(ev.TimePos) {
+				observer.TracePlayback(true)
+			}
+		}
+	}
 	switch ev.Kind {
 	case mpv.EventFileLoaded:
 		m.fileReady(w)
@@ -441,4 +474,26 @@ func waitTimeout(wg *sync.WaitGroup, d time.Duration) bool {
 	case <-time.After(d):
 		return false
 	}
+}
+
+type startupProgress struct {
+	last  float64
+	seen  bool
+	steps int
+}
+
+func (progress *startupProgress) advanced(position float64) bool {
+	const requiredSteps = 3
+	if progress.steps >= requiredSteps {
+		return false
+	}
+	delta := position - progress.last
+	if progress.seen && delta > 0 && delta <= 1 {
+		progress.steps++
+	} else if delta != 0 {
+		progress.steps = 0
+	}
+	progress.seen = true
+	progress.last = position
+	return progress.steps == requiredSteps
 }

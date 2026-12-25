@@ -43,7 +43,9 @@ type LaunchOptions struct {
 	RedactMediaDiagnostics bool
 	// NetworkStream 表示 MediaPath 是一条边下边播 / 在线的 HTTP 流，而不是本地文件：
 	// 给 mpv 加上流式播放的缓存参数（见 streamCacheOptions）。
-	NetworkStream bool
+	NetworkStream    bool
+	TorrentStream    bool // 磁力流保留更多已播过的内容供回拖
+	CacheWaitSeconds int  // 网络流起播与断流恢复所需的缓存秒数，零值沿用默认值
 	// Shaders 是按顺序加载的 GLSL 着色器（Anime4K，见 Anime4KShaders）。逐个用 --glsl-shaders-append 传：
 	// 整条列表要按系统用 : 或 ; 分隔，路径里带这两个字符就会被拆错。
 	Shaders []string
@@ -172,7 +174,19 @@ func NewLaunchSpec(opts LaunchOptions, endpoint string) LaunchSpec {
 		o = append(o, stringOption("volume", fmt.Sprintf("%d", *opts.Volume)))
 	}
 	if opts.NetworkStream {
-		o = append(o, streamCacheOptions...)
+		// 从前向预读预算中留出回拖空间，避免重新请求最近播放的分片。
+		if opts.TorrentStream {
+			o = append(o, stringOption("demuxer-seekable-cache", "yes"), stringOption("demuxer-max-back-bytes", "112MiB"))
+		}
+		for _, option := range streamCacheOptions {
+			if opts.TorrentStream && option.Name == "demuxer-max-bytes" {
+				option.Value = "192MiB"
+			}
+			if option.Name == "cache-pause-wait" && opts.CacheWaitSeconds > 0 {
+				option.Value = fmt.Sprint(opts.CacheWaitSeconds)
+			}
+			o = append(o, option)
+		}
 	}
 	if opts.Title != "" {
 		o = append(o, stringOption("title", opts.Title).perFile())

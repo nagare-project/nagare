@@ -122,6 +122,7 @@ func (c Config) needsNewClient(other Config) bool {
 
 // Options 是构造引擎的输入。
 type Options struct {
+	FocusedStartup bool
 	// CacheDir 是分片落盘目录，调用方给 <配置目录>/cache/torrent。
 	// 不用系统临时目录：那里可能被系统在播放中途清理掉。
 	CacheDir string
@@ -159,6 +160,7 @@ var _ Runtime = (*Engine)(nil)
 
 // Engine 是磁力播放引擎。方法可并发调用。
 type Engine struct {
+	focused    bool
 	cacheDir   string
 	version    string
 	streamBase func() string
@@ -177,7 +179,8 @@ type Engine struct {
 
 	// prepMu 串行化 Prepare 与 client 重建：一次只播一个种子，
 	// 两次准备没有并行的意义，重建期间也不能有人来开播。
-	prepMu sync.Mutex
+	prepMu    sync.Mutex
+	cleanupMu sync.Mutex
 
 	mu  sync.Mutex
 	cfg Config
@@ -232,6 +235,7 @@ func New(opts Options) (*Engine, error) {
 	}
 
 	engine := &Engine{
+		focused:       opts.FocusedStartup,
 		cacheDir:      cacheDir,
 		version:       normalizeClientVersion(opts.Version),
 		streamBase:    base,
@@ -457,6 +461,8 @@ func (e *Engine) SetConfig(c Config) (bool, error) {
 func (e *Engine) rebuildClient(next, prev Config) (bool, error) {
 	e.prepMu.Lock()
 	defer e.prepMu.Unlock()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
 
 	e.mu.Lock()
 	if e.closed {
@@ -577,6 +583,8 @@ func (e *Engine) Close() error {
 	// 监听端口与 DHT 会一直活到进程退出。
 	e.prepMu.Lock()
 	defer e.prepMu.Unlock()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
 
 	e.mu.Lock()
 	client := e.client
@@ -613,8 +621,15 @@ func (e *Engine) CacheBytes() int64 {
 
 // ClearCache 停掉当前会话并清空缓存目录。
 func (e *Engine) ClearCache() error {
-	e.Stop()
-	return e.purgeCache()
+	e.cleanupMu.Lock()
+	defer e.cleanupMu.Unlock()
+	e.mu.Lock()
+	closed := e.closed
+	e.mu.Unlock()
+	if closed {
+		return errEngineClosed()
+	}
+	return e.stopAndPurge(nil, true)
 }
 
 // purgeCache 删掉整个缓存目录再重建。一次只播一个种子，

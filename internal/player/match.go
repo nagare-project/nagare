@@ -160,7 +160,13 @@ func (m *Manager) fileHash(ctx context.Context, src MediaSource, item library.It
 	if hash := m.opts.Store.Hash(item.FileID); hash != "" {
 		return hash, true
 	}
-	hash, err := src.Hash16M(ctx)
+	var hash string
+	var err error
+	if observer, ok := src.(cacheObserver); ok && observer.MonitorsCache() {
+		hash, err = focusedFingerprint(ctx, src, 45*time.Second)
+	} else {
+		hash, err = src.Hash16M(ctx)
+	}
 	switch {
 	case errors.Is(err, ErrNoFingerprint):
 		// 在线媒体没有指纹：hash 留空，服务端只能靠文件名/关键词（见 MatchInput.FileHash）。
@@ -201,4 +207,14 @@ func (m *Manager) firstMatch(ctx context.Context, item library.Item, hash string
 		return r, 0, nil
 	}
 	return animego.MatchResult{}, stray, nil
+}
+
+func focusedFingerprint(ctx context.Context, src MediaSource, timeout time.Duration) (string, error) {
+	hashCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	hash, err := src.Hash16M(hashCtx)
+	if errors.Is(err, context.DeadlineExceeded) && hashCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		return "", ErrNoFingerprint
+	}
+	return hash, err
 }

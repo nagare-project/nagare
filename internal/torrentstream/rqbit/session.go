@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -31,11 +32,13 @@ const (
 	pendingGateCap      = 0.99
 	hash16MTimeout      = 45 * time.Second
 	deleteActionTimeout = 3 * time.Second
+	tailPrefetchMinSize = 12_000_000
 	tailPrefetchBytes   = 1 << 20
+	mkvTailBytes        = 64 << 10
 )
 
 var (
-	bufferStartBytes = 6 * 1000 * 1000
+	bufferStartBytes = 2 << 20
 	awaitingTTL      = 10 * time.Minute
 	bufferTimeout    = 50 * time.Second
 )
@@ -57,6 +60,8 @@ type fileSnapshot struct {
 type session struct {
 	backend *Backend
 	locator string
+	trace   playbackTrace
+	streams atomic.Uint64
 
 	// Cached inputs for awaiting selection reuse.
 	cleanMagnet  string
@@ -93,6 +98,7 @@ type session struct {
 	upRate   int64
 	buffered float64
 	progress float64
+	sample   transferSample
 }
 
 var _ torrentstream.SourceBackend = (*session)(nil)
@@ -103,15 +109,20 @@ func (s *session) MPVPath(infohash string, index int) string {
 }
 
 func (s *session) Probe(_ context.Context, infohash string, index int) error {
-	if _, _, _, _, _, ok := s.target(infohash, index); !ok {
+	if _, _, _, _, _, _, ok := s.target(infohash, index); !ok {
 		return errs.New(errs.CategoryTorrent, "torrentstream.probe",
 			"这条磁力的播放会话已经结束", "重新点一次播放")
 	}
 	return nil
 }
 
-func (s *session) Hash16M(ctx context.Context, infohash string, index int) (string, error) {
-	baseURL, tid, fileIdx, _, fileSize, ok := s.target(infohash, index)
+func (s *session) Hash16M(ctx context.Context, infohash string, index int) (digest string, resultErr error) {
+	started := time.Now()
+	s.trace.event("hash_start", "index=%d timeout_ms=%d", index, hash16MTimeout.Milliseconds())
+	defer func() {
+		s.trace.event("hash", "index=%d duration_ms=%d result=%s", index, time.Since(started).Milliseconds(), diagnosticResult(resultErr))
+	}()
+	baseURL, tid, fileIdx, _, fileSize, _, ok := s.target(infohash, index)
 	if !ok {
 		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
 			"播放会话已结束，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配")
@@ -119,7 +130,6 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 	if fileSize <= 0 {
 		sum, err := library.Hash16MFrom(bytes.NewReader(nil))
 		if err != nil {
-			log.Printf("rqbit: Hash16M 失败（%s/%d）：%v", infohash, index, err)
 			return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 				"无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配", err)
 		}
@@ -141,17 +151,19 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 				return sum, nil
 			}
 			if hashErr != nil && hCtx.Err() == nil && !s.isClosed() {
-				log.Printf("rqbit: 预取 Hash16M 失败，尝试重新拉取头部（%s/%d）：%v", infohash, index, hashErr)
+				s.trace.event("hash_retry", "index=%d result=%s", index, diagnosticResult(hashErr))
 			}
 		case <-hCtx.Done():
-			log.Printf("rqbit: Hash16M 等待预取超时（%s/%d）：%v", infohash, index, hCtx.Err())
+			hp.mu.Lock()
+			read := hp.read
+			hp.mu.Unlock()
+			s.trace.event("hash_wait", "index=%d head_bytes=%d result=%s", index, read, diagnosticResult(hCtx.Err()))
 			return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 				"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", hCtx.Err())
 		}
 	}
 
 	if hCtx.Err() != nil {
-		log.Printf("rqbit: Hash16M 上下文已结束（%s/%d）：%v", infohash, index, hCtx.Err())
 		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", hCtx.Err())
 	}
@@ -161,7 +173,6 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 
 	resp, err := s.backend.api.OpenStream(hCtx, baseURL, tid, fileIdx, rangeHdr)
 	if err != nil {
-		log.Printf("rqbit: Hash16M 打开流失败（%s/%d）：%v", infohash, index, err)
 		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
 	}
@@ -169,15 +180,13 @@ func (s *session) Hash16M(ctx context.Context, infohash string, index int) (stri
 
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAPIErrorBodyBytes))
-		err := fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
-		log.Printf("rqbit: Hash16M 失败（%s/%d）：%v", infohash, index, err)
+		s.trace.event("hash_http", "index=%d status=%d", index, resp.StatusCode)
 		return "", errs.New(errs.CategoryTorrent, "torrentstream.hash",
 			"无法读取头部数据", "弹幕会退回按文件名匹配")
 	}
 
 	sum, err := hashExactPrefix(resp.Body, limit)
 	if err != nil {
-		log.Printf("rqbit: Hash16M 读取失败（%s/%d）：%v", infohash, index, err)
 		return "", errs.Wrap(errs.CategoryTorrent, "torrentstream.hash",
 			"头部数据迟迟没到，无法计算弹幕匹配哈希", "弹幕会退回按文件名匹配，播放不受影响", err)
 	}
@@ -204,19 +213,19 @@ func (s *session) newSource(subPaths ...string) *torrentstream.Source {
 	return torrentstream.NewSource(s, s.item, s.infohash, s.index, subPaths, nil)
 }
 
-func (s *session) target(infohash string, index int) (baseURL string, tid, fileIdx int, name string, size int64, ok bool) {
+func (s *session) target(infohash string, index int) (baseURL string, tid, fileIdx int, name string, size int64, current, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || !s.hasTorrent || s.infohash == "" || !strings.EqualFold(s.infohash, infohash) {
-		return "", 0, 0, "", 0, false
+		return "", 0, 0, "", 0, false, false
 	}
 	switch {
 	case s.index == index:
-		return s.baseURL, s.torrentID, s.index, s.item.FileName, s.fileSize, true
+		return s.baseURL, s.torrentID, s.index, s.item.FileName, s.fileSize, true, true
 	case s.retired != nil && s.retired.index == index:
-		return s.baseURL, s.torrentID, s.retired.index, s.retired.item.FileName, s.retired.size, true
+		return s.baseURL, s.torrentID, s.retired.index, s.retired.item.FileName, s.retired.size, false, true
 	default:
-		return "", 0, 0, "", 0, false
+		return "", 0, 0, "", 0, false, false
 	}
 }
 
@@ -380,6 +389,7 @@ func (s *session) activePrefetch(infohash string, index int) *headPrefetch {
 
 func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
 	s.mu.Lock()
+	tailLen := containerTailBytes(s.item.FileName, s.fileSize)
 	prev := s.prefetch
 	infohash := s.infohash
 	index := s.index
@@ -412,7 +422,11 @@ func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
 		gateCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
+	s.buffered = 0
+	s.downRate = 0
+	s.sample = transferSample{}
 	s.prefetch = hp
+	s.streams.Store(0)
 	s.mu.Unlock()
 
 	if prev != nil {
@@ -425,18 +439,11 @@ func (s *session) startHeadPrefetch() (*headPrefetch, int64) {
 		return hp, 0
 	}
 
-	go s.runHeadPrefetch(pCtx, hp, baseURL, tid, index, fileSize, gate)
+	go s.runHeadPrefetch(pCtx, hp, baseURL, tid, index, fileSize, gate, tailLen)
 	return hp, gate
 }
 
-func (s *session) runTailPrefetch(ctx context.Context, baseURL string, tid, fileIdx int, fileSize int64) {
-	tailLen := int64(tailPrefetchBytes)
-	if fileSize <= tailLen*2 {
-		tailLen = fileSize / 4
-	}
-	if tailLen <= 0 || fileSize <= tailLen {
-		return
-	}
+func (s *session) runTailPrefetch(ctx context.Context, baseURL string, tid, fileIdx int, fileSize, tailLen int64) {
 	rangeHdr := fmt.Sprintf("bytes=%d-%d", fileSize-tailLen, fileSize-1)
 	resp, err := s.backend.api.OpenStream(ctx, baseURL, tid, fileIdx, rangeHdr)
 	if err != nil {
@@ -446,16 +453,18 @@ func (s *session) runTailPrefetch(ctx context.Context, baseURL string, tid, file
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, tailLen))
 }
 
-func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL string, tid, fileIdx int, fileSize, gate int64) {
+func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL string, tid, fileIdx int, fileSize, gate, tailLen int64) {
 	limit := min(int64(library.Hash16MBytes), fileSize)
 	rangeHdr := fmt.Sprintf("bytes=0-%d", limit-1)
 
 	resp, err := s.backend.api.OpenStream(ctx, baseURL, tid, fileIdx, rangeHdr)
 	if err != nil {
+		s.trace.event("head_headers", "index=%d result=%s", fileIdx, diagnosticResult(err))
 		hp.finish("", err)
 		return
 	}
 	defer resp.Body.Close()
+	s.trace.event("head_headers", "index=%d status=%d target_bytes=%d", fileIdx, resp.StatusCode, limit)
 
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAPIErrorBodyBytes))
@@ -473,6 +482,13 @@ func (s *session) runHeadPrefetch(ctx context.Context, hp *headPrefetch, baseURL
 		}
 		n, readErr := resp.Body.Read(buf[:toRead])
 		if n > 0 {
+			if total == 0 {
+				s.trace.event("head_first_byte", "index=%d", fileIdx)
+				// 首块可读后才预热尾部索引。和头部共用文件级取消信号，不影响连续缓冲门槛。
+				if tailLen > 0 {
+					go s.runTailPrefetch(ctx, baseURL, tid, fileIdx, fileSize, tailLen)
+				}
+			}
 			_, _ = h.Write(buf[:n])
 			total += int64(n)
 			hp.mu.Lock()
@@ -523,7 +539,6 @@ func (s *session) refresh(ctx context.Context) error {
 	tid := s.torrentID
 	idx := s.index
 	fileSize := s.fileSize
-	pieceLen := s.pieceLength
 	phase := s.phase
 	hp := s.prefetch
 	s.mu.Unlock()
@@ -568,12 +583,20 @@ func (s *session) refresh(ctx context.Context) error {
 
 	var peers, seeders int
 	var downRate, upRate, fetchedBytes int64
+	var sample transferSample
 	if stats.Live != nil {
 		peers = int(stats.Live.Snapshot.PeerStats.Live)
 		seeders = int(stats.Live.Snapshot.PeerStats.LiveSeeders)
 		downRate = int64(stats.Live.DownloadSpeed.Mbps * 1024 * 1024)
 		upRate = int64(stats.Live.UploadSpeed.Mbps * 1024 * 1024)
 		fetchedBytes = int64(stats.Live.Snapshot.FetchedBytes)
+		sample = transferSample{
+			at:         time.Now(),
+			fetched:    fetchedBytes,
+			checked:    stats.Live.Snapshot.DownloadedAndCheckedBytes,
+			connecting: stats.Live.Snapshot.PeerStats.Connecting,
+			queued:     stats.Live.Snapshot.PeerStats.Queued,
+		}
 	}
 
 	prefetchRatio := 0.0
@@ -582,13 +605,6 @@ func (s *session) refresh(ctx context.Context) error {
 	if phase == torrentstream.PhaseBuffering && hp != nil {
 		prefetchRatio = hp.bufferedRatio(gate)
 		prefetchGateDone = hp.isGateDone()
-		if !prefetchGateDone && fetchedBytes > 0 && gate > 0 {
-			// Large MKV/MP4 pieces keep verified sequential read at 0 until piece 0's SHA-1
-			// finishes; scale against max(gate, pieceLength) so progress doesn't pin at 95% early.
-			estTarget := max(gate, pieceLen)
-			estRatio := min(float64(fetchedBytes)/float64(estTarget), 0.95)
-			prefetchRatio = max(prefetchRatio, estRatio)
-		}
 		hasPrefetchRatio = true
 	}
 
@@ -605,16 +621,17 @@ func (s *session) refresh(ctx context.Context) error {
 		return nil
 	}
 	s.peers, s.seeders = peers, seeders
+	s.sample = sample
 	s.downRate, s.upRate = downRate, upRate
-	if s.phase == torrentstream.PhaseBuffering && s.prefetch != nil {
+	if s.phase == torrentstream.PhaseBuffering {
 		if hasPrefetchRatio && s.prefetch == hp {
 			if prefetchGateDone {
 				s.buffered = 1
 			} else {
 				s.buffered = max(s.buffered, min(prefetchRatio, pendingGateCap))
 			}
-		} else {
-			s.buffered = min(s.buffered, pendingGateCap)
+		} else if s.prefetch == nil {
+			s.buffered = 0
 		}
 	} else {
 		s.buffered = buffered
@@ -626,7 +643,7 @@ func (s *session) refresh(ctx context.Context) error {
 	return nil
 }
 
-func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
+func (s *session) waitBuffered(parentCtx, waitCtx context.Context) (resultErr error) {
 	timeout := time.NewTimer(bufferTimeout)
 	defer timeout.Stop()
 	tick := time.NewTicker(statusPollInterval)
@@ -636,6 +653,23 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 	if hp == nil {
 		return errSessionStopped()
 	}
+	deadline, hasDeadline := waitCtx.Deadline()
+	remaining := bufferTimeout
+	if hasDeadline {
+		remaining = min(remaining, time.Until(deadline))
+	}
+	s.trace.event("buffer_start", "index=%d gate_bytes=%d remaining_ms=%d", hp.index, gate, remaining.Milliseconds())
+	defer func() {
+		reason := diagnosticResult(resultErr)
+		if resultErr != nil && waitCtx.Err() != nil {
+			reason = diagnosticResult(waitCtx.Err())
+		}
+		s.logBuffer(hp, gate, reason)
+	}()
+	sampleCtx, stopSampling := context.WithCancel(hp.ctx)
+	defer stopSampling()
+	go s.watchHead(sampleCtx, hp)
+	var nextSample time.Time
 
 	abortPrefetch := func() {
 		s.mu.Lock()
@@ -647,13 +681,21 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 	}
 
 	updateStats := func() (string, error) {
-		if err := s.refresh(waitCtx); err != nil {
+		refreshErr := s.refresh(waitCtx)
+		if refreshErr != nil {
 			ratio := hp.bufferedRatio(gate)
 			s.mu.Lock()
 			if !s.closed && s.prefetch == hp {
 				s.buffered = max(s.buffered, ratio)
 			}
 			s.mu.Unlock()
+		}
+		if time.Now().After(nextSample) {
+			nextSample = time.Now().Add(diagnosticInterval)
+			if refreshErr != nil {
+				s.trace.event("stats", "result=%s", diagnosticResult(refreshErr))
+			}
+			s.logBuffer(hp, gate, "sample")
 		}
 		s.mu.Lock()
 		errMsg := s.writeErr
@@ -675,7 +717,8 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 			hp.mu.Lock()
 			gateErr := hp.gateErr
 			hp.mu.Unlock()
-			if gateErr != nil {
+			prefetchStopped := hp.ctx.Err() != nil
+			if gateErr != nil || parentCtx.Err() != nil || waitCtx.Err() != nil || prefetchStopped {
 				abortPrefetch()
 				if parentCtx.Err() != nil {
 					return errRequestCanceled(parentCtx.Err())
@@ -684,38 +727,20 @@ func (s *session) waitBuffered(parentCtx, waitCtx context.Context) error {
 					return errs.New(errs.CategoryTorrent, "torrentstream.buffer",
 						"缓冲超时，分享者太少", "稍后重试，或换一条分享者更多的资源")
 				}
-				if s.ctx.Err() != nil || s.isClosed() {
+				if prefetchStopped || s.isClosed() {
 					return errSessionStopped()
 				}
 				return errs.Wrap(errs.CategoryTorrent, "torrentstream.buffer",
 					"起播缓冲读取失败", "换一条资源或稍后重试", gateErr)
 			}
-			var (
-				tailBase string
-				tailTID  int
-				tailIdx  int
-				tailSize int64
-				tailExt  string
-				tailCtx  context.Context
-			)
 			s.mu.Lock()
-			if !s.closed {
-				s.buffered = 1
-				tailBase = s.baseURL
-				tailTID = s.torrentID
-				tailIdx = s.index
-				tailSize = s.fileSize
-				tailExt = strings.ToLower(filepath.Ext(s.item.FileName))
-				if s.prefetch == hp && hp.ctx != nil {
-					tailCtx = hp.ctx
-				}
+			if s.closed || s.prefetch != hp {
+				s.mu.Unlock()
+				abortPrefetch()
+				return errSessionStopped()
 			}
+			s.buffered = 1
 			s.mu.Unlock()
-			// Warm MP4/MOV trailing moov atom ONLY after Piece 0 is verified, so we never
-			// compete with initial sequential playback on 1-seeder torrents.
-			if tailCtx != nil && tailBase != "" && tailSize > int64(bufferStartBytes)*2 && isTailPrefetchContainer(tailExt) {
-				go s.runTailPrefetch(tailCtx, tailBase, tailTID, tailIdx, tailSize)
-			}
 			return nil
 
 		case <-tick.C:
@@ -990,6 +1015,8 @@ func (s *session) restore(before fileSnapshot) {
 	s.index = before.index
 	s.item = before.item
 	s.fileSize = before.size
+	s.downRate = 0
+	s.sample = transferSample{}
 	s.retired = before.retired
 	s.mu.Unlock()
 
@@ -1020,12 +1047,17 @@ func errSwitchStopped(dir int, cause error) error {
 		"种子已经停了，没法切到"+switchWord(dir), "回到网页上重新播放这一集", cause)
 }
 
-func isTailPrefetchContainer(ext string) bool {
-	switch ext {
+func containerTailBytes(name string, size int64) int64 {
+	if size <= tailPrefetchMinSize {
+		return 0
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
 	case ".mp4", ".m4v", ".mov":
-		return true
+		return tailPrefetchBytes
+	case ".mkv":
+		return mkvTailBytes
 	default:
-		return false
+		return 0
 	}
 }
 
@@ -1034,4 +1066,31 @@ func switchWord(dir int) string {
 		return "上一集"
 	}
 	return "下一集"
+}
+
+const (
+	slowStreamRate            = 1 << 20
+	maxSlowStreamCacheSeconds = 8
+	shortCacheSeconds         = 4
+	episodeEstimateSeconds    = 24 * 60
+	extraCacheFillBudget      = 15 // Seconds at 80% of the reported rate.
+	usableDownloadFraction    = 0.8
+)
+
+// FileCacheWaitSeconds 用准备阶段的下载速率选择 mpv 的连续缓存时长。
+// 返回的是媒体时长。填充时间预算只用于估算目标，实际等待由 mpv 控制。
+func (s *session) FileCacheWaitSeconds(index int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.hasTorrent || s.index != index || s.progress >= 1 || s.downRate <= 0 || s.downRate >= slowStreamRate {
+		return 0
+	}
+	if s.fileSize <= 0 {
+		return maxSlowStreamCacheSeconds
+	}
+
+	// 以 24 分钟估算码率，在原有 4 秒基础上加上预算内能下载的媒体时长。
+	extraBytes := s.downRate * (extraCacheFillBudget * usableDownloadFraction)
+	extraSeconds := extraBytes * episodeEstimateSeconds / s.fileSize
+	return int(min(maxSlowStreamCacheSeconds, shortCacheSeconds+extraSeconds))
 }

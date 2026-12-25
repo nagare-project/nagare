@@ -137,7 +137,7 @@ func (b *Backend) Handler() http.Handler {
 	return streamHandler{backend: b}
 }
 
-func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest) (torrentstream.PrepareResult, error) {
+func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest) (result torrentstream.PrepareResult, prepareErr error) {
 	req.Magnet = strings.TrimSpace(req.Magnet)
 	req.TorrentURL = strings.TrimSpace(req.TorrentURL)
 	if (req.Magnet == "") == (req.TorrentURL == "") {
@@ -177,6 +177,12 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		locator = "torrent-url:" + req.TorrentURL
 	}
 
+	trace := newPlaybackTrace()
+	source := "magnet"
+	if req.TorrentURL != "" {
+		source = "torrent"
+	}
+	trace.event("prepare", "source=%s index=%d timeout_ms=%d", source, req.FileIndex, prepareWallTimeout.Milliseconds())
 	b.interrupt(locator)
 
 	b.prepMu.Lock()
@@ -189,7 +195,19 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 	cfg := b.snapshotConfig()
 	prepCtx, prepCancel := context.WithTimeout(ctx, prepareWallTimeout)
 	defer prepCancel()
+	defer func() {
+		if prepareErr == nil {
+			trace.event("prepared", "selection_needed=%t", result.NeedSelection)
+			return
+		}
+		reason := diagnosticResult(prepareErr)
+		if reason == "error" && prepCtx.Err() != nil {
+			reason = diagnosticResult(prepCtx.Err())
+		}
+		trace.event("failed", "result=%s", reason)
+	}()
 
+	trace.event("engine", "running=%t", b.proc.isRunning())
 	baseURL, err := b.proc.ensureRunning(prepCtx, cfg)
 	if err != nil {
 		return torrentstream.PrepareResult{}, err
@@ -197,6 +215,8 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 
 	// Reuse awaiting session if user is returning a file selection.
 	if reusable := b.reusableSession(locator); reusable != nil {
+		trace.event("resume", "session_play=%d", reusable.trace.id)
+		reusable.trace.event("selected_again", "request_play=%d", trace.id)
 		reusable.resume()
 		res, err := b.finishPrepare(ctx, prepCtx, reusable, baseURL, req)
 		if err != nil {
@@ -208,14 +228,16 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 
 	b.Stop()
 
-	sess := b.newSession(locator, cleanMagnet, nil, nil, nil, baseURL, infohash, torrentName)
+	sess := b.newSession(trace, locator, cleanMagnet, nil, nil, nil, baseURL, infohash, torrentName)
 
 	if req.TorrentURL != "" {
 		fetch := b.fetchTorrent
 		if fetch == nil {
 			fetch = fetchTorrentBytes
 		}
+		trace.event("fetch", "source=torrent")
 		raw, err := fetch(prepCtx, req.TorrentURL)
+		trace.event("fetched", "result=%s bytes=%d", diagnosticResult(err), len(raw))
 		if err != nil {
 			b.Stop()
 			return torrentstream.PrepareResult{}, err
@@ -240,6 +262,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		infohash = mi.HashInfoBytes().HexString()
 		torrentName = info.BestName()
 		entries = entriesFromMetaInfo(&info)
+		trace.event("metadata", "files=%d piece_bytes=%d tracker_tiers=%d", len(entries), info.PieceLength, len(mi.UpvertedAnnounceList()))
 		if info.PieceLength > 0 {
 			sess.mu.Lock()
 			sess.pieceLength = info.PieceLength
@@ -249,11 +272,13 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		// Single-pass magnet add keeps hot peer connections alive instead of discarding
 		// them via a separate list_only lookup.
 		magnetWithTrackers := appendTrackersToMagnet(cleanMagnet, b.effectiveTrackers(cfg))
+		trace.event("add", "source=magnet trackers=%d", strings.Count(magnetWithTrackers, "&tr=")+strings.Count(magnetWithTrackers, "?tr="))
 		addResp, err := b.api.AddTorrent(prepCtx, baseURL, []byte(magnetWithTrackers), addTorrentOpts{
 			IsURL:     true,
 			Overwrite: true,
 		})
 		if err != nil {
+			trace.event("metadata", "result=%s", diagnosticResult(err))
 			b.Stop()
 			if ctx.Err() != nil {
 				return torrentstream.PrepareResult{}, errRequestCanceled(ctx.Err())
@@ -279,24 +304,23 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 			torrentName = addResp.Details.Name
 		}
 		entries = entriesFromDetails(addResp.Details.Files)
-		var estPieceLen int64
-		if addResp.Details.TotalPieces > 0 {
-			var totalSize int64
-			for _, f := range entries {
-				totalSize += f.Size
-			}
-			if totalSize > 0 {
-				estPieceLen = totalSize / int64(addResp.Details.TotalPieces)
-			}
-		}
+		trace.event("metadata", "result=ok files=%d pieces=%d", len(entries), addResp.Details.TotalPieces)
+		var pieceLength int64
 
 		// BEP 27 private check immediately after metadata resolution so private torrents
 		// are removed before selection or buffering.
 		metaCtx, metaCancel := context.WithTimeout(prepCtx, 3*time.Second)
 		rawMeta, status, metaErr := b.api.TorrentMetadata(metaCtx, baseURL, tid)
+		trace.event("metadata_check", "status=%d result=%s", status, diagnosticResult(metaErr))
 		metaCancel()
 		if metaErr == nil && status == http.StatusOK && len(rawMeta) > 0 {
-			if _, priv, parseErr := torrentstream.ParseTorrentBytes(rawMeta); parseErr == nil && priv {
+			mi, priv, parseErr := torrentstream.ParseTorrentBytes(rawMeta)
+			if parseErr == nil && mi.HashInfoBytes().HexString() == infohash {
+				if info, err := mi.UnmarshalInfo(); err == nil {
+					pieceLength = info.PieceLength
+				}
+			}
+			if parseErr == nil && priv {
 				delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
 				_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
 				delCancel()
@@ -317,8 +341,8 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		sess.baseURL = baseURL
 		sess.torrentID = tid
 		sess.hasTorrent = true
-		if estPieceLen > 0 {
-			sess.pieceLength = estPieceLen
+		if pieceLength > 0 {
+			sess.pieceLength = pieceLength
 		}
 		sess.mu.Unlock()
 	}
@@ -367,6 +391,7 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 	s.mu.Unlock()
 
 	if sel.Need {
+		s.trace.event("selection", "choices=%d", len(sel.Files))
 		if hasTorrent {
 			_ = b.api.PauseTorrent(waitCtx, baseURL, tid)
 		}
@@ -374,6 +399,7 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 		return torrentstream.PrepareResult{NeedSelection: true, Files: sel.Files}, nil
 	}
 
+	s.trace.event("selected", "index=%d size_bytes=%d", sel.Index, sel.Item.Size)
 	if hasTorrent {
 		if len(entries) > 1 {
 			if err := b.api.UpdateOnlyFiles(waitCtx, baseURL, tid, []int{sel.Index}); err != nil {
@@ -385,6 +411,7 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 			}
 		}
 		if err := b.api.StartTorrent(waitCtx, baseURL, tid); err != nil {
+			s.trace.event("start", "result=%s", diagnosticResult(err))
 			if parentCtx.Err() != nil {
 				return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
 			}
@@ -404,11 +431,13 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 			isURL = true
 		}
 
+		s.trace.event("add", "source=torrent")
 		addResp, err := b.api.AddTorrent(waitCtx, baseURL, body, addTorrentOpts{
 			IsURL:     isURL,
 			Overwrite: true,
 			OnlyFiles: []int{sel.Index},
 		})
+		s.trace.event("added", "result=%s", diagnosticResult(err))
 		if err != nil {
 			if parentCtx.Err() != nil {
 				return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
@@ -468,12 +497,14 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 
 	subPaths := s.downloadSubtitles(waitCtx, sel.Index)
 	s.setPhase(torrentstream.PhaseReady)
+	s.trace.event("ready", "index=%d subtitles=%d", sel.Index, len(subPaths))
 	return torrentstream.PrepareResult{Source: s.newSource(subPaths...)}, nil
 }
 
-func (b *Backend) newSession(locator, cleanMagnet string, torrentBytes []byte, meta *metainfo.MetaInfo, entries []torrentstream.FileEntry, baseURL, infohash, name string) *session {
+func (b *Backend) newSession(trace playbackTrace, locator, cleanMagnet string, torrentBytes []byte, meta *metainfo.MetaInfo, entries []torrentstream.FileEntry, baseURL, infohash, name string) *session {
 	ctx, cancel := context.WithCancel(b.rootCtx)
 	s := &session{
+		trace:        trace,
 		backend:      b,
 		locator:      locator,
 		cleanMagnet:  cleanMagnet,
@@ -539,6 +570,7 @@ func (b *Backend) finishSession(sess *session) {
 		return
 	}
 	baseURL, tid, hasTorrent := sess.close()
+	sess.trace.event("stop", "has_task=%t", hasTorrent)
 	if hasTorrent && baseURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), deleteActionTimeout)
 		if err := b.api.DeleteTorrent(ctx, baseURL, tid); err != nil {

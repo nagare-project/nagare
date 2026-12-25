@@ -143,3 +143,17 @@ func TestEventKindString(t *testing.T) {
 	assert.Equal(t, "EOFCleared", EventEOFCleared.String())
 	assert.Equal(t, "Unknown", EventKind(0).String())
 }
+
+func TestPlaybackCacheResetsOnStart(t *testing.T) {
+	fake := newFakeMPV(t)
+	player := attachTestPlayer(t, fake, "")
+	fake.PushProperty(t, "demuxer-cache-duration", 4.75)
+	fake.PushProperty(t, "paused-for-cache", true)
+	syncPoint(t, fake, player)
+	require.Equal(t, 4.75, player.State().CacheSeconds)
+	require.True(t, player.State().Buffering)
+	fake.pushEvent(t, map[string]any{"event": "start-file"})
+	syncPoint(t, fake, player)
+	require.Zero(t, player.State().CacheSeconds)
+	require.False(t, player.State().Buffering)
+}

@@ -8,11 +8,13 @@ import (
 	"github.com/nagare-project/nagare/internal/torrentstream/rqbit"
 )
 
+var streamExperiment string
+
 // newTorrentEngine initializes the desktop torrent runtime (rqbit sidecar with
 // transparent fallback to built-in anacrolix).
 func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir string, base *streamBaseHolder) (torrentstream.Runtime, error) {
 	c := st.TorrentConfig()
-	return rqbit.NewOrFallback(rqbit.Options{
+	opts := rqbit.Options{
 		Options: torrentstream.Options{
 			CacheDir:    cacheDir,
 			DHTCacheDir: dhtCacheDir,
@@ -29,5 +31,14 @@ func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir
 		},
 		ExeDir:     exeDir,
 		RuntimeDir: runtimeDir,
-	})
+	}
+	if streamExperiment == "focused" {
+		opts.FocusedStartup = true
+		engine, err := torrentstream.New(opts.Options)
+		if err != nil {
+			return nil, err
+		}
+		return engine, nil
+	}
+	return rqbit.NewOrFallback(opts)
 }
