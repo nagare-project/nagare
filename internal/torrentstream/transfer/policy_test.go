@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,4 +54,6 @@ func TestRequiredFreeBytes(t *testing.T) {
 	vol := int64(100) * 1024 * 1024 * 1024
 	expected := vol/100*5 + 500 + 300 + 200
 	assert.Equal(t, expected, RequiredFreeBytes(vol, 500, 300, 200))
+	// Overflow must saturate at math.MaxInt64 instead of wrapping negative.
+	assert.Equal(t, int64(math.MaxInt64), RequiredFreeBytes(1024, math.MaxInt64-10, 100, 200))
 }

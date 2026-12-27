@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -42,4 +43,32 @@ func libraryItems(lib *LibraryService) int {
 	lib.mu.RLock()
 	defer lib.mu.RUnlock()
 	return len(lib.items)
+}
+
+func TestIncludeDownloadsAndWaitConfirmsScan(t *testing.T) {
+	env := newEnv(t)
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "Show"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "Show", "01.mkv"), make([]byte, 2<<20), 0o600))
+
+	// Canceled context must fail immediately without adding folder.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Error(t, env.lib.IncludeDownloadsAndWait(cCtx, root))
+	assert.Empty(t, env.store.Snapshot().Folders)
+
+	// Non-absolute or missing path fails clearly.
+	require.Error(t, env.lib.IncludeDownloadsAndWait(context.Background(), "relative/path"))
+	require.Error(t, env.lib.IncludeDownloadsAndWait(context.Background(), filepath.Join(root, "missing")))
+
+	// Valid folder adds, scans synchronously, and returns nil.
+	require.NoError(t, env.lib.IncludeDownloadsAndWait(context.Background(), root))
+	assert.Equal(t, 1, libraryItems(env.lib))
+
+	// Removing a separately registered folder makes next rescan report a scan error.
+	removed := t.TempDir()
+	require.NoError(t, env.lib.IncludeDownloadsAndWait(context.Background(), removed))
+	require.NoError(t, os.RemoveAll(removed))
+	err := env.lib.IncludeDownloadsAndWait(context.Background(), removed)
+	require.Error(t, err)
 }

@@ -879,7 +879,7 @@ func (s *Store) UpdateSelection(ctx context.Context, jobID string, expectedRev i
 }
 
 // BeginCommit atomically persists verified SHA-256 digests, planned deliveries,
-// and transitions the job into phase='committing'.
+// transitions eligible jobs into phase='committing', and increments generation.
 func (s *Store) BeginCommit(ctx context.Context, jobID string, expectedGen uint64, fileHashes map[int]string, deliveries []Delivery) (Job, error) {
 	if err := s.ensureWritable(); err != nil {
 		return Job{}, err
@@ -897,15 +897,16 @@ func (s *Store) BeginCommit(ctx context.Context, jobID string, expectedGen uint6
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx, `
-		UPDATE jobs SET phase = ?, error_code = NULL, updated_ms = ?
-		WHERE id = ? AND generation = ?`,
+		UPDATE jobs SET phase = ?, generation = generation + 1, error_code = NULL, updated_ms = ?
+		WHERE id = ? AND generation = ?
+		  AND phase IN ('verified','committing','downloading','checking','paused','queued')`,
 		PhaseCommitting, time.Now().UnixMilli(), jobID, expectedGen,
 	)
 	if err != nil {
 		return Job{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return Job{}, conflictErr("transfer.commit", "任务代次已变化，无法开始提交", "")
+		return Job{}, conflictErr("transfer.commit", "任务代次或阶段已变化，无法开始提交", "")
 	}
 	for idx, hash := range fileHashes {
 		if _, err := tx.ExecContext(ctx, `UPDATE job_files SET sha256 = ? WHERE job_id = ? AND file_idx = ?`, hash, jobID, idx); err != nil {
@@ -990,7 +991,8 @@ func (s *Store) UpdateDeliveryStep(ctx context.Context, jobID string, fileIdx in
 	return err
 }
 
-// MarkDone atomically transitions a committing job to done with scan_pending=1.
+// MarkDone atomically transitions a committing job to done with scan_pending=1
+// and increments generation so stale workers can never revert a finished job.
 func (s *Store) MarkDone(ctx context.Context, jobID string, expectedGen uint64) (Job, error) {
 	if err := s.ensureWritable(); err != nil {
 		return Job{}, err
@@ -1003,15 +1005,45 @@ func (s *Store) MarkDone(ctx context.Context, jobID string, expectedGen uint64) 
 		return Job{}, err
 	}
 	res, err := db.ExecContext(ctx, `
-		UPDATE jobs SET phase = ?, error_code = NULL, updated_ms = ?, completed_ms = ?, scan_pending = 1
-		WHERE id = ? AND generation = ?`,
+		UPDATE jobs SET phase = ?, generation = generation + 1, error_code = NULL, updated_ms = ?, completed_ms = ?, scan_pending = 1
+		WHERE id = ? AND generation = ? AND phase = 'committing'`,
 		PhaseDone, now, now, jobID, expectedGen,
 	)
 	if err != nil {
 		return Job{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return Job{}, conflictErr("transfer.done", "任务代次已变化", "")
+		return Job{}, conflictErr("transfer.done", "任务代次或阶段已变化", "")
+	}
+	row := db.QueryRowContext(ctx, `
+		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
+		       title, root, staging, destination_kind, selection_rev, error_code,
+		       added_ms, updated_ms, completed_ms, scan_pending
+		FROM jobs WHERE id = ?`, jobID)
+	return scanJob(row)
+}
+
+// SetJobError records error_code only if the job is still at expectedGen and NOT in done/removing.
+func (s *Store) SetJobError(ctx context.Context, jobID string, expectedGen uint64, errorCode string) (Job, error) {
+	if err := s.ensureWritable(); err != nil {
+		return Job{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return Job{}, err
+	}
+	res, err := db.ExecContext(ctx, `
+		UPDATE jobs SET error_code = ?, updated_ms = ?
+		WHERE id = ? AND generation = ? AND phase NOT IN ('done','removing')`,
+		nullStr(errorCode), time.Now().UnixMilli(), jobID, expectedGen,
+	)
+	if err != nil {
+		return Job{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Job{}, conflictErr("transfer.error", "任务状态已变化", "")
 	}
 	row := db.QueryRowContext(ctx, `
 		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
@@ -1032,8 +1064,31 @@ func (s *Store) ClearScanPending(ctx context.Context, jobID string) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `UPDATE jobs SET scan_pending = 0, updated_ms = ? WHERE id = ?`, time.Now().UnixMilli(), jobID)
+	_, err = db.ExecContext(ctx, `UPDATE jobs SET scan_pending = 0, error_code = CASE WHEN error_code = ? THEN NULL ELSE error_code END, updated_ms = ? WHERE id = ?`, ErrCodeScanPending, time.Now().UnixMilli(), jobID)
 	return err
+}
+
+// SetScanPendingError records ERR_SCAN_PENDING on a done job whose scan_pending=1
+// without affecting its done phase or generation.
+func (s *Store) SetScanPendingError(ctx context.Context, jobID string) (Job, error) {
+	if err := s.ensureWritable(); err != nil {
+		return Job{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return Job{}, err
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE jobs SET error_code = ?, updated_ms = ? WHERE id = ? AND phase = 'done' AND scan_pending = 1`, ErrCodeScanPending, time.Now().UnixMilli(), jobID); err != nil {
+		return Job{}, err
+	}
+	row := db.QueryRowContext(ctx, `
+		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
+		       title, root, staging, destination_kind, selection_rev, error_code,
+		       added_ms, updated_ms, completed_ms, scan_pending
+		FROM jobs WHERE id = ?`, jobID)
+	return scanJob(row)
 }
 
 // DeleteJob removes a job row (cascading to job_files and deliveries).

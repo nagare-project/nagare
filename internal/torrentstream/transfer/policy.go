@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -30,7 +31,20 @@ func DefaultMaxConcurrent() int {
 	return DefaultDesktopMaxConcurrent
 }
 
-// RequiredFreeBytes computes the required free space budget:
+func satAddInt64(a, b int64) int64 {
+	if a <= 0 {
+		return max(b, 0)
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// RequiredFreeBytes computes the required free space budget with saturating addition:
 // max(5% of totalBytes, 200 MiB) + pendingBytes + reservedBytes + tempCopyBytes.
 func RequiredFreeBytes(totalBytes, pendingBytes, reservedBytes, tempCopyBytes int64) int64 {
 	reserve := MinFreeSpaceReserveBytes
@@ -40,7 +54,11 @@ func RequiredFreeBytes(totalBytes, pendingBytes, reservedBytes, tempCopyBytes in
 			reserve = pct
 		}
 	}
-	return reserve + max(pendingBytes, 0) + max(reservedBytes, 0) + max(tempCopyBytes, 0)
+	need := reserve
+	need = satAddInt64(need, max(pendingBytes, 0))
+	need = satAddInt64(need, max(reservedBytes, 0))
+	need = satAddInt64(need, max(tempCopyBytes, 0))
+	return need
 }
 
 var windowsReservedNames = map[string]struct{}{

@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"log"
 	"path/filepath"
+	"strings"
 
+	"github.com/nagare-project/nagare/internal/library"
 	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
 	"github.com/nagare-project/nagare/internal/torrentstream/rqbit"
@@ -77,6 +79,8 @@ func newTorrentEngineWithHost(st *store.Store, cacheDir, dhtCacheDir, runtimeDir
 		if dataDir == "" {
 			dataDir = filepath.Dir(cacheDir)
 		}
+		library.RegisterExcludedDir(filepath.Join(filepath.Clean(dataDir), "rqbit-v2"))
+		library.RegisterExcludedDir(filepath.Join(filepath.Clean(cacheDir), "rqbit-v2"))
 		host, err := rqbit.NewV2RuntimeHost(rqbit.V2RuntimeOptions{
 			ExeDir:             exeDir,
 			CacheDir:           cacheDir,
@@ -103,7 +107,21 @@ func newTorrentEngineWithHost(st *store.Store, cacheDir, dhtCacheDir, runtimeDir
 	return rt, nil, err
 }
 
-func newDesktopDownloadService(dataDir string, legacy *torrentstream.Downloader, v2Host *rqbit.V2RuntimeHost, rootFn func() string) downloadService {
+func newDesktopDownloadService(
+	dataDir string,
+	legacy *torrentstream.Downloader,
+	v2Host *rqbit.V2RuntimeHost,
+	rootFn func() string,
+	includeDownloadsAndWait func(ctx context.Context, root string) error,
+) downloadService {
+	// Always protect any private rqbit-v2 data/staging directory from library scanning
+	// regardless of active BT mode (covers dual, stream, and legacy rollback).
+	if strings.TrimSpace(dataDir) != "" {
+		library.RegisterExcludedDir(filepath.Join(filepath.Clean(dataDir), "rqbit-v2"))
+	}
+	if v2Host != nil {
+		library.RegisterExcludedDir(v2Host.DownloadDir())
+	}
 	var legacyAPI transfer.LegacyDownloader
 	if legacy != nil {
 		legacyAPI = legacy
@@ -119,13 +137,14 @@ func newDesktopDownloadService(dataDir string, legacy *torrentstream.Downloader,
 			return u, c, err
 		})
 		mgr, err := transfer.NewManager(transfer.ManagerOptions{
-			Store:           st,
-			StoreErr:        stErr,
-			Legacy:          legacyAPI,
-			Engine:          adapter,
-			Root:            rootFn,
-			EnableNewV2Adds: stErr == nil,
-			StagingBaseDir:  v2Host.DownloadDir(),
+			Store:                   st,
+			StoreErr:                stErr,
+			Legacy:                  legacyAPI,
+			Engine:                  adapter,
+			Root:                    rootFn,
+			IncludeDownloadsAndWait: includeDownloadsAndWait,
+			EnableNewV2Adds:         stErr == nil,
+			StagingBaseDir:          v2Host.DownloadDir(),
 		})
 		if err != nil {
 			if st != nil {

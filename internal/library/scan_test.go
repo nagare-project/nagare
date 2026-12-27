@@ -387,3 +387,47 @@ func TestHash16MFrom(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, viaPath, viaReader)
 }
+
+func TestScanDirSkipsIncompleteAndRegisteredExcludedDirs(t *testing.T) {
+	parent := t.TempDir()
+	privateDir := filepath.Join(parent, "rqbit-v2")
+	incompleteDir := filepath.Join(parent, IncompleteDirName, "v2-job-1")
+	require.NoError(t, os.MkdirAll(filepath.Join(privateDir, "jobs", "j1", "payload"), 0o700))
+	require.NoError(t, os.MkdirAll(incompleteDir, 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(parent, "Published"), 0o700))
+
+	payload := make([]byte, 2<<20)
+	require.NoError(t, os.WriteFile(filepath.Join(privateDir, "jobs", "j1", "payload", "secret.mkv"), payload, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(incompleteDir, "temp.mkv"), payload, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "Published", "ep01.mkv"), payload, 0o600))
+
+	RegisterExcludedDir(privateDir)
+	t.Cleanup(func() { UnregisterExcludedDir(privateDir) })
+
+	res, err := ScanDir(parent)
+	require.NoError(t, err)
+	require.Len(t, res.Files, 1)
+	assert.Equal(t, "Published/ep01.mkv", res.Files[0].RelPath)
+
+	// Scanning the excluded dir directly also yields no files.
+	direct, err := ScanDir(privateDir)
+	require.NoError(t, err)
+	assert.Empty(t, direct.Files)
+
+	// Scanning a subdirectory beneath the excluded dir must also be blocked.
+	sub, err := ScanDir(filepath.Join(privateDir, "jobs", "j1", "payload"))
+	require.NoError(t, err)
+	assert.Empty(t, sub.Files)
+	assert.True(t, IsExcludedDir(filepath.Join(privateDir, "jobs", "j1")))
+
+	// Registering a directory before it exists still blocks scanning once created.
+	futureDir := filepath.Join(parent, "future-rqbit-v2")
+	RegisterExcludedDir(futureDir)
+	t.Cleanup(func() { UnregisterExcludedDir(futureDir) })
+	require.NoError(t, os.MkdirAll(filepath.Join(futureDir, "payload"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(futureDir, "payload", "ep02.mkv"), payload, 0o600))
+	res2, err := ScanDir(parent)
+	require.NoError(t, err)
+	require.Len(t, res2.Files, 1)
+	assert.Equal(t, "Published/ep01.mkv", res2.Files[0].RelPath)
+}

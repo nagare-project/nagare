@@ -7,10 +7,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 
 	errs "github.com/nagare-project/nagare/internal/errors"
 	"github.com/nagare-project/nagare/internal/torrentstream"
@@ -46,17 +49,20 @@ type EngineAdapter interface {
 
 // ManagerOptions configures the composite download manager.
 type ManagerOptions struct {
-	Store            *Store
-	StoreErr         error
-	Legacy           LegacyDownloader
-	Engine           EngineAdapter
-	Root             func() string
-	MaxConcurrent    int
-	EnableNewV2Adds  bool
-	StagingBaseDir   string
-	AllowReadOnlyV2  bool
-	ResolveInfoHash  func(req torrentstream.DownloadRequest) (infohash string, body []byte, isMagnet bool, title string, err error)
-	OnCompleteRemove func(job Job)
+	Store                   *Store
+	StoreErr                error
+	Legacy                  LegacyDownloader
+	Engine                  EngineAdapter
+	Root                    func() string
+	IncludeDownloadsAndWait func(ctx context.Context, root string) error
+	VolumeSpace             func(dir string) (totalBytes, freeBytes int64, err error)
+	Exporter                DeliveryExporter
+	MaxConcurrent           int
+	EnableNewV2Adds         bool
+	StagingBaseDir          string
+	AllowReadOnlyV2         bool
+	ResolveInfoHash         func(req torrentstream.DownloadRequest) (infohash string, body []byte, isMagnet bool, title string, err error)
+	OnCompleteRemove        func(job Job)
 }
 
 // Manager composes legacy *torrentstream.Downloader jobs with SQLite-backed v2 jobs.
@@ -216,9 +222,33 @@ func (m *Manager) resolveEngineID(ctx context.Context, j Job) (int, bool, error)
 	return id, true, nil
 }
 
+func normalizeForOverlap(p string) string {
+	clean := filepath.Clean(p)
+	cur := clean
+	var tail []string
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{r}, tail...)
+			clean = filepath.Clean(filepath.Join(parts...))
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+	out := norm.NFC.String(clean)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		out = strings.ToLower(out)
+	}
+	return out
+}
+
 func pathsOverlap(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
+	ca := normalizeForOverlap(a)
+	cb := normalizeForOverlap(b)
 	if ca == cb {
 		return true
 	}
@@ -236,12 +266,16 @@ func (m *Manager) safeRemoveOwnedStagingDir(j Job) error {
 	if base == "" || j.ID == "" || j.Staging == "" {
 		return nil
 	}
+	if !isValidJobID(j.ID) {
+		return fmt.Errorf("refusing invalid job id")
+	}
 	if !filepath.IsAbs(j.Staging) || !filepath.IsAbs(base) {
 		return fmt.Errorf("refusing non-absolute staging path")
 	}
-	expected := filepath.Join(filepath.Clean(base), j.ID, "payload")
+	cleanBase := filepath.Clean(base)
+	expected := filepath.Join(cleanBase, j.ID, "payload")
 	if filepath.Clean(j.Staging) != expected {
-		return fmt.Errorf("refusing unexpected staging path %q (want %q)", j.Staging, expected)
+		return fmt.Errorf("refusing unexpected staging path")
 	}
 	jobDir := filepath.Dir(expected)
 	if j.Root != "" && pathsOverlap(jobDir, j.Root) {
@@ -253,13 +287,25 @@ func (m *Manager) safeRemoveOwnedStagingDir(j Job) error {
 			return err
 		}
 	}
-	if err := checkNoSymlinkPath(base); err != nil {
+	if err := checkNoSymlinkPath(cleanBase); err != nil {
 		return err
 	}
-	if err := checkNoSymlinkPath(jobDir); err != nil {
+	baseRoot, err := os.OpenRoot(cleanBase)
+	if err != nil {
 		return err
 	}
-	return os.RemoveAll(jobDir)
+	defer func() { _ = baseRoot.Close() }()
+	info, err := baseRoot.Lstat(j.ID)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing non-directory or symlink staging entry")
+	}
+	return baseRoot.RemoveAll(j.ID)
 }
 
 func (m *Manager) activeSlotCountLocked(v2 []Job, legacy []torrentstream.DownloadView) int {
@@ -660,7 +706,76 @@ func (m *Manager) PauseJob(ctx context.Context, id string) (torrentstream.Downlo
 	return ProjectJobView(j, lp, false), nil
 }
 
+func (m *Manager) commitDeps() CommitDeps {
+	return CommitDeps{
+		Store:                   m.opts.Store,
+		Engine:                  m.opts.Engine,
+		StagingBaseDir:          m.stagingBaseDir(),
+		IncludeDownloadsAndWait: m.opts.IncludeDownloadsAndWait,
+		VolumeSpace:             m.opts.VolumeSpace,
+		ReservedBytes:           m.pendingReservedBytes,
+		Exporter:                m.opts.Exporter,
+	}
+}
+
+func (m *Manager) pendingReservedBytes() int64 {
+	if m.opts.Store == nil {
+		return 0
+	}
+	jobs, err := m.opts.Store.ListJobs(context.Background())
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, j := range jobs {
+		if j.Phase == PhaseDownloading || j.Phase == PhaseChecking || j.Phase == PhaseQueued {
+			files, fErr := m.opts.Store.ListFiles(context.Background(), j.ID)
+			if fErr != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.Selected {
+					total = satAddInt64(total, max(f.ByteLength, 0))
+				}
+			}
+		}
+	}
+	return total
+}
+
+// CommitJob executes the safe commit protocol for the specified job ID under per-infohash lock.
+func (m *Manager) CommitJob(ctx context.Context, jobID string) (Job, error) {
+	if m.isClosed() {
+		return Job{}, errs.New(errs.CategoryInternal, "transfer.commit", "下载器已关闭", "")
+	}
+	if m.opts.Store == nil {
+		return Job{}, conflictErr("transfer.commit", "旧下载任务不支持提交协议", "")
+	}
+	j, ok, err := m.opts.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return Job{}, err
+	}
+	if !ok {
+		return Job{}, notFoundErr("transfer.commit")
+	}
+	unlock := m.lockHash(j.InfoHash)
+	defer unlock()
+	return CommitJob(ctx, jobID, m.commitDeps())
+}
+
+// Reconcile reconciles SQLite state against engine records and disk artifacts under per-infohash lock.
+func (m *Manager) Reconcile(ctx context.Context, engineHashes []string) (ReconcileReport, error) {
+	if m.isClosed() {
+		return ReconcileReport{}, errs.New(errs.CategoryInternal, "transfer.reconcile", "下载器已关闭", "")
+	}
+	if m.opts.Store == nil || m.opts.Store.readOnly {
+		return ReconcileReport{}, nil
+	}
+	return reconcileWithLock(ctx, m.commitDeps(), engineHashes, m.lockHash)
+}
+
 // ResumeJob persists wanted='run' and resumes a paused/failed job (respecting concurrency cap).
+// If a job is blocked in phase='committing' with an errorCode, ResumeJob retries delivery only.
 func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.DownloadView, error) {
 	if m.isClosed() {
 		return torrentstream.DownloadView{}, errs.New(errs.CategoryInternal, "transfer.resume", "下载器已关闭", "")
@@ -692,6 +807,13 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 		return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
 	}
 	if j.Phase == PhaseCommitting {
+		if j.ErrorCode != "" {
+			committed, cErr := CommitJob(ctx, j.ID, m.commitDeps())
+			if cErr != nil {
+				return ProjectJobView(committed, m.liveSnapshot(committed.ID), false), cErr
+			}
+			return ProjectJobView(committed, m.liveSnapshot(committed.ID), false), nil
+		}
 		return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
 	}
 

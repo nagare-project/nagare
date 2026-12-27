@@ -89,8 +89,39 @@ case "$sub" in
     fi
     write_result "crash-recovery-256k-1m-4m" "PASS" "$metric" "|A-B|<=1 piece" 3
     ;;
-  commit|security|perf|package|all)
-    write_result "$sub" "NOT_RUN" "not implemented in PR-02" "see docs/rqbit-v2.md" 0 "gate subcommand scheduled for later PR"
+  commit)
+    log_file="$out_dir/test.log"
+    if [[ -L "$log_file" ]]; then
+      echo "error: refusing symlink log file" >&2
+      exit 2
+    fi
+    set +e
+    (
+      cd "$root"
+      CGO_ENABLED=0 go test -count=1 -v -run 'TestCommit|TestManagerResumeJobRetriesBlockedCommit' ./internal/torrentstream/transfer/...
+    ) >"$log_file" 2>&1
+    rc=$?
+    set -e
+    cat "$log_file"
+    metric="$(extract_metric "$log_file" "commit")"
+    if [[ $rc -ne 0 || -z "$metric" ]]; then
+      write_result "commit-protocol-fault-matrix" "FAIL" "${metric:-go test failed (rc=$rc)}" "overwrites=0,partial_publishes=0,scenarios>=6" 0 "commit test failed or missing metric"
+      exit 1
+    fi
+    if ! python3 - "$metric" <<'PY'
+import sys
+kv = dict(part.split("=", 1) for part in sys.argv[1].split(",") if "=" in part)
+ok = int(kv.get("overwrites", "1")) == 0 and int(kv.get("partial_publishes", "1")) == 0 and int(kv.get("scenarios", "0")) >= 6
+raise SystemExit(0 if ok else 1)
+PY
+    then
+      write_result "commit-protocol-fault-matrix" "FAIL" "$metric" "overwrites=0,partial_publishes=0,scenarios>=6" 0 "commit metric violated threshold"
+      exit 1
+    fi
+    write_result "commit-protocol-fault-matrix" "PASS" "$metric" "overwrites=0,partial_publishes=0,scenarios>=6" 6
+    ;;
+  security|perf|package|all)
+    write_result "$sub" "NOT_RUN" "not implemented yet" "see docs/rqbit-v2.md" 0 "gate subcommand scheduled for later PR"
     echo "error: rqbit-gate subcommand '$sub' is not implemented yet" >&2
     exit 2
     ;;
