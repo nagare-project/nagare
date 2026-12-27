@@ -1,0 +1,12 @@
+# Lockfile for the nagare-rqbit sidecar / Android native engine (v2).
+# Consumed by scripts/release/prepare-nagare-rqbit.sh.
+# Patches are applied in order after verifying upstream commit and SHA-256 digests.
+upstream_repo=https://github.com/ikatson/rqbit.git
+upstream_tag=v9.1.0
+upstream_commit=4309d38769ef93f6ee4f01a1ab147009a197fa8f
+rust_toolchain=1.100.1
+
+patch_1_file=0001-prioritize-playback-stream.patch
+patch_1_sha256=5781d7233a5d8f36bbf4f45617b302f588a23217b43b88744b7b6be859e283cd
+patch_2_file=0002-restricted-http-router.patch
+patch_2_sha256=93c3786612b6df0a34f23fd15f8054d9b15bc0ee670ef785730c6eb2612dc4a4

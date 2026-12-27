@@ -1,0 +1,321 @@
+diff --git a/crates/librqbit/src/http_api/handlers/logging.rs b/crates/librqbit/src/http_api/handlers/logging.rs
+index 5190afe..3c4b445 100644
+--- a/crates/librqbit/src/http_api/handlers/logging.rs
++++ b/crates/librqbit/src/http_api/handlers/logging.rs
+@@ -1,5 +1,7 @@
+ use axum::{extract::State, response::IntoResponse};
++#[cfg(feature = "tracing-subscriber-utils")]
+ use futures::TryStreamExt;
++#[cfg(feature = "tracing-subscriber-utils")]
+ use tracing::debug;
+ 
+ use super::ApiState;
+@@ -12,6 +14,7 @@ pub async fn h_set_rust_log(
+     state.api.api_set_rust_log(new_value).map(axum::Json)
+ }
+ 
++#[cfg(feature = "tracing-subscriber-utils")]
+ pub async fn h_stream_logs(State(state): State<ApiState>) -> Result<impl IntoResponse> {
+     let s = state.api.api_log_lines_stream()?.map_err(|e| {
+         debug!(error=%e, "stream_logs");
+@@ -19,3 +22,11 @@ pub async fn h_stream_logs(State(state): State<ApiState>) -> Result<impl IntoRes
+     });
+     Ok(axum::body::Body::from_stream(s))
+ }
++
++#[cfg(not(feature = "tracing-subscriber-utils"))]
++pub async fn h_stream_logs(State(_state): State<ApiState>) -> Result<axum::response::Response> {
++    Err(crate::ApiError::from((
++        http::StatusCode::NOT_IMPLEMENTED,
++        "log streaming requires tracing-subscriber-utils feature",
++    )))
++}
+diff --git a/crates/librqbit/src/http_api/handlers/mod.rs b/crates/librqbit/src/http_api/handlers/mod.rs
+index 3ed200a..e7926b8 100644
+--- a/crates/librqbit/src/http_api/handlers/mod.rs
++++ b/crates/librqbit/src/http_api/handlers/mod.rs
+@@ -75,6 +75,256 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
+     ([("Content-Type", "application/json")], axum::Json(json)).into_response()
+ }
+ 
++/// Scope controlling which allowlisted routes are mounted by
++/// [`crate::http_api::HttpApi::make_restricted_router`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RestrictedApiScope {
++    Stream,
++    Download,
++}
++
++/// Build the minimal allowlisted router for the given scope.
++///
++/// Intentionally omits `/`, `/stats`, `/stream_logs`, `/rust_log`, `/dht/*`,
++/// `/torrents/create`, `/torrents/playlist`, `/torrents/{id}/playlist`,
++/// `/torrents/{id}/add_peers`, `/torrents/{id}/peer_stats*`,
++/// `/torrents/limits`, `/torrents/resolve_magnet`, `/web`, `/metrics`, and
++/// any CORS layer. Authentication and origin checks must be applied by the
++/// outer host router.
++pub fn make_restricted_api_router(state: ApiState, scope: RestrictedApiScope) -> Router {
++    let mut router = Router::new()
++        .route("/torrents", get(torrents::h_torrents_list))
++        .route("/torrents/{id}", get(torrents::h_torrent_details))
++        .route("/torrents/{id}/metadata", get(torrents::h_metadata))
++        .route("/torrents/{id}/stats/v1", get(torrents::h_torrent_stats_v1))
++        .route("/torrents/{id}/haves", get(torrents::h_torrent_haves));
++
++    if !state.opts.read_only {
++        router = router
++            .route("/torrents", post(torrents::h_torrents_post))
++            .route(
++                "/torrents/{id}/pause",
++                post(torrents::h_torrent_action_pause),
++            )
++            .route(
++                "/torrents/{id}/start",
++                post(torrents::h_torrent_action_start),
++            )
++            .route(
++                "/torrents/{id}/update_only_files",
++                post(torrents::h_torrent_action_update_only_files),
++            );
++    }
++
++    match scope {
++        RestrictedApiScope::Stream => {
++            router = router.route(
++                "/torrents/{id}/stream/{file_id}",
++                get(streaming::h_torrent_stream_file),
++            );
++            if !state.opts.read_only {
++                router = router.route(
++                    "/torrents/{id}/delete",
++                    post(torrents::h_torrent_action_delete),
++                );
++            }
++        }
++        RestrictedApiScope::Download => {
++            if !state.opts.read_only {
++                router = router.route(
++                    "/torrents/{id}/forget",
++                    post(torrents::h_torrent_action_forget),
++                );
++            }
++        }
++    }
++
++    router.with_state(state)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        api::Api,
++        session::{Session, SessionOptions},
++    };
++    use http::StatusCode;
++    use tokio::net::TcpListener;
++
++    async fn spawn_restricted_server(
++        scope: RestrictedApiScope,
++    ) -> (
++        std::net::SocketAddr,
++        tokio::task::JoinHandle<()>,
++        tempfile::TempDir,
++    ) {
++        let dir = tempfile::tempdir().unwrap();
++        let session = Session::new_with_opts(
++            dir.path().to_path_buf(),
++            SessionOptions {
++                dht: None,
++                disable_trackers: true,
++                disable_local_service_discovery: true,
++                listen: None,
++                persistence: None,
++                ..Default::default()
++            },
++        )
++        .await
++        .unwrap();
++        let api = Api::new(session, None);
++        let app = HttpApi::new(api, None).make_restricted_router(scope);
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let task = tokio::spawn(async move {
++            let _ = axum::serve(listener, app).await;
++        });
++        (addr, task, dir)
++    }
++
++    #[tokio::test]
++    async fn test_restricted_router_stream_scope_allowlist() {
++        let (addr, task, _dir) = spawn_restricted_server(RestrictedApiScope::Stream).await;
++        let client = reqwest::Client::new();
++        let base = format!("http://{addr}");
++
++        assert_eq!(
++            client
++                .get(format!("{base}/torrents"))
++                .send()
++                .await
++                .unwrap()
++                .status(),
++            StatusCode::OK
++        );
++        for (method, path) in [
++            ("GET", "/"),
++            ("GET", "/stats"),
++            ("GET", "/stream_logs"),
++            ("POST", "/rust_log"),
++            ("GET", "/dht/stats"),
++            ("GET", "/dht/table"),
++            ("POST", "/torrents/create"),
++            ("GET", "/torrents/playlist"),
++            ("GET", "/torrents/0/playlist"),
++            ("POST", "/torrents/0/add_peers"),
++            ("GET", "/torrents/0/peer_stats"),
++            ("GET", "/torrents/0/peer_stats/prometheus"),
++            ("GET", "/torrents/limits"),
++            ("POST", "/torrents/limits"),
++            ("POST", "/torrents/resolve_magnet"),
++            ("GET", "/torrents/0/stats"),
++            ("GET", "/web"),
++            ("GET", "/metrics"),
++            ("POST", "/torrents/0/forget"),
++        ] {
++            let req = match method {
++                "POST" => client.post(format!("{base}{path}")),
++                _ => client.get(format!("{base}{path}")),
++            };
++            let status = req.send().await.unwrap().status();
++            if matches!(path, "/torrents/create" | "/torrents/limits" | "/torrents/resolve_magnet") && method == "POST" {
++                // Axum matches GET /torrents/{id} and returns 405 Method Not Allowed when POST route is unmounted.
++                assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "stream scope must block {method} {path}");
++            } else if matches!(path, "/torrents/playlist" | "/torrents/limits") && method == "GET" {
++                // GET /torrents/{id} rejects non-numeric/non-hash ID with 400 Bad Request, never playlist/limits.
++                assert_eq!(status, StatusCode::BAD_REQUEST, "stream scope must block {method} {path}");
++            } else {
++                assert_eq!(
++                    status,
++                    StatusCode::NOT_FOUND,
++                    "stream scope must block {method} {path}"
++                );
++            }
++        }
++        // Stream scope allows /stream/{file_id} (returns 404 only with torrent-not-found JSON, not empty router 404)
++        let resp = client
++            .get(format!("{base}/torrents/0/stream/0"))
++            .send()
++            .await
++            .unwrap();
++        let body = resp.text().await.unwrap();
++        assert!(
++            body.contains("not found") || body.contains("error"),
++            "expected handler response for stream route, got: {body:?}"
++        );
++
++        let resp = client
++            .post(format!("{base}/torrents/0/delete"))
++            .send()
++            .await
++            .unwrap();
++        let body = resp.text().await.unwrap();
++        assert!(
++            body.contains("not found") || body.contains("error"),
++            "expected handler response for delete route, got: {body:?}"
++        );
++
++        task.abort();
++    }
++
++    #[tokio::test]
++    async fn test_restricted_router_download_scope_allowlist() {
++        let (addr, task, _dir) = spawn_restricted_server(RestrictedApiScope::Download).await;
++        let client = reqwest::Client::new();
++        let base = format!("http://{addr}");
++
++        assert_eq!(
++            client
++                .get(format!("{base}/torrents"))
++                .send()
++                .await
++                .unwrap()
++                .status(),
++            StatusCode::OK
++        );
++        for (method, path) in [
++            ("GET", "/"),
++            ("GET", "/stats"),
++            ("GET", "/stream_logs"),
++            ("POST", "/rust_log"),
++            ("GET", "/dht/stats"),
++            ("POST", "/torrents/create"),
++            ("GET", "/torrents/limits"),
++            ("POST", "/torrents/limits"),
++            ("POST", "/torrents/0/delete"),
++            ("GET", "/torrents/0/stream/0"),
++            ("HEAD", "/torrents/0/stream/0"),
++        ] {
++            let req = match method {
++                "POST" => client.post(format!("{base}{path}")),
++                "HEAD" => client.head(format!("{base}{path}")),
++                _ => client.get(format!("{base}{path}")),
++            };
++            let status = req.send().await.unwrap().status();
++            if matches!(path, "/torrents/create" | "/torrents/limits") && method == "POST" {
++                assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "download scope must block {method} {path}");
++            } else if path == "/torrents/limits" && method == "GET" {
++                assert_eq!(status, StatusCode::BAD_REQUEST, "download scope must block {method} {path}");
++            } else {
++                assert_eq!(
++                    status,
++                    StatusCode::NOT_FOUND,
++                    "download scope must block {method} {path}"
++                );
++            }
++        }
++        let resp = client
++            .post(format!("{base}/torrents/0/forget"))
++            .send()
++            .await
++            .unwrap();
++        let body = resp.text().await.unwrap();
++        assert!(
++            body.contains("not found") || body.contains("error"),
++            "expected handler response for forget route, got: {body:?}"
++        );
++
++        task.abort();
++    }
++}
++
+ pub fn make_api_router(state: ApiState) -> Router {
+     let mut api_router = Router::new()
+         .route("/", get(h_api_root))
+diff --git a/crates/librqbit/src/http_api/mod.rs b/crates/librqbit/src/http_api/mod.rs
+index 0ac895e..4146bb2 100644
+--- a/crates/librqbit/src/http_api/mod.rs
++++ b/crates/librqbit/src/http_api/mod.rs
+@@ -25,6 +25,8 @@ mod timeout;
+ #[cfg(feature = "webui")]
+ mod webui;
+ 
++pub use handlers::RestrictedApiScope;
++
+ /// An HTTP server for the API.
+ pub struct HttpApi {
+     api: Api,
+@@ -85,6 +87,14 @@ impl HttpApi {
+         }
+     }
+ 
++    /// Build a minimal allowlisted router scoped to either playback streaming
++    /// or background downloading, without CORS, webui, metrics, or global
++    /// management endpoints.
++    pub fn make_restricted_router(self, scope: RestrictedApiScope) -> Router {
++        let state = Arc::new(self);
++        handlers::make_restricted_api_router(state, scope)
++    }
++
+     /// Run the HTTP server forever on the given address.
+     /// If read_only is passed, no state-modifying methods will be exposed.
+     #[inline(never)]

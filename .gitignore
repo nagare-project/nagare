@@ -75,3 +75,7 @@ frontend/playwright-report/
 # Android 构建产物（由 scripts/android/build-go-core.sh 生成，不进仓库）
 android/app/src/main/jniLibs/
 android/app/src/main/assets/nagare-source/
+
+# nagare-rqbit 上游源码检出与 Cargo 构建产物（由 scripts/release/prepare-nagare-rqbit.sh 生成，不进仓库）
+/rust/nagare-rqbit/upstream/
+/rust/nagare-rqbit/target/
