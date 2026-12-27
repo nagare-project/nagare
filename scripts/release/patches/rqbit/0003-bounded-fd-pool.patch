@@ -1,0 +1,1798 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index ac202da..2e685cb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3057,6 +3057,7 @@ dependencies = [
+  "http",
+  "intervaltree",
+  "itertools 0.15.0",
++ "libc",
+  "librqbit-bencode",
+  "librqbit-buffers",
+  "librqbit-clone-to-owned",
+diff --git a/crates/librqbit/Cargo.toml b/crates/librqbit/Cargo.toml
+index 1623e22..484505b 100644
+--- a/crates/librqbit/Cargo.toml
++++ b/crates/librqbit/Cargo.toml
+@@ -111,6 +111,9 @@ socket2.workspace = true
+ nix = { workspace = true, features = ["uio"] }
+ thiserror.workspace = true
+ 
++[target.'cfg(unix)'.dependencies]
++libc.workspace = true
++
+ [target.'cfg(windows)'.dependencies]
+ windows = { workspace = true, features = ["Win32", "Win32_System", "Win32_System_IO", "Win32_System_Ioctl"] }
+ 
+diff --git a/crates/librqbit/src/api_error.rs b/crates/librqbit/src/api_error.rs
+index 44f50f0..64d6c3b 100644
+--- a/crates/librqbit/src/api_error.rs
++++ b/crates/librqbit/src/api_error.rs
+@@ -87,7 +87,23 @@ impl ApiError {
+     }
+ 
+     pub fn status(&self) -> StatusCode {
+-        self.status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
++        if let Some(s) = self.status {
++            return s;
++        }
++        if let ApiErrorKind::OtherAnyhow(err) = &self.kind {
++            if let Some(crate::storage::filesystem::FdPoolError::LimitExhausted) =
++                err.downcast_ref::<crate::storage::filesystem::FdPoolError>()
++            {
++                return StatusCode::SERVICE_UNAVAILABLE;
++            }
++            if err
++                .downcast_ref::<std::io::Error>()
++                .is_some_and(crate::storage::filesystem::is_disk_full_io_error)
++            {
++                return StatusCode::INSUFFICIENT_STORAGE;
++            }
++        }
++        StatusCode::INTERNAL_SERVER_ERROR
+     }
+ }
+ 
+@@ -131,19 +147,33 @@ impl Serialize for ApiError {
+             #[serde(skip_serializing_if = "Option::is_none")]
+             id: Option<TorrentIdOrHash>,
+         }
++        let (error_kind, status) = match &self.kind {
++            ApiErrorKind::TorrentNotFound(_) => ("torrent_not_found", self.status()),
++            ApiErrorKind::DhtDisabled => ("dht_disabled", self.status()),
++            ApiErrorKind::Unauthorized => ("unauthorized", self.status()),
++            ApiErrorKind::OtherAnyhow(err) => {
++                if let Some(crate::storage::filesystem::FdPoolError::LimitExhausted) =
++                    err.downcast_ref::<crate::storage::filesystem::FdPoolError>()
++                {
++                    ("fd_limit", StatusCode::SERVICE_UNAVAILABLE)
++                } else if err
++                    .downcast_ref::<std::io::Error>()
++                    .is_some_and(crate::storage::filesystem::is_disk_full_io_error)
++                {
++                    ("disk_full", StatusCode::INSUFFICIENT_STORAGE)
++                } else {
++                    ("internal_error", self.status())
++                }
++            }
++            ApiErrorKind::OtherError(_) => ("internal_error", self.status()),
++            ApiErrorKind::OtherCore(_) => ("internal_error", self.status()),
++            ApiErrorKind::Text(_) => ("internal_error", self.status()),
++        };
+         let mut serr: SerializedError = SerializedError {
+-            error_kind: match self.kind {
+-                ApiErrorKind::TorrentNotFound(_) => "torrent_not_found",
+-                ApiErrorKind::DhtDisabled => "dht_disabled",
+-                ApiErrorKind::Unauthorized => "unauthorized",
+-                ApiErrorKind::OtherAnyhow(_) => "internal_error",
+-                ApiErrorKind::OtherError(_) => "internal_error",
+-                ApiErrorKind::OtherCore(_) => "internal_error",
+-                ApiErrorKind::Text(_) => "internal_error",
+-            },
++            error_kind,
+             human_readable: format!("{self}"),
+-            status: self.status().as_u16(),
+-            status_text: self.status().to_string(),
++            status: status.as_u16(),
++            status_text: status.to_string(),
+             ..Default::default()
+         };
+         if let ApiErrorKind::TorrentNotFound(id) = &self.kind {
+diff --git a/crates/librqbit/src/file_ops.rs b/crates/librqbit/src/file_ops.rs
+index febba96..ef68dae 100644
+--- a/crates/librqbit/src/file_ops.rs
++++ b/crates/librqbit/src/file_ops.rs
+@@ -153,6 +153,9 @@ impl<'a> FileOps<'a> {
+                     &mut read_buffer,
+                     to_read_in_file,
+                 ) {
++                    if crate::storage::filesystem::is_resource_exhaustion_error(&err) {
++                        return Err(err);
++                    }
+                     debug!(
+                         "error reading from file {} ({:?}) at {}: {:#}",
+                         current_file.index, current_file.fi.relative_filename, pos, &err
+diff --git a/crates/librqbit/src/storage/filesystem/fd_pool.rs b/crates/librqbit/src/storage/filesystem/fd_pool.rs
+new file mode 100644
+index 0000000..2247755
+--- /dev/null
++++ b/crates/librqbit/src/storage/filesystem/fd_pool.rs
+@@ -0,0 +1,1222 @@
++use std::{
++    collections::{HashMap, HashSet},
++    fs::File,
++    io,
++    path::{Component, Path, PathBuf},
++    sync::{
++        Arc,
++        atomic::{AtomicBool, AtomicU64, Ordering},
++    },
++    time::{Duration, Instant},
++};
++
++use anyhow::Context;
++use parking_lot::{Condvar, Mutex};
++
++const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
++const UNIX_NOFILE_SAFETY_MARGIN: u64 = 64;
++const STREAM_SCOPE_ID: u64 = 1;
++
++static NEXT_STORAGE_GEN: AtomicU64 = AtomicU64::new(1);
++
++pub fn next_storage_gen() -> u64 {
++    NEXT_STORAGE_GEN.fetch_add(1, Ordering::Relaxed)
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct FdPoolStats {
++    pub cap: usize,
++    pub open_now: usize,
++    pub peak_open: usize,
++    pub active_leases: usize,
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum FdPoolError {
++    #[error("ERR_FD_LIMIT: open file descriptor budget exhausted")]
++    LimitExhausted,
++    #[error("storage handle is closed")]
++    StorageClosed,
++}
++
++/// Returns true if `err` wraps an FD budget exhaustion, closed storage handle,
++/// or out-of-disk-space error that must NOT be misclassified as torrent corruption.
++pub fn is_resource_exhaustion_error(err: &anyhow::Error) -> bool {
++    if let Some(fd_err) = err.downcast_ref::<FdPoolError>() {
++        return matches!(
++            fd_err,
++            FdPoolError::LimitExhausted | FdPoolError::StorageClosed
++        );
++    }
++    if let Some(io_err) = err.downcast_ref::<io::Error>() {
++        return is_disk_full_io_error(io_err);
++    }
++    false
++}
++
++pub fn is_disk_full_io_error(err: &io::Error) -> bool {
++    if err.kind() == io::ErrorKind::StorageFull {
++        return true;
++    }
++    #[cfg(unix)]
++    if err.raw_os_error() == Some(libc::ENOSPC) {
++        return true;
++    }
++    #[cfg(windows)]
++    if err.raw_os_error() == Some(112) {
++        // ERROR_DISK_FULL
++        return true;
++    }
++    false
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++struct FdKey {
++    scope_id: u64,
++    storage_gen: u64,
++    file_idx: usize,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++struct StorageKey {
++    scope_id: u64,
++    storage_gen: u64,
++}
++
++struct PoolEntry {
++    file: Arc<File>,
++    writable: bool,
++    in_use: usize,
++    last_used: u64,
++    #[cfg(windows)]
++    tried_marking_sparse: bool,
++}
++
++struct PoolState {
++    entries: HashMap<FdKey, PoolEntry>,
++    opening: HashSet<FdKey>,
++    reserved: usize,
++    reserved_by_storage: HashMap<StorageKey, usize>,
++    clock: u64,
++    peak_open: usize,
++    active_leases: usize,
++}
++
++pub struct BoundedFdPool {
++    cap: usize,
++    stream_reserve: usize,
++    wait_timeout: Duration,
++    state: Mutex<PoolState>,
++    cv: Condvar,
++}
++
++/// RAII guard that releases a cold-open slot reservation and notifies waiters on
++/// every exit path (success, error, storage close, or panic unwind).
++struct ReserveGuard<'a> {
++    pool: &'a BoundedFdPool,
++    key: FdKey,
++    skey: StorageKey,
++    active: bool,
++}
++
++impl<'a> ReserveGuard<'a> {
++    fn disarm(mut self) {
++        self.active = false;
++    }
++}
++
++impl Drop for ReserveGuard<'_> {
++    fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
++        let mut g = self.pool.state.lock();
++        release_reservation(&mut g, self.key, self.skey);
++        self.pool.cv.notify_all();
++    }
++}
++
++fn release_reservation(g: &mut PoolState, key: FdKey, skey: StorageKey) {
++    g.opening.remove(&key);
++    g.reserved = g.reserved.saturating_sub(1);
++    if let Some(cnt) = g.reserved_by_storage.get_mut(&skey) {
++        *cnt = cnt.saturating_sub(1);
++        if *cnt == 0 {
++            g.reserved_by_storage.remove(&skey);
++        }
++    }
++}
++
++impl BoundedFdPool {
++    pub fn new(requested_cap: usize) -> Arc<Self> {
++        let cap = clamp_to_os_nofile(requested_cap.max(1));
++        Self::with_timeout(cap, DEFAULT_WAIT_TIMEOUT)
++    }
++
++    pub fn with_timeout(cap: usize, wait_timeout: Duration) -> Arc<Self> {
++        let cap = cap.max(1);
++        // Reserve one slot for the playback stream scope when the pool is large enough
++        // so background downloads cannot completely starve streaming reads.
++        let stream_reserve = usize::from(cap >= 4);
++        Arc::new(Self {
++            cap,
++            stream_reserve,
++            wait_timeout,
++            state: Mutex::new(PoolState {
++                entries: HashMap::new(),
++                opening: HashSet::new(),
++                reserved: 0,
++                reserved_by_storage: HashMap::new(),
++                clock: 0,
++                peak_open: 0,
++                active_leases: 0,
++            }),
++            cv: Condvar::new(),
++        })
++    }
++
++    pub fn cap(&self) -> usize {
++        self.cap
++    }
++
++    pub fn stats(&self) -> FdPoolStats {
++        let g = self.state.lock();
++        FdPoolStats {
++            cap: self.cap,
++            open_now: g.entries.len(),
++            peak_open: g.peak_open,
++            active_leases: g.active_leases,
++        }
++    }
++
++    fn effective_limit_for_scope(&self, scope_id: u64) -> usize {
++        if scope_id == STREAM_SCOPE_ID {
++            self.cap
++        } else {
++            self.cap.saturating_sub(self.stream_reserve).max(1)
++        }
++    }
++
++    /// Borrow a file handle for `(scope_id, storage_gen, file_idx)`, opening it
++    /// lazily under the shared cap, and run `f` with the pool mutex unlocked.
++    pub fn with_file<R>(
++        self: &Arc<Self>,
++        scope_id: u64,
++        storage_gen: u64,
++        storage_closed: &Arc<AtomicBool>,
++        file_idx: usize,
++        require_write: bool,
++        open_fn: impl FnOnce() -> anyhow::Result<File>,
++        mark_sparse: bool,
++        f: impl FnOnce(&File) -> anyhow::Result<R>,
++    ) -> anyhow::Result<R> {
++        let key = FdKey {
++            scope_id,
++            storage_gen,
++            file_idx,
++        };
++        let skey = StorageKey {
++            scope_id,
++            storage_gen,
++        };
++
++        let lease = self.acquire(key, skey, storage_closed, require_write, open_fn, mark_sparse)?;
++        let res = f(lease.file_ref());
++        drop(lease);
++        res
++    }
++
++    fn acquire(
++        self: &Arc<Self>,
++        key: FdKey,
++        skey: StorageKey,
++        storage_closed: &Arc<AtomicBool>,
++        require_write: bool,
++        open_fn: impl FnOnce() -> anyhow::Result<File>,
++        mark_sparse: bool,
++    ) -> anyhow::Result<FdLease> {
++        let deadline = Instant::now() + self.wait_timeout;
++        let scope_limit = self.effective_limit_for_scope(key.scope_id);
++        let mut evicted: Vec<Arc<File>> = Vec::new();
++        loop {
++            let mut g = self.state.lock();
++            if storage_closed.load(Ordering::Acquire) {
++                drop(g);
++                drop(evicted);
++                return Err(FdPoolError::StorageClosed.into());
++            }
++
++            // Coordinate concurrent cold opens / write-upgrades of the same key so only one
++            // thread calls `open_fn()` and waiters reuse the resulting entry (even at cap == 1).
++            if g.opening.contains(&key) {
++                let now = Instant::now();
++                if now >= deadline {
++                    drop(g);
++                    drop(evicted);
++                    return Err(FdPoolError::LimitExhausted.into());
++                }
++                let _ = self.cv.wait_for(&mut g, deadline.saturating_duration_since(now));
++                continue;
++            }
++
++            if let Some(existing) = g.entries.get(&key) {
++                if require_write && !existing.writable {
++                    if existing.in_use > 0 {
++                        let now = Instant::now();
++                        if now >= deadline {
++                            drop(g);
++                            drop(evicted);
++                            return Err(FdPoolError::LimitExhausted.into());
++                        }
++                        let _ = self.cv.wait_for(&mut g, deadline.saturating_duration_since(now));
++                        continue;
++                    }
++                    // Upgrade read-only cached descriptor to read-write in place (outside lock).
++                    if let Some(old) = g.entries.remove(&key) {
++                        evicted.push(old.file);
++                    }
++                    g.opening.insert(key);
++                    g.reserved += 1;
++                    *g.reserved_by_storage.entry(skey).or_insert(0) += 1;
++                    break;
++                }
++                let next_clock = g.clock.wrapping_add(1);
++                g.clock = next_clock;
++                g.active_leases += 1;
++                let entry = g.entries.get_mut(&key).unwrap();
++                entry.last_used = next_clock;
++                entry.in_use += 1;
++                let file_arc = Arc::clone(&entry.file);
++                let should_mark = {
++                    #[cfg(windows)]
++                    {
++                        if mark_sparse && !entry.tried_marking_sparse {
++                            entry.tried_marking_sparse = true;
++                            true
++                        } else {
++                            false
++                        }
++                    }
++                    #[cfg(not(windows))]
++                    {
++                        let _ = mark_sparse;
++                        false
++                    }
++                };
++                drop(g);
++                drop(evicted);
++                #[cfg(windows)]
++                if should_mark {
++                    let _ = super::sparse::mark_file_sparse(&file_arc);
++                }
++                #[cfg(not(windows))]
++                let _ = should_mark;
++                return Ok(FdLease {
++                    pool: Arc::clone(self),
++                    key,
++                    file: Some(file_arc),
++                });
++            }
++
++            let total_used = g.entries.len() + g.reserved;
++            let scope_can_grow = total_used < self.cap
++                && (key.scope_id == STREAM_SCOPE_ID
++                    || g.entries
++                        .keys()
++                        .filter(|k| k.scope_id != STREAM_SCOPE_ID)
++                        .count()
++                        + g.opening.iter().filter(|k| k.scope_id != STREAM_SCOPE_ID).count()
++                        < scope_limit);
++
++            if scope_can_grow {
++                g.opening.insert(key);
++                g.reserved += 1;
++                *g.reserved_by_storage.entry(skey).or_insert(0) += 1;
++                break;
++            }
++
++            // Try to evict the least-recently-used idle entry. Non-stream callers prefer
++            // evicting non-stream idle entries if needed to honor the stream reserve.
++            let victim = g
++                .entries
++                .iter()
++                .filter(|(k, e)| {
++                    e.in_use == 0
++                        && (key.scope_id == STREAM_SCOPE_ID || k.scope_id != STREAM_SCOPE_ID)
++                })
++                .min_by_key(|(_, e)| e.last_used)
++                .map(|(&k, _)| k);
++            if let Some(vk) = victim
++                && let Some(entry) = g.entries.remove(&vk)
++            {
++                evicted.push(entry.file);
++                if total_used <= self.cap {
++                    g.opening.insert(key);
++                    g.reserved += 1;
++                    *g.reserved_by_storage.entry(skey).or_insert(0) += 1;
++                    break;
++                }
++                continue;
++            }
++
++            let now = Instant::now();
++            if now >= deadline {
++                drop(g);
++                drop(evicted);
++                return Err(FdPoolError::LimitExhausted.into());
++            }
++            let remaining = deadline.saturating_duration_since(now);
++            let _ = self.cv.wait_for(&mut g, remaining);
++        }
++
++        // Close evicted descriptors strictly outside the pool lock.
++        drop(evicted);
++
++        let guard = ReserveGuard {
++            pool: self,
++            key,
++            skey,
++            active: true,
++        };
++
++        let file = open_fn()?;
++
++        #[cfg(windows)]
++        if mark_sparse {
++            let _ = super::sparse::mark_file_sparse(&file);
++        }
++
++        let mut displaced: Option<Arc<File>> = None;
++        let lease = {
++            let mut g = self.state.lock();
++            release_reservation(&mut g, key, skey);
++            guard.disarm();
++
++            if storage_closed.load(Ordering::Acquire) {
++                self.cv.notify_all();
++                drop(g);
++                drop(file);
++                return Err(FdPoolError::StorageClosed.into());
++            }
++
++            g.clock = g.clock.wrapping_add(1);
++            let last_used = g.clock;
++            let file_arc = Arc::new(file);
++            let lease_file = Arc::clone(&file_arc);
++            if let Some(prev) = g.entries.insert(
++                key,
++                PoolEntry {
++                    file: file_arc,
++                    writable: require_write,
++                    in_use: 1,
++                    last_used,
++                    #[cfg(windows)]
++                    tried_marking_sparse: mark_sparse,
++                },
++            ) {
++                displaced = Some(prev.file);
++            }
++            g.active_leases += 1;
++            if g.entries.len() > g.peak_open {
++                g.peak_open = g.entries.len();
++            }
++            self.cv.notify_all();
++            FdLease {
++                pool: Arc::clone(self),
++                key,
++                file: Some(lease_file),
++            }
++        };
++        drop(displaced);
++        Ok(lease)
++    }
++
++    pub fn evict_file(&self, scope_id: u64, storage_gen: u64, file_idx: usize) {
++        let key = FdKey {
++            scope_id,
++            storage_gen,
++            file_idx,
++        };
++        let evicted = {
++            let mut g = self.state.lock();
++            loop {
++                if g.opening.contains(&key) {
++                    self.cv.wait(&mut g);
++                    continue;
++                }
++                match g.entries.get(&key) {
++                    Some(e) if e.in_use > 0 => {
++                        self.cv.wait(&mut g);
++                    }
++                    Some(_) => {
++                        break g.entries.remove(&key).map(|e| e.file);
++                    }
++                    None => break None,
++                }
++            }
++        };
++        drop(evicted);
++        self.cv.notify_all();
++    }
++
++    pub fn close_storage(&self, scope_id: u64, storage_gen: u64, storage_closed: &Arc<AtomicBool>) {
++        let skey = StorageKey {
++            scope_id,
++            storage_gen,
++        };
++        let evicted: Vec<Arc<File>> = {
++            let mut g = self.state.lock();
++            storage_closed.store(true, Ordering::Release);
++            self.cv.notify_all();
++            loop {
++                let any_in_use = g.entries.iter().any(|(k, e)| {
++                    k.scope_id == scope_id && k.storage_gen == storage_gen && e.in_use > 0
++                });
++                let any_reserved = g.reserved_by_storage.get(&skey).copied().unwrap_or(0) > 0;
++                if any_in_use || any_reserved {
++                    self.cv.wait(&mut g);
++                    continue;
++                }
++                let keys: Vec<FdKey> = g
++                    .entries
++                    .keys()
++                    .copied()
++                    .filter(|k| k.scope_id == scope_id && k.storage_gen == storage_gen)
++                    .collect();
++                let mut out = Vec::with_capacity(keys.len());
++                for k in keys {
++                    if let Some(entry) = g.entries.remove(&k) {
++                        out.push(entry.file);
++                    }
++                }
++                break out;
++            }
++        };
++        drop(evicted);
++        self.cv.notify_all();
++    }
++}
++
++struct FdLease {
++    pool: Arc<BoundedFdPool>,
++    key: FdKey,
++    file: Option<Arc<File>>,
++}
++
++impl FdLease {
++    fn file_ref(&self) -> &File {
++        self.file.as_ref().expect("lease holds file until drop")
++    }
++}
++
++impl Drop for FdLease {
++    fn drop(&mut self) {
++        // Drop the handle outside the pool lock before waking waiters.
++        let file = self.file.take();
++        drop(file);
++        let mut g = self.pool.state.lock();
++        if let Some(entry) = g.entries.get_mut(&self.key) {
++            entry.in_use = entry.in_use.saturating_sub(1);
++        }
++        g.active_leases = g.active_leases.saturating_sub(1);
++        self.pool.cv.notify_all();
++    }
++}
++
++fn clamp_to_os_nofile(requested: usize) -> usize {
++    #[cfg(unix)]
++    {
++        if let Ok((soft, _hard)) = rlimit::Resource::NOFILE.get() {
++            let safe = if soft > UNIX_NOFILE_SAFETY_MARGIN * 2 {
++                soft - UNIX_NOFILE_SAFETY_MARGIN
++            } else {
++                (soft / 2).max(1)
++            };
++            return requested.min(safe as usize).max(1);
++        }
++    }
++    requested.max(1)
++}
++
++/// Normalize and validate a torrent file's relative path against `root` without opening it.
++/// Rejects empty paths, NUL bytes, absolute paths, `..`, Windows prefixes, and symlinks.
++/// Returns the sanitized relative `PathBuf` (never including `root`).
++pub fn validate_storage_relative_path(root: &Path, rel: &Path) -> anyhow::Result<PathBuf> {
++    let raw = rel.to_string_lossy();
++    if raw.is_empty() || raw.contains('\0') {
++        anyhow::bail!("invalid empty or NUL relative path");
++    }
++    if rel.is_absolute() {
++        anyhow::bail!("relative path must not be absolute");
++    }
++    let mut cur = root.to_path_buf();
++    let mut clean_rel = PathBuf::new();
++    let mut saw_normal = false;
++    for comp in rel.components() {
++        match comp {
++            Component::Normal(part) => {
++                saw_normal = true;
++                cur.push(part);
++                clean_rel.push(part);
++                match std::fs::symlink_metadata(&cur) {
++                    Ok(meta) => {
++                        if meta.file_type().is_symlink() {
++                            anyhow::bail!("symlink encountered in storage path");
++                        }
++                    }
++                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++                    Err(e) => {
++                        return Err(e).context("error inspecting storage path component");
++                    }
++                }
++            }
++            Component::CurDir => {}
++            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
++                anyhow::bail!("unsafe path component in torrent relative path");
++            }
++        }
++    }
++    if !saw_normal {
++        anyhow::bail!("relative path contains no file component");
++    }
++    Ok(clean_rel)
++}
++
++pub fn check_relative_path_exists_nofollow(root: &Path, rel: &Path) -> anyhow::Result<bool> {
++    let full = root.join(rel);
++    match std::fs::symlink_metadata(&full) {
++        Ok(meta) => {
++            if meta.file_type().is_symlink() {
++                anyhow::bail!("refusing symlink at storage path");
++            }
++            Ok(true)
++        }
++        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
++        Err(e) => Err(e).context("error inspecting storage file"),
++    }
++}
++
++#[cfg(unix)]
++mod unix_fs {
++    use std::{
++        ffi::CString,
++        fs::File,
++        io,
++        os::unix::{ffi::OsStrExt, io::FromRawFd},
++        path::{Component, Path},
++    };
++
++    struct OwnedDirFd(libc::c_int);
++
++    impl Drop for OwnedDirFd {
++        fn drop(&mut self) {
++            // SAFETY: OwnedDirFd exclusively owns a valid open fd.
++            unsafe {
++                libc::close(self.0);
++            }
++        }
++    }
++
++    fn cstr(os: &std::ffi::OsStr) -> io::Result<CString> {
++        CString::new(os.as_bytes()).map_err(|_| {
++            io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte")
++        })
++    }
++
++    fn open_root_dir(root: &Path, create_root: bool) -> io::Result<OwnedDirFd> {
++        if create_root {
++            std::fs::create_dir_all(root)?;
++        }
++        let c = cstr(root.as_os_str())?;
++        // Refuse symlink leaf for the storage root itself (macOS /var ancestor symlinks remain valid).
++        // SAFETY: `c` is a valid NUL-terminated path.
++        let fd = unsafe {
++            libc::open(
++                c.as_ptr(),
++                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++            )
++        };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(OwnedDirFd(fd))
++    }
++
++    fn walk_parents(
++        root: &Path,
++        rel: &Path,
++        create_parents: bool,
++    ) -> io::Result<(OwnedDirFd, CString)> {
++        let mut parts: Vec<CString> = Vec::new();
++        for comp in rel.components() {
++            match comp {
++                Component::Normal(p) => parts.push(cstr(p)?),
++                Component::CurDir => {}
++                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
++                    return Err(io::Error::new(
++                        io::ErrorKind::InvalidInput,
++                        "unsafe path component",
++                    ));
++                }
++            }
++        }
++        let leaf = parts.pop().ok_or_else(|| {
++            io::Error::new(io::ErrorKind::InvalidInput, "empty relative path")
++        })?;
++        let mut dir = open_root_dir(root, create_parents)?;
++        for part in parts {
++            if create_parents {
++                // SAFETY: `dir.0` is a valid dirfd and `part` is NUL-terminated.
++                let rc = unsafe { libc::mkdirat(dir.0, part.as_ptr(), 0o700) };
++                if rc != 0 {
++                    let err = io::Error::last_os_error();
++                    if err.raw_os_error() != Some(libc::EEXIST) {
++                        return Err(err);
++                    }
++                }
++            }
++            // SAFETY: `dir.0` is a valid dirfd and `part` is NUL-terminated.
++            let next = unsafe {
++                libc::openat(
++                    dir.0,
++                    part.as_ptr(),
++                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++                )
++            };
++            if next < 0 {
++                return Err(io::Error::last_os_error());
++            }
++            dir = OwnedDirFd(next);
++        }
++        Ok((dir, leaf))
++    }
++
++    pub(super) fn open_relative_nofollow(
++        root: &Path,
++        rel: &Path,
++        for_write: bool,
++        create_new_only: bool,
++        create_if_missing: bool,
++    ) -> io::Result<File> {
++        let create_parents = for_write && (create_new_only || create_if_missing);
++        let (dir, leaf) = walk_parents(root, rel, create_parents)?;
++        let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
++        if !for_write {
++            flags |= libc::O_RDONLY;
++        } else if create_new_only {
++            flags |= libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
++        } else if create_if_missing {
++            flags |= libc::O_RDWR | libc::O_CREAT;
++        } else {
++            flags |= libc::O_RDWR;
++        }
++        // SAFETY: `dir.0` is a valid dirfd and `leaf` is NUL-terminated.
++        let fd = unsafe { libc::openat(dir.0, leaf.as_ptr(), flags, 0o600) };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        // SAFETY: `fd` is a newly opened descriptor owned exclusively by `File`.
++        let file = unsafe { File::from_raw_fd(fd) };
++        if !file.metadata()?.is_file() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "storage target is not a regular file",
++            ));
++        }
++        Ok(file)
++    }
++
++    pub(super) fn unlink_relative_nofollow(root: &Path, rel: &Path) -> io::Result<()> {
++        let (dir, leaf) = walk_parents(root, rel, false)?;
++        // SAFETY: `dir.0` is a valid dirfd and `leaf` is NUL-terminated.
++        let rc = unsafe { libc::unlinkat(dir.0, leaf.as_ptr(), 0) };
++        if rc != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    pub(super) fn rmdir_relative_nofollow(root: &Path, rel: &Path) -> io::Result<()> {
++        let (dir, leaf) = walk_parents(root, rel, false)?;
++        // SAFETY: `dir.0` is a valid dirfd and `leaf` is NUL-terminated.
++        let rc = unsafe { libc::unlinkat(dir.0, leaf.as_ptr(), libc::AT_REMOVEDIR) };
++        if rc != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    pub(super) fn is_empty_dir_nofollow(root: &Path, rel: &Path) -> io::Result<bool> {
++        let (dir, leaf) = walk_parents(root, rel, false)?;
++        // SAFETY: `dir.0` is a valid dirfd and `leaf` is NUL-terminated.
++        let fd = unsafe {
++            libc::openat(
++                dir.0,
++                leaf.as_ptr(),
++                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++            )
++        };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let dir_ptr = unsafe { libc::fdopendir(fd) };
++        if dir_ptr.is_null() {
++            let err = io::Error::last_os_error();
++            unsafe {
++                libc::close(fd);
++            }
++            return Err(err);
++        }
++        let mut empty = true;
++        loop {
++            let ent = unsafe { libc::readdir(dir_ptr) };
++            if ent.is_null() {
++                break;
++            }
++            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
++            if name != b"." && name != b".." {
++                empty = false;
++                break;
++            }
++        }
++        unsafe {
++            libc::closedir(dir_ptr);
++        }
++        Ok(empty)
++    }
++}
++
++pub fn open_pooled_file_relative(
++    root: &Path,
++    rel: &Path,
++    allow_overwrite: bool,
++    ever_opened: bool,
++    for_write: bool,
++) -> anyhow::Result<File> {
++    #[cfg(unix)]
++    {
++        let create_new_only = for_write && !allow_overwrite && !ever_opened;
++        let create_if_missing = for_write && allow_overwrite;
++        return unix_fs::open_relative_nofollow(
++            root,
++            rel,
++            for_write,
++            create_new_only,
++            create_if_missing,
++        )
++        .context("error opening storage file");
++    }
++    #[cfg(not(unix))]
++    {
++        let clean_rel = validate_storage_relative_path(root, rel)?;
++        let full_path = root.join(clean_rel);
++        let parent = full_path.parent().context("storage file missing parent")?;
++        if !parent.exists() {
++            if !for_write {
++                return Err(io::Error::new(
++                    io::ErrorKind::NotFound,
++                    "unselected or missing file",
++                )
++                .into());
++            }
++            std::fs::create_dir_all(parent).context("error creating storage directory")?;
++        }
++        let mut opts = std::fs::OpenOptions::new();
++        if !for_write {
++            opts.read(true);
++        } else if !allow_overwrite && !ever_opened {
++            opts.create_new(true).read(true).write(true);
++        } else if allow_overwrite {
++            opts.create(true).truncate(false).read(true).write(true);
++        } else {
++            opts.read(true).write(true);
++        }
++        opts.open(&full_path).context("error opening storage file")
++    }
++}
++
++pub fn remove_file_relative_nofollow(root: &Path, rel: &Path) -> anyhow::Result<()> {
++    #[cfg(unix)]
++    {
++        return unix_fs::unlink_relative_nofollow(root, rel)
++            .context("error removing storage file");
++    }
++    #[cfg(not(unix))]
++    {
++        let clean_rel = validate_storage_relative_path(root, rel)?;
++        Ok(std::fs::remove_file(root.join(clean_rel))?)
++    }
++}
++
++pub fn remove_empty_dir_relative_nofollow(root: &Path, rel: &Path) -> anyhow::Result<()> {
++    if rel.as_os_str().is_empty() {
++        let p = root;
++        if std::fs::symlink_metadata(p)?.file_type().is_symlink() || !p.is_dir() {
++            anyhow::bail!("storage root is not a real directory");
++        }
++        if std::fs::read_dir(p)?.count() == 0 {
++            std::fs::remove_dir(p).context("error removing empty storage root")?;
++        }
++        return Ok(());
++    }
++    #[cfg(unix)]
++    {
++        match unix_fs::is_empty_dir_nofollow(root, rel) {
++            Ok(true) => unix_fs::rmdir_relative_nofollow(root, rel)
++                .context("error removing empty storage dir"),
++            Ok(false) => Ok(()),
++            Err(e) => Err(e).context("error inspecting storage dir"),
++        }
++    }
++    #[cfg(not(unix))]
++    {
++        let clean_rel = validate_storage_relative_path(root, rel)?;
++        let path = root.join(clean_rel);
++        if !path.is_dir() {
++            anyhow::bail!("cannot remove dir: target is not a directory");
++        }
++        if std::fs::read_dir(&path)?.count() == 0 {
++            std::fs::remove_dir(&path).context("error removing empty storage dir")?;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::storage::filesystem::OurFileExt;
++    use std::sync::Barrier;
++    use std::sync::atomic::AtomicUsize;
++    use std::thread;
++
++    #[test]
++    fn pool_enforces_cap_and_closes_on_storage_close() {
++        let tmp = tempfile::tempdir().unwrap();
++        let pool = BoundedFdPool::with_timeout(4, Duration::from_secs(2));
++        let sgen = next_storage_gen();
++        let closed = Arc::new(AtomicBool::new(false));
++
++        let rels: Vec<PathBuf> = (0..32)
++            .map(|i| PathBuf::from(format!("f_{i}.bin")))
++            .collect();
++
++        for (i, r) in rels.iter().enumerate() {
++            pool.with_file(
++                1,
++                sgen,
++                &closed,
++                i,
++                true,
++                || open_pooled_file_relative(tmp.path(), r, false, false, true),
++                false,
++                |f| f.pwrite_all(0, &[i as u8; 16]),
++            )
++            .unwrap();
++        }
++
++        let st = pool.stats();
++        assert!(st.peak_open <= 4, "peak_open {} exceeded cap 4", st.peak_open);
++        assert_eq!(st.active_leases, 0);
++
++        for (i, r) in rels.iter().enumerate() {
++            let mut buf = [0u8; 16];
++            pool.with_file(
++                1,
++                sgen,
++                &closed,
++                i,
++                false,
++                || open_pooled_file_relative(tmp.path(), r, true, true, false),
++                false,
++                |f| f.pread_exact(0, &mut buf),
++            )
++            .unwrap();
++            assert_eq!(buf, [i as u8; 16]);
++        }
++
++        pool.close_storage(1, sgen, &closed);
++        let st = pool.stats();
++        assert_eq!(st.open_now, 0);
++        assert_eq!(st.active_leases, 0);
++
++        let err = pool
++            .with_file(
++                1,
++                sgen,
++                &closed,
++                0,
++                false,
++                || open_pooled_file_relative(tmp.path(), &rels[0], true, true, false),
++                false,
++                |_| Ok(()),
++            )
++            .unwrap_err();
++        assert!(err.to_string().contains("closed"));
++    }
++
++    #[test]
++    fn pool_returns_err_fd_limit_when_all_leases_held() {
++        let tmp = tempfile::tempdir().unwrap();
++        let pool = BoundedFdPool::with_timeout(2, Duration::from_millis(80));
++        let sgen = next_storage_gen();
++        let closed = Arc::new(AtomicBool::new(false));
++        let r0 = PathBuf::from("a.bin");
++        let r1 = PathBuf::from("b.bin");
++        let r2 = PathBuf::from("c.bin");
++
++        let barrier = Arc::new(Barrier::new(3));
++        let (done_tx, done_rx) = std::sync::mpsc::channel();
++        let p_a = Arc::clone(&pool);
++        let p_b = Arc::clone(&pool);
++        let c_a = Arc::clone(&closed);
++        let c_b = Arc::clone(&closed);
++        let b1 = Arc::clone(&barrier);
++        let b2 = Arc::clone(&barrier);
++        let root_a = tmp.path().to_path_buf();
++        let root_b = tmp.path().to_path_buf();
++        let t1 = thread::spawn(move || {
++            p_a.with_file(
++                1,
++                sgen,
++                &c_a,
++                0,
++                true,
++                || open_pooled_file_relative(&root_a, &r0, true, false, true),
++                false,
++                |_| {
++                    b1.wait();
++                    let _ = done_rx.recv();
++                    Ok(())
++                },
++            )
++            .unwrap();
++        });
++        let (done_tx2, done_rx2) = std::sync::mpsc::channel();
++        let t2 = thread::spawn(move || {
++            p_b.with_file(
++                1,
++                sgen,
++                &c_b,
++                1,
++                true,
++                || open_pooled_file_relative(&root_b, &r1, true, false, true),
++                false,
++                |_| {
++                    b2.wait();
++                    let _ = done_rx2.recv();
++                    Ok(())
++                },
++            )
++            .unwrap();
++        });
++
++        barrier.wait();
++        let err = pool
++            .with_file(
++                1,
++                sgen,
++                &closed,
++                2,
++                true,
++                || open_pooled_file_relative(tmp.path(), &r2, true, false, true),
++                false,
++                |_| Ok(()),
++            )
++            .unwrap_err();
++        assert!(is_resource_exhaustion_error(&err));
++        assert!(err.to_string().contains("ERR_FD_LIMIT"));
++        assert!(pool.stats().peak_open <= 2);
++
++        let _ = done_tx.send(());
++        let _ = done_tx2.send(());
++        t1.join().unwrap();
++        t2.join().unwrap();
++        pool.close_storage(1, sgen, &closed);
++        assert_eq!(pool.stats().open_now, 0);
++    }
++
++    #[test]
++    fn acquire_vs_close_storage_does_not_deadlock() {
++        let tmp = tempfile::tempdir().unwrap();
++        let pool = BoundedFdPool::with_timeout(2, Duration::from_secs(2));
++        let sgen = next_storage_gen();
++        let closed = Arc::new(AtomicBool::new(false));
++        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
++        let (release_tx, release_rx) = std::sync::mpsc::channel();
++
++        let p1 = Arc::clone(&pool);
++        let c1 = Arc::clone(&closed);
++        let root = tmp.path().to_path_buf();
++        let opener = thread::spawn(move || {
++            p1.with_file(
++                1,
++                sgen,
++                &c1,
++                0,
++                true,
++                || {
++                    entered_tx.send(()).unwrap();
++                    release_rx.recv().unwrap();
++                    open_pooled_file_relative(&root, Path::new("race.bin"), true, false, true)
++                },
++                false,
++                |_| Ok(()),
++            )
++        });
++
++        entered_rx.recv().unwrap();
++        let p2 = Arc::clone(&pool);
++        let c2 = Arc::clone(&closed);
++        let closer = thread::spawn(move || {
++            p2.close_storage(1, sgen, &c2);
++        });
++
++        // Give closer a chance to block on `reserved_by_storage`.
++        thread::sleep(Duration::from_millis(30));
++        release_tx.send(()).unwrap();
++
++        let open_res = opener.join().unwrap();
++        assert!(open_res.is_err());
++        closer.join().unwrap();
++        assert_eq!(pool.stats().open_now, 0);
++        assert_eq!(pool.stats().active_leases, 0);
++    }
++
++    #[test]
++    fn concurrent_cold_open_same_key_opens_once_even_at_cap_one() {
++        let tmp = tempfile::tempdir().unwrap();
++        let pool = BoundedFdPool::with_timeout(1, Duration::from_secs(2));
++        let sgen = next_storage_gen();
++        let closed = Arc::new(AtomicBool::new(false));
++        let opens = Arc::new(AtomicUsize::new(0));
++        let barrier = Arc::new(Barrier::new(2));
++
++        let mut threads = Vec::new();
++        for _ in 0..2 {
++            let p = Arc::clone(&pool);
++            let c = Arc::clone(&closed);
++            let o = Arc::clone(&opens);
++            let b = Arc::clone(&barrier);
++            let root = tmp.path().to_path_buf();
++            threads.push(thread::spawn(move || {
++                b.wait();
++                p.with_file(
++                    1,
++                    sgen,
++                    &c,
++                    0,
++                    true,
++                    || {
++                        o.fetch_add(1, Ordering::SeqCst);
++                        thread::sleep(Duration::from_millis(30));
++                        open_pooled_file_relative(&root, Path::new("same.bin"), true, false, true)
++                    },
++                    false,
++                    |f| f.pwrite_all(0, b"ok"),
++                )
++                .unwrap();
++            }));
++        }
++        for t in threads {
++            t.join().unwrap();
++        }
++        assert_eq!(opens.load(Ordering::SeqCst), 1);
++        assert_eq!(pool.stats().peak_open, 1);
++        assert_eq!(pool.stats().active_leases, 0);
++        pool.close_storage(1, sgen, &closed);
++    }
++
++    #[test]
++    fn evict_file_waits_for_inflight_open() {
++        let tmp = tempfile::tempdir().unwrap();
++        let pool = BoundedFdPool::with_timeout(2, Duration::from_secs(2));
++        let sgen = next_storage_gen();
++        let closed = Arc::new(AtomicBool::new(false));
++        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
++        let (release_tx, release_rx) = std::sync::mpsc::channel();
++        let evicted_done = Arc::new(AtomicBool::new(false));
++
++        let p1 = Arc::clone(&pool);
++        let c1 = Arc::clone(&closed);
++        let root = tmp.path().to_path_buf();
++        let t_open = thread::spawn(move || {
++            p1.with_file(
++                1,
++                sgen,
++                &c1,
++                7,
++                true,
++                || {
++                    entered_tx.send(()).unwrap();
++                    release_rx.recv().unwrap();
++                    open_pooled_file_relative(&root, Path::new("evict.bin"), true, false, true)
++                },
++                false,
++                |f| f.pwrite_all(0, b"hi"),
++            )
++            .unwrap();
++        });
++
++        entered_rx.recv().unwrap();
++        let p2 = Arc::clone(&pool);
++        let ed = Arc::clone(&evicted_done);
++        let t_evict = thread::spawn(move || {
++            p2.evict_file(1, sgen, 7);
++            ed.store(true, Ordering::Release);
++        });
++
++        thread::sleep(Duration::from_millis(30));
++        assert!(!evicted_done.load(Ordering::Acquire));
++        release_tx.send(()).unwrap();
++        t_open.join().unwrap();
++        t_evict.join().unwrap();
++        assert!(evicted_done.load(Ordering::Acquire));
++        assert_eq!(pool.stats().open_now, 0);
++        pool.close_storage(1, sgen, &closed);
++    }
++
++    #[test]
++    fn validate_path_and_nofollow_reject_escape_and_symlinks() {
++        let tmp = tempfile::tempdir().unwrap();
++        assert!(validate_storage_relative_path(tmp.path(), Path::new("../escape")).is_err());
++        assert!(validate_storage_relative_path(tmp.path(), Path::new("/etc/passwd")).is_err());
++        assert!(validate_storage_relative_path(tmp.path(), Path::new("")).is_err());
++        assert!(validate_storage_relative_path(tmp.path(), Path::new("dir/file.mkv")).is_ok());
++
++        #[cfg(unix)]
++        {
++            let target = tmp.path().join("real");
++            std::fs::create_dir(&target).unwrap();
++            let link = tmp.path().join("link");
++            std::os::unix::fs::symlink(&target, &link).unwrap();
++            assert!(
++                validate_storage_relative_path(tmp.path(), Path::new("link/file.mkv")).is_err()
++            );
++
++            // Dangling symlink MUST be rejected when allow_overwrite=false.
++            let outside = tmp.path().join("outside_victim.bin");
++            let dangling = tmp.path().join("dangling.bin");
++            std::os::unix::fs::symlink(&outside, &dangling).unwrap();
++            assert!(
++                open_pooled_file_relative(tmp.path(), Path::new("dangling.bin"), false, false, true)
++                    .is_err()
++            );
++            assert!(!outside.exists());
++
++            // Symlink swapped in before lazy reopen MUST be rejected.
++            let real_file = tmp.path().join("real_target.bin");
++            std::fs::write(&real_file, b"secret").unwrap();
++            let swapped = tmp.path().join("swapped.bin");
++            std::os::unix::fs::symlink(&real_file, &swapped).unwrap();
++            assert!(
++                open_pooled_file_relative(tmp.path(), Path::new("swapped.bin"), false, true, true)
++                    .is_err()
++            );
++            assert!(
++                open_pooled_file_relative(tmp.path(), Path::new("swapped.bin"), true, true, false)
++                    .is_err()
++            );
++        }
++    }
++}
+diff --git a/crates/librqbit/src/storage/filesystem/fs.rs b/crates/librqbit/src/storage/filesystem/fs.rs
+index 749e6af..62cd512 100644
+--- a/crates/librqbit/src/storage/filesystem/fs.rs
++++ b/crates/librqbit/src/storage/filesystem/fs.rs
+@@ -2,6 +2,10 @@ use std::{
+     fs::OpenOptions,
+     io::IoSlice,
+     path::{Path, PathBuf},
++    sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    },
+ };
+ 
+ use anyhow::Context;
+@@ -14,10 +18,27 @@ use crate::{
+ 
+ use crate::storage::{StorageFactory, TorrentStorage};
+ 
++use super::fd_pool::{
++    BoundedFdPool, FdPoolError, check_relative_path_exists_nofollow, next_storage_gen,
++    open_pooled_file_relative, remove_empty_dir_relative_nofollow, remove_file_relative_nofollow,
++    validate_storage_relative_path,
++};
+ use super::opened_file::OpenedFile;
+ 
+-#[derive(Default, Clone, Copy)]
+-pub struct FilesystemStorageFactory {}
++#[derive(Default, Clone)]
++pub struct FilesystemStorageFactory {
++    fd_pool: Option<(Arc<BoundedFdPool>, u64)>,
++}
++
++impl FilesystemStorageFactory {
++    /// Construct a factory backed by a shared bounded open-file descriptor pool.
++    /// Keeps the `FilesystemStorageFactory` TypeId intact for session persistence.
++    pub fn with_fd_pool(pool: Arc<BoundedFdPool>, scope_id: u64) -> Self {
++        Self {
++            fd_pool: Some((pool, scope_id)),
++        }
++    }
++}
+ 
+ impl StorageFactory for FilesystemStorageFactory {
+     type Storage = FilesystemStorage;
+@@ -30,22 +51,78 @@ impl StorageFactory for FilesystemStorageFactory {
+         Ok(FilesystemStorage {
+             output_folder: shared.options.output_folder.clone(),
+             opened_files: Default::default(),
++            pooled: self.fd_pool.as_ref().map(|(pool, scope_id)| PooledStorage {
++                pool: Arc::clone(pool),
++                scope_id: *scope_id,
++                storage_gen: next_storage_gen(),
++                closed: Arc::new(AtomicBool::new(false)),
++                entries: Vec::new(),
++            }),
+         })
+     }
+ 
+     fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+-        self.boxed()
++        self.clone().boxed()
+     }
+ }
+ 
++struct PooledFileEntry {
++    rel_path: PathBuf,
++    is_padding: bool,
++    allow_overwrite: bool,
++    ever_opened: AtomicBool,
++}
++
++impl PooledFileEntry {
++    fn clone_entry(&self) -> Self {
++        Self {
++            rel_path: self.rel_path.clone(),
++            is_padding: self.is_padding,
++            allow_overwrite: self.allow_overwrite,
++            ever_opened: AtomicBool::new(self.ever_opened.load(Ordering::Acquire)),
++        }
++    }
++}
++
++struct PooledStorage {
++    pool: Arc<BoundedFdPool>,
++    scope_id: u64,
++    storage_gen: u64,
++    closed: Arc<AtomicBool>,
++    entries: Vec<PooledFileEntry>,
++}
++
+ pub struct FilesystemStorage {
+     pub(crate) output_folder: PathBuf,
+     pub(crate) opened_files: Vec<OpenedFile>,
++    pooled: Option<PooledStorage>,
++}
++
++impl Drop for FilesystemStorage {
++    fn drop(&mut self) {
++        if let Some(p) = self.pooled.as_ref() {
++            p.pool.close_storage(p.scope_id, p.storage_gen, &p.closed);
++        }
++    }
+ }
+ 
+ impl FilesystemStorage {
+     #[allow(dead_code)]
+     pub(crate) fn take_fs(&self) -> anyhow::Result<Self> {
++        if let Some(p) = self.pooled.as_ref() {
++            p.pool.close_storage(p.scope_id, p.storage_gen, &p.closed);
++            return Ok(Self {
++                output_folder: self.output_folder.clone(),
++                opened_files: Vec::new(),
++                pooled: Some(PooledStorage {
++                    pool: Arc::clone(&p.pool),
++                    scope_id: p.scope_id,
++                    storage_gen: next_storage_gen(),
++                    closed: Arc::new(AtomicBool::new(false)),
++                    entries: p.entries.iter().map(|e| e.clone_entry()).collect(),
++                }),
++            });
++        }
+         Ok(Self {
+             opened_files: self
+                 .opened_files
+@@ -53,12 +130,40 @@ impl FilesystemStorage {
+                 .map(|f| f.take_clone())
+                 .collect::<anyhow::Result<Vec<_>>>()?,
+             output_folder: self.output_folder.clone(),
++            pooled: None,
+         })
+     }
+ }
+ 
+ impl TorrentStorage for FilesystemStorage {
+     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
++        if let Some(p) = self.pooled.as_ref() {
++            if p.closed.load(Ordering::Acquire) {
++                return Err(FdPoolError::StorageClosed.into());
++            }
++            let entry = p.entries.get(file_id).context("no such file")?;
++            if entry.is_padding {
++                anyhow::bail!("cannot read padding file");
++            }
++            return p.pool.with_file(
++                p.scope_id,
++                p.storage_gen,
++                &p.closed,
++                file_id,
++                false,
++                || {
++                    open_pooled_file_relative(
++                        &self.output_folder,
++                        &entry.rel_path,
++                        true,
++                        true,
++                        false,
++                    )
++                },
++                false,
++                |f| f.pread_exact(offset, buf),
++            );
++        }
+         self.opened_files
+             .get(file_id)
+             .context("no such file")?
+@@ -67,6 +172,35 @@ impl TorrentStorage for FilesystemStorage {
+     }
+ 
+     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
++        if let Some(p) = self.pooled.as_ref() {
++            if p.closed.load(Ordering::Acquire) {
++                return Err(FdPoolError::StorageClosed.into());
++            }
++            let entry = p.entries.get(file_id).context("no such file")?;
++            if entry.is_padding {
++                anyhow::bail!("cannot write padding file");
++            }
++            return p.pool.with_file(
++                p.scope_id,
++                p.storage_gen,
++                &p.closed,
++                file_id,
++                true,
++                || {
++                    let opened = open_pooled_file_relative(
++                        &self.output_folder,
++                        &entry.rel_path,
++                        entry.allow_overwrite,
++                        entry.ever_opened.load(Ordering::Acquire),
++                        true,
++                    )?;
++                    entry.ever_opened.store(true, Ordering::Release);
++                    Ok(opened)
++                },
++                true,
++                |f| f.pwrite_all(offset, buf),
++            );
++        }
+         let of = self.opened_files.get(file_id).context("no such file")?;
+         #[cfg(windows)]
+         return of.try_mark_sparse()?.pwrite_all(offset, buf);
+@@ -80,6 +214,35 @@ impl TorrentStorage for FilesystemStorage {
+         offset: u64,
+         bufs: [IoSlice<'_>; 2],
+     ) -> anyhow::Result<usize> {
++        if let Some(p) = self.pooled.as_ref() {
++            if p.closed.load(Ordering::Acquire) {
++                return Err(FdPoolError::StorageClosed.into());
++            }
++            let entry = p.entries.get(file_id).context("no such file")?;
++            if entry.is_padding {
++                anyhow::bail!("cannot write padding file");
++            }
++            return p.pool.with_file(
++                p.scope_id,
++                p.storage_gen,
++                &p.closed,
++                file_id,
++                true,
++                || {
++                    let opened = open_pooled_file_relative(
++                        &self.output_folder,
++                        &entry.rel_path,
++                        entry.allow_overwrite,
++                        entry.ever_opened.load(Ordering::Acquire),
++                        true,
++                    )?;
++                    entry.ever_opened.store(true, Ordering::Release);
++                    Ok(opened)
++                },
++                true,
++                |f| f.pwrite_all_vectored(offset, bufs),
++            );
++        }
+         let of = self.opened_files.get(file_id).context("no such file")?;
+         #[cfg(windows)]
+         return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
+@@ -87,11 +250,45 @@ impl TorrentStorage for FilesystemStorage {
+         return of.lock_read()?.pwrite_all_vectored(offset, bufs);
+     }
+ 
+-    fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
++    fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
++        if let Some(p) = self.pooled.as_ref() {
++            let clean_rel = validate_storage_relative_path(&self.output_folder, filename)?;
++            p.pool.evict_file(p.scope_id, p.storage_gen, file_id);
++            return remove_file_relative_nofollow(&self.output_folder, &clean_rel);
++        }
+         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
+     }
+ 
+     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
++        if let Some(p) = self.pooled.as_ref() {
++            if p.closed.load(Ordering::Acquire) {
++                return Err(FdPoolError::StorageClosed.into());
++            }
++            let entry = p.entries.get(file_id).context("no such file")?;
++            if entry.is_padding {
++                return Ok(());
++            }
++            return p.pool.with_file(
++                p.scope_id,
++                p.storage_gen,
++                &p.closed,
++                file_id,
++                true,
++                || {
++                    let opened = open_pooled_file_relative(
++                        &self.output_folder,
++                        &entry.rel_path,
++                        entry.allow_overwrite,
++                        entry.ever_opened.load(Ordering::Acquire),
++                        true,
++                    )?;
++                    entry.ever_opened.store(true, Ordering::Release);
++                    Ok(opened)
++                },
++                true,
++                |f| Ok(f.set_len(len)?),
++            );
++        }
+         let f = &self.opened_files.get(file_id).context("no such file")?;
+         #[cfg(windows)]
+         f.try_mark_sparse()?;
+@@ -99,17 +296,17 @@ impl TorrentStorage for FilesystemStorage {
+     }
+ 
+     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+-        Ok(Box::new(Self {
+-            opened_files: self
+-                .opened_files
+-                .iter()
+-                .map(|f| f.take_clone())
+-                .collect::<anyhow::Result<Vec<_>>>()?,
+-            output_folder: self.output_folder.clone(),
+-        }))
++        Ok(Box::new(self.take_fs()?))
+     }
+ 
+     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
++        if self.pooled.is_some() {
++            if path.as_os_str().is_empty() {
++                return remove_empty_dir_relative_nofollow(&self.output_folder, path);
++            }
++            let clean_rel = validate_storage_relative_path(&self.output_folder, path)?;
++            return remove_empty_dir_relative_nofollow(&self.output_folder, &clean_rel);
++        }
+         let path = self.output_folder.join(path);
+         if !path.is_dir() {
+             anyhow::bail!("cannot remove dir: {path:?} is not a directory")
+@@ -127,6 +324,45 @@ impl TorrentStorage for FilesystemStorage {
+         shared: &ManagedTorrentShared,
+         metadata: &TorrentMetadata,
+     ) -> anyhow::Result<()> {
++        if let Some(p) = self.pooled.as_mut() {
++            if let Ok(meta) = std::fs::symlink_metadata(&self.output_folder)
++                && (meta.file_type().is_symlink() || !meta.is_dir())
++            {
++                anyhow::bail!("storage output_folder must be a real non-symlink directory");
++            }
++            let mut entries = Vec::with_capacity(metadata.file_infos.len());
++            for file_details in metadata.file_infos.iter() {
++                if file_details.attrs.padding {
++                    entries.push(PooledFileEntry {
++                        rel_path: PathBuf::new(),
++                        is_padding: true,
++                        allow_overwrite: shared.options.allow_overwrite,
++                        ever_opened: AtomicBool::new(false),
++                    });
++                    continue;
++                }
++                let rel_path = validate_storage_relative_path(
++                    &self.output_folder,
++                    &file_details.relative_filename,
++                )?;
++                if !shared.options.allow_overwrite
++                    && check_relative_path_exists_nofollow(&self.output_folder, &rel_path)?
++                {
++                    anyhow::bail!(
++                        "refusing to overwrite existing file (allow_overwrite = false)"
++                    );
++                }
++                entries.push(PooledFileEntry {
++                    rel_path,
++                    is_padding: false,
++                    allow_overwrite: shared.options.allow_overwrite,
++                    ever_opened: AtomicBool::new(shared.options.allow_overwrite),
++                });
++            }
++            p.entries = entries;
++            return Ok(());
++        }
++
+         let mut files = Vec::<OpenedFile>::new();
+         for file_details in metadata.file_infos.iter() {
+             let mut full_path = self.output_folder.clone();
+@@ -167,3 +403,85 @@ impl TorrentStorage for FilesystemStorage {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pooled_storage_handles_1001_files_padding_take_and_missing_unselected() {
++        let tmp = tempfile::tempdir().unwrap();
++        let pool = BoundedFdPool::new(8);
++        let scope_id = 42;
++        let gen1 = next_storage_gen();
++
++        let mut entries = Vec::with_capacity(1002);
++        entries.push(PooledFileEntry {
++            rel_path: validate_storage_relative_path(tmp.path(), Path::new("video.mkv")).unwrap(),
++            is_padding: false,
++            allow_overwrite: false,
++            ever_opened: AtomicBool::new(false),
++        });
++        entries.push(PooledFileEntry {
++            rel_path: PathBuf::new(),
++            is_padding: true,
++            allow_overwrite: false,
++            ever_opened: AtomicBool::new(false),
++        });
++        for i in 0..1000 {
++            let rel = format!("attachments/att_{i:04}.bin");
++            entries.push(PooledFileEntry {
++                rel_path: validate_storage_relative_path(tmp.path(), Path::new(&rel)).unwrap(),
++                is_padding: false,
++                allow_overwrite: false,
++                ever_opened: AtomicBool::new(false),
++            });
++        }
++
++        let storage = FilesystemStorage {
++            output_folder: tmp.path().to_path_buf(),
++            opened_files: Vec::new(),
++            pooled: Some(PooledStorage {
++                pool: Arc::clone(&pool),
++                scope_id,
++                storage_gen: gen1,
++                closed: Arc::new(AtomicBool::new(false)),
++                entries,
++            }),
++        };
++
++        storage.pwrite_all(0, 0, b"VIDEO_HEADER_DATA").unwrap();
++        for idx in 2..1002usize {
++            let tag = (idx as u32).to_le_bytes();
++            storage.pwrite_all(idx, 0, &tag).unwrap();
++        }
++        assert!(storage.pwrite_all(1, 0, b"x").is_err());
++
++        let stats = pool.stats();
++        assert!(stats.peak_open > 0 && stats.peak_open <= 8, "peak {} invalid", stats.peak_open);
++        assert_eq!(stats.active_leases, 0);
++
++        let taken = storage.take_fs().unwrap();
++        assert!(storage.pread_exact(0, 0, &mut [0u8; 4]).is_err());
++
++        std::fs::remove_file(tmp.path().join("attachments/att_0999.bin")).unwrap();
++        assert!(taken.pread_exact(1001, 0, &mut [0u8; 4]).is_err());
++
++        let mut vbuf = [0u8; 17];
++        taken.pread_exact(0, 0, &mut vbuf).unwrap();
++        assert_eq!(&vbuf, b"VIDEO_HEADER_DATA");
++
++        let mut abuf = [0u8; 4];
++        taken.pread_exact(500, 0, &mut abuf).unwrap();
++        assert_eq!(abuf, (500u32).to_le_bytes());
++
++        // Writing back to an already-opened !allow_overwrite file after LRU eviction succeeds.
++        taken.pwrite_all(0, 0, b"VIDEO_UPDATED____").unwrap();
++
++        drop(taken);
++        drop(storage);
++        let final_stats = pool.stats();
++        assert_eq!(final_stats.open_now, 0);
++        assert_eq!(final_stats.active_leases, 0);
++    }
++}
+diff --git a/crates/librqbit/src/storage/filesystem/mod.rs b/crates/librqbit/src/storage/filesystem/mod.rs
+index 1e4b46f..69e13ba 100644
+--- a/crates/librqbit/src/storage/filesystem/mod.rs
++++ b/crates/librqbit/src/storage/filesystem/mod.rs
+@@ -1,6 +1,8 @@
++mod fd_pool;
+ mod fs;
+ mod opened_file;
+ mod sparse;
+ 
++pub use fd_pool::{BoundedFdPool, FdPoolError, FdPoolStats, is_disk_full_io_error, is_resource_exhaustion_error};
+ pub use fs::{FilesystemStorage, FilesystemStorageFactory};
+ pub use opened_file::OurFileExt;

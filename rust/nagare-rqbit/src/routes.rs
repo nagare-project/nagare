@@ -246,7 +246,47 @@ async fn h_admin_reconcile(
             "runtime is shutting down",
         );
     }
-    match state.runtime.recovery.lock().apply_reconcile(req) {
+    if req.instance != state.runtime.instance {
+        return json_error(StatusCode::CONFLICT, "ERR_CONFLICT", "instance mismatch");
+    }
+    let permitted_hashes: HashSet<String> = req
+        .permits
+        .iter()
+        .map(|p| p.infohash.trim().to_ascii_lowercase())
+        .collect();
+    let rt = Arc::clone(&state.runtime);
+    let inspect = tokio::task::spawn_blocking(move || {
+        rt.ensure_download_state_locked()?;
+        rt.inspect_quarantined_downloads(&permitted_hashes)
+    })
+    .await;
+    let quarantined = match inspect {
+        Ok(Ok(count)) => count,
+        Ok(Err(err)) => {
+            tracing::warn!("failed to inspect persisted download state: {err:#}");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_PERSISTENCE",
+                "persisted download state is unreadable or corrupt",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_INTERNAL",
+                "quarantine inspection task failed",
+            );
+        }
+    };
+    let reconcile_res = {
+        let mut rec = state.runtime.recovery.lock();
+        let res = rec.apply_reconcile(req);
+        if res.is_ok() {
+            state.runtime.set_quarantined_count(quarantined);
+        }
+        res
+    };
+    match reconcile_res {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => {
             let code = err.code();
@@ -971,6 +1011,27 @@ async fn forward_to_librqbit(
 
     let status = resp.status();
     if !status.is_success() && status != StatusCode::RANGE_NOT_SATISFIABLE {
+        if let Ok(bytes) = to_bytes(resp.into_body(), MAX_JSON_REWRITE_BYTES).await
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            match json.get("error_kind").and_then(|v| v.as_str()) {
+                Some("fd_limit") => {
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ERR_FD_LIMIT",
+                        "open file descriptor budget exhausted",
+                    );
+                }
+                Some("disk_full") => {
+                    return json_error(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        "ERR_DISK_FULL",
+                        "storage space exhausted",
+                    );
+                }
+                _ => {}
+            }
+        }
         let (code, msg) = static_error_for_status(status);
         return json_error(status, code, msg);
     }
@@ -1033,6 +1094,7 @@ mod tests {
             port_forwarding: false,
             build: String::new(),
             offline: true,
+            fd_limit: None,
         };
         NagareRuntime::new(cfg).unwrap()
     }

@@ -1,11 +1,16 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, bail};
 use librqbit::api::Api;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
+use librqbit::storage::StorageFactoryExt;
+use librqbit::storage::filesystem::{BoundedFdPool, FilesystemStorageFactory};
 use librqbit::{
     DhtSessionConfig, ListenerMode, ListenerOptions, Session, SessionOptions,
     SessionPersistenceConfig,
@@ -21,8 +26,27 @@ use crate::{BUILD_ID, PROTOCOL_VERSION};
 
 pub const MIN_TOKEN_LEN: usize = 32;
 pub const MIN_RATE_LIMIT_BPS: u32 = 16 * 1024;
+pub const SCOPE_STREAM_ID: u64 = 1;
+pub const SCOPE_DOWNLOAD_ID: u64 = 2;
+
+#[cfg(target_os = "android")]
+pub const DEFAULT_FD_POOL_LIMIT: usize = 32;
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_FD_POOL_LIMIT: usize = 64;
 
 const STREAM_DIR_LOCK_FILE: &str = ".nagare-stream.lock";
+const DOWNLOAD_STATE_LOCK_FILE: &str = ".download-state.lock";
+const CLEAN_MARKER_FILE: &str = "clean.marker";
+const CLEAN_MARKER_VERSION: u32 = 1;
+const MAX_CLEAN_MARKER_BYTES: u64 = 4096;
+const MAX_SESSION_JSON_BYTES: u64 = 16 * 1024 * 1024;
+static NEXT_MARKER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CleanMarker {
+    version: u32,
+    clean: bool,
+}
 
 #[derive(Clone, Deserialize)]
 pub struct StartupConfig {
@@ -39,6 +63,8 @@ pub struct StartupConfig {
     pub download_listen_port: u16,
     #[serde(default)]
     pub port_forwarding: bool,
+    #[serde(default)]
+    pub fd_limit: Option<usize>,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -82,11 +108,25 @@ pub struct ScopeHealth {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct RecoveryHealth {
     pub state: crate::recovery::RecoveryPhase,
+    #[serde(default)]
+    pub dirty_boot: bool,
+    #[serde(default)]
+    pub quarantined_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FdPoolHealth {
+    pub cap: usize,
+    pub open: usize,
+    pub peak: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct HealthResponse {
     pub protocol: u32,
     pub instance: String,
@@ -94,6 +134,7 @@ pub struct HealthResponse {
     pub stream: ScopeHealth,
     pub download: ScopeHealth,
     pub recovery: RecoveryHealth,
+    pub fd_pool: FdPoolHealth,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +173,9 @@ impl StartupConfig {
                 BUILD_ID,
                 self.build
             );
+        }
+        if self.fd_limit == Some(0) {
+            bail!("fd_limit must be greater than 0");
         }
 
         let stream_dir = validate_abs_dir_path(&self.stream_dir, "stream_dir")?;
@@ -259,33 +303,14 @@ fn open_lock_file_nofollow(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc_o_nofollow());
+        opts.custom_flags(unix_o_nofollow() | libc::O_CLOEXEC);
     }
     opts.open(path)
 }
 
 #[cfg(unix)]
-fn libc_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        0o400000
-    }
+fn unix_o_nofollow() -> i32 {
+    libc::O_NOFOLLOW
 }
 
 fn is_real_non_symlink_dir(path: &Path) -> bool {
@@ -369,6 +394,129 @@ fn acquire_stream_lock_and_sweep(stream_dir: &Path) -> anyhow::Result<Option<Fil
     Ok(Some(own_lock))
 }
 
+fn ensure_non_symlink_dir(dir: &Path, label: &str) -> anyhow::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("{label} must be a real non-symlink directory");
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("inspect {label}")),
+    }
+    fs::create_dir_all(dir).with_context(|| format!("create {label}"))?;
+    if !is_real_non_symlink_dir(dir) {
+        bail!("{label} must not be a symlink");
+    }
+    Ok(())
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW prevents following symlinks; O_NONBLOCK avoids hanging on FIFOs.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let f = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context("open file for bounded read"),
+    };
+    let meta = f.metadata().context("stat file for bounded read")?;
+    if !meta.is_file() {
+        bail!("expected regular file");
+    }
+    if meta.len() > max_bytes {
+        bail!("file exceeds maximum allowed size");
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .context("read bounded file")?;
+    if buf.len() as u64 > max_bytes {
+        bail!("file grew beyond maximum allowed size");
+    }
+    Ok(Some(buf))
+}
+
+fn write_clean_marker_atomic(state_dir: &Path, clean: bool) -> anyhow::Result<()> {
+    ensure_non_symlink_dir(state_dir, "download_state_dir")?;
+    let target = state_dir.join(CLEAN_MARKER_FILE);
+    let seq = NEXT_MARKER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!(
+        "{CLEAN_MARKER_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec(&CleanMarker {
+        version: CLEAN_MARKER_VERSION,
+        clean,
+    })
+    .context("encode clean marker")?;
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).context("open temp clean marker")?;
+    if let Err(err) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(err).context("write/sync temp clean marker");
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).context("rename clean marker");
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(state_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn acquire_download_state_lock_and_mark_dirty(state_dir: &Path) -> anyhow::Result<(File, bool)> {
+    ensure_non_symlink_dir(state_dir, "download_state_dir")?;
+    let lock_path = state_dir.join(DOWNLOAD_STATE_LOCK_FILE);
+    let lock = open_lock_file_nofollow(&lock_path).context("open download state lock")?;
+    lock.try_lock()
+        .context("download_state_dir is already locked by another instance")?;
+
+    let marker_path = state_dir.join(CLEAN_MARKER_FILE);
+    let session_path = state_dir.join("session.json");
+    let marker_bytes = match read_regular_file_bounded(&marker_path, MAX_CLEAN_MARKER_BYTES) {
+        Ok(b) => b,
+        Err(_) => {
+            // Corrupt/oversized/symlink marker is treated as dirty.
+            write_clean_marker_atomic(state_dir, false)?;
+            return Ok((lock, true));
+        }
+    };
+    let dirty_boot = match marker_bytes {
+        None => {
+            // Brand-new state directory with neither marker nor session.json is clean.
+            // Missing marker alongside an existing session.json forces full recheck.
+            fs::symlink_metadata(&session_path).is_ok()
+        }
+        Some(buf) => {
+            let was_clean = serde_json::from_slice::<CleanMarker>(&buf)
+                .ok()
+                .is_some_and(|m| m.version == CLEAN_MARKER_VERSION && m.clean);
+            !was_clean
+        }
+    };
+
+    // Must persist dirty marker before allowing any download writes.
+    write_clean_marker_atomic(state_dir, false)?;
+    Ok((lock, dirty_boot))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingLimits {
     pub download_bps: Option<u32>,
@@ -388,6 +536,11 @@ pub struct NagareRuntime {
     pub port_forwarding: bool,
     pub offline: bool,
 
+    pub fd_pool: Arc<BoundedFdPool>,
+    pub dirty_boot: AtomicBool,
+    pub download_opened: AtomicBool,
+    pub quarantined_count: AtomicUsize,
+
     pub cancel: CancellationToken,
     pub recovery: Mutex<RecoveryState>,
     pub pending_limits: Mutex<PendingLimits>,
@@ -396,12 +549,21 @@ pub struct NagareRuntime {
     stream_slot: AsyncMutex<Option<ManagedSession>>,
     download_slot: AsyncMutex<Option<ManagedSession>>,
     _stream_lock: Mutex<Option<File>>,
+    _download_lock: Mutex<Option<File>>,
 }
 
 impl NagareRuntime {
     pub fn new(config: StartupConfig) -> anyhow::Result<Arc<Self>> {
         let paths = config.validate()?;
         let lock_file = acquire_stream_lock_and_sweep(&paths.stream_dir)?;
+        let (download_lock, dirty_boot) = if paths.download_state_dir.exists() {
+            let (l, d) = acquire_download_state_lock_and_mark_dirty(&paths.download_state_dir)?;
+            (Some(l), d)
+        } else {
+            (None, false)
+        };
+        let requested_fd_limit = config.fd_limit.unwrap_or(DEFAULT_FD_POOL_LIMIT).max(1);
+        let fd_pool = BoundedFdPool::new(requested_fd_limit);
         let instance = config.instance.trim().to_owned();
 
         Ok(Arc::new(Self {
@@ -411,6 +573,10 @@ impl NagareRuntime {
             download_listen_port: config.download_listen_port,
             port_forwarding: config.port_forwarding,
             offline: config.offline,
+            fd_pool,
+            dirty_boot: AtomicBool::new(dirty_boot),
+            download_opened: AtomicBool::new(false),
+            quarantined_count: AtomicUsize::new(0),
             cancel: CancellationToken::new(),
             recovery: Mutex::new(RecoveryState::new(String::new())),
             pending_limits: Mutex::new(PendingLimits::default()),
@@ -418,8 +584,21 @@ impl NagareRuntime {
             stream_slot: AsyncMutex::new(None),
             download_slot: AsyncMutex::new(None),
             _stream_lock: Mutex::new(lock_file),
+            _download_lock: Mutex::new(download_lock),
         })
         .with_recovery_instance())
+    }
+
+    pub fn ensure_download_state_locked(&self) -> anyhow::Result<()> {
+        let mut guard = self._download_lock.lock();
+        if guard.is_some() {
+            return Ok(());
+        }
+        let (lock, dirty_boot) =
+            acquire_download_state_lock_and_mark_dirty(&self.paths.download_state_dir)?;
+        self.dirty_boot.store(dirty_boot, Ordering::Release);
+        *guard = Some(lock);
+        Ok(())
     }
 
     fn with_recovery_instance(self: Arc<Self>) -> Arc<Self> {
@@ -456,6 +635,7 @@ impl NagareRuntime {
             .map(|m| m.session.with_torrents(|it| it.count()))
             .unwrap_or(0);
         let recovery_phase = self.recovery.lock().phase();
+        let fd_stats = self.fd_pool.stats();
 
         HealthResponse {
             protocol: PROTOCOL_VERSION,
@@ -479,6 +659,13 @@ impl NagareRuntime {
             },
             recovery: RecoveryHealth {
                 state: recovery_phase,
+                dirty_boot: self.dirty_boot.load(Ordering::Acquire),
+                quarantined_count: self.quarantined_count.load(Ordering::Acquire),
+            },
+            fd_pool: FdPoolHealth {
+                cap: fd_stats.cap,
+                open: fd_stats.open_now,
+                peak: fd_stats.peak_open,
             },
         }
     }
@@ -522,6 +709,10 @@ impl NagareRuntime {
             disable_local_service_discovery: true,
             fastresume: false,
             persistence: None,
+            default_storage_factory: Some(
+                FilesystemStorageFactory::with_fd_pool(Arc::clone(&self.fd_pool), SCOPE_STREAM_ID)
+                    .boxed(),
+            ),
             listen: if self.offline {
                 None
             } else {
@@ -562,10 +753,12 @@ impl NagareRuntime {
             return Ok(m.api.clone());
         }
 
-        fs::create_dir_all(&self.paths.download_dir).context("create download dir")?;
-        fs::create_dir_all(&self.paths.download_state_dir).context("create download state dir")?;
-        fs::create_dir_all(&self.paths.download_dht_dir).context("create download dht dir")?;
+        self.ensure_download_state_locked()?;
+        ensure_non_symlink_dir(&self.paths.download_dir, "download_dir")?;
+        ensure_non_symlink_dir(&self.paths.download_state_dir, "download_state_dir")?;
+        ensure_non_symlink_dir(&self.paths.download_dht_dir, "download_dht_dir")?;
 
+        let dirty_boot = self.dirty_boot.load(Ordering::Acquire);
         let limits = *self.pending_limits.lock();
         let dht_file = self.paths.download_dht_dir.join("dht.json");
         let opts = SessionOptions {
@@ -582,10 +775,22 @@ impl NagareRuntime {
             },
             disable_trackers: self.offline,
             disable_local_service_discovery: true,
+            // Keep fastresume enabled so .bitv persistence stays active for the session;
+            // dirty boots force a one-time full SHA-1 recheck per hash without disabling writes.
             fastresume: true,
+            force_initial_recheck_once: dirty_boot,
             persistence: Some(SessionPersistenceConfig::Json {
                 folder: Some(self.paths.download_state_dir.clone()),
             }),
+            skip_persistence_auto_restore: true,
+            propagate_persistence_errors: true,
+            default_storage_factory: Some(
+                FilesystemStorageFactory::with_fd_pool(
+                    Arc::clone(&self.fd_pool),
+                    SCOPE_DOWNLOAD_ID,
+                )
+                .boxed(),
+            ),
             listen: if self.offline {
                 None
             } else {
@@ -620,6 +825,7 @@ impl NagareRuntime {
             session,
             api: api.clone(),
         });
+        self.download_opened.store(true, Ordering::Release);
         info!("download session initialized");
         Ok(api)
     }
@@ -645,7 +851,68 @@ impl NagareRuntime {
         }
     }
 
-    /// Graceful shutdown: reject new writes, cancel tasks, stop sessions, release locks.
+    /// Inspect persisted download snapshots after reconcile and count any
+    /// unpermitted residual entries as quarantined without restoring or deleting them.
+    pub fn inspect_quarantined_downloads(
+        &self,
+        permitted_hashes: &HashSet<String>,
+    ) -> anyhow::Result<usize> {
+        let session_json = self.paths.download_state_dir.join("session.json");
+        let Some(bytes) = read_regular_file_bounded(&session_json, MAX_SESSION_JSON_BYTES)
+            .context("read session.json for quarantine inspection")?
+        else {
+            return Ok(0);
+        };
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .context("parse session.json for quarantine inspection")?;
+        let Some(torrents) = val.get("torrents").and_then(|v| v.as_object()) else {
+            bail!("session.json missing 'torrents' object");
+        };
+        let mut quarantined = 0usize;
+        for item in torrents.values() {
+            if let Some(hash) = item.get("info_hash").and_then(|v| v.as_str()) {
+                if !permitted_hashes.contains(&hash.to_ascii_lowercase()) {
+                    quarantined += 1;
+                }
+            } else {
+                quarantined += 1;
+            }
+        }
+        Ok(quarantined)
+    }
+
+    pub fn set_quarantined_count(&self, count: usize) {
+        self.quarantined_count.store(count, Ordering::Release);
+    }
+
+    fn all_persisted_hashes_rechecked(&self, rechecked: &HashSet<String>) -> bool {
+        let session_json = self.paths.download_state_dir.join("session.json");
+        let Ok(opt) = read_regular_file_bounded(&session_json, MAX_SESSION_JSON_BYTES) else {
+            return false;
+        };
+        let Some(bytes) = opt else {
+            return true;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let Some(torrents) = val.get("torrents").and_then(|v| v.as_object()) else {
+            return false;
+        };
+        for item in torrents.values() {
+            let Some(hash) = item.get("info_hash").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            if !rechecked.contains(&hash.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Graceful shutdown: reject new writes, pause & flush downloads, stop sessions,
+    /// write clean marker only if every download pause+flush succeeded and any prior
+    /// dirty boot has been opened and all persisted torrents rechecked, then release locks.
     pub async fn shutdown(&self) {
         {
             let mut flag = self.shutting_down.lock();
@@ -660,11 +927,55 @@ impl NagareRuntime {
         if let Some(m) = stream {
             m.session.stop().await;
         }
+
+        let mut all_clean = true;
+        let mut rechecked_set = HashSet::new();
         let download = self.download_slot.lock().await.take();
         if let Some(m) = download {
+            let handles: Vec<_> = m
+                .session
+                .with_torrents(|it| it.map(|(_, h)| h.clone()).collect());
+            for handle in handles {
+                if handle.is_initializing() || handle.is_error() {
+                    // Unfinished initial check or error state cannot be considered cleanly persisted.
+                    all_clean = false;
+                    continue;
+                }
+                if !handle.is_paused() {
+                    if let Err(err) = m.session.pause(&handle).await {
+                        warn!(
+                            id = handle.id(),
+                            "failed to pause and flush download on shutdown: {err}"
+                        );
+                        all_clean = false;
+                    }
+                } else if let Err(err) = handle.flush_bitv_sync().await {
+                    // Even already-paused handles may have failed a prior flush.
+                    warn!(
+                        id = handle.id(),
+                        "failed to flush paused download bitfield on shutdown: {err}"
+                    );
+                    all_clean = false;
+                }
+            }
+            rechecked_set.extend(m.session.rechecked_hash_hexes());
             m.session.stop().await;
         }
-        // Release stream directory lock only after the stream session stops.
+
+        let has_download_lock = self._download_lock.lock().is_some();
+        let dirty_resolved = !self.dirty_boot.load(Ordering::Acquire)
+            || (self.download_opened.load(Ordering::Acquire)
+                && self.all_persisted_hashes_rechecked(&rechecked_set));
+        if has_download_lock
+            && all_clean
+            && dirty_resolved
+            && let Err(err) = write_clean_marker_atomic(&self.paths.download_state_dir, true)
+        {
+            warn!("failed to write clean shutdown marker: {err}");
+        }
+
+        // Release directory locks only after sessions stop.
+        let _ = self._download_lock.lock().take();
         let _ = self._stream_lock.lock().take();
     }
 }
@@ -693,6 +1004,7 @@ mod tests {
             download_dht_dir: tmp.join("data/rqbit-v2/dht").to_string_lossy().into_owned(),
             download_listen_port: 0,
             port_forwarding: false,
+            fd_limit: None,
             build: String::new(),
             offline: true,
         }

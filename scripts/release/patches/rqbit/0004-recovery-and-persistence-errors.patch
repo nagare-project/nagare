@@ -1,0 +1,1219 @@
+diff --git a/crates/librqbit/src/bitv.rs b/crates/librqbit/src/bitv.rs
+index ad8e122..8d679ac 100644
+--- a/crates/librqbit/src/bitv.rs
++++ b/crates/librqbit/src/bitv.rs
+@@ -1,10 +1,17 @@
+-use std::path::PathBuf;
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, AtomicU64, Ordering},
++};
+ 
+ use anyhow::Context;
+ use bitvec::{boxed::BitBox, order::Msb0, slice::BitSlice, vec::BitVec};
+ use tracing::debug_span;
+ 
+-use crate::{spawn_utils::BlockingSpawner, storage::filesystem::OurFileExt};
++use crate::spawn_utils::BlockingSpawner;
++
++static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+ 
+ pub trait BitV: Send + Sync {
+     fn as_slice(&self) -> &BitSlice<u8, Msb0>;
+@@ -12,25 +19,41 @@ pub trait BitV: Send + Sync {
+     fn into_dyn(self) -> Box<dyn BitV>;
+     fn as_bytes(&self) -> &[u8];
+     fn flush(&mut self, flush_async: bool) -> anyhow::Result<()>;
++    /// Stop any background or drop-time persistence writes for this bitfield.
++    fn abort_persistence(&mut self) {}
++    /// Queue a flush and return an optional receiver that resolves once synced and renamed.
++    fn flush_with_ack(
++        &mut self,
++    ) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>> {
++        self.flush(false)?;
++        Ok(None)
++    }
+ }
+ 
+ pub type BoxBitV = Box<dyn BitV>;
+ 
+ struct DiskFlushRequest {
+     snapshot: BitBox<u8, Msb0>,
++    ack: Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>,
+ }
+ 
+ pub struct DiskBackedBitV {
+     bv: BitBox<u8, Msb0>,
+     flush_tx: tokio::sync::mpsc::UnboundedSender<DiskFlushRequest>,
++    aborted: Arc<AtomicBool>,
++    write_gate: Arc<parking_lot::Mutex<()>>,
+ }
+ 
+ impl Drop for DiskBackedBitV {
+     fn drop(&mut self) {
++        if self.aborted.load(Ordering::Acquire) {
++            return;
++        }
+         if self
+             .flush_tx
+             .send(DiskFlushRequest {
+                 snapshot: self.bv.clone(),
++                ack: None,
+             })
+             .is_err()
+         {
+@@ -39,6 +62,44 @@ impl Drop for DiskBackedBitV {
+     }
+ }
+ 
++pub(crate) fn write_file_atomic_nofollow(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
++    let parent = target.parent().context("target file missing parent dir")?;
++    let name = target
++        .file_name()
++        .context("target file missing file name")?
++        .to_string_lossy();
++    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
++    let tmp = parent.join(format!("{name}.tmp.{}.{seq}", std::process::id()));
++
++    let mut opts = std::fs::OpenOptions::new();
++    opts.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
++        opts.mode(0o600);
++    }
++
++    let mut f = opts
++        .open(&tmp)
++        .with_context(|| format!("error opening temp file {tmp:?}"))?;
++    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
++        drop(f);
++        let _ = std::fs::remove_file(&tmp);
++        return Err(e).with_context(|| format!("error writing/syncing temp file {tmp:?}"));
++    }
++    drop(f);
++    if let Err(e) = std::fs::rename(&tmp, target) {
++        let _ = std::fs::remove_file(&tmp);
++        return Err(e).with_context(|| format!("error renaming {tmp:?} to {target:?}"));
++    }
++    #[cfg(unix)]
++    if let Ok(dir) = std::fs::File::open(parent) {
++        let _ = dir.sync_all();
++    }
++    Ok(())
++}
++
+ // NOTE on mmap. rqbit used it for a while, but it has issues on slow disks.
+ // We want writes to bitv to be instant in RAM. However when disk is slow, occasionally
+ // the writes stall which blocks the executor.
+@@ -49,17 +110,10 @@ impl DiskBackedBitV {
+             .await
+             .with_context(|| format!("error reading {filename:?}"))?;
+         let bv = BitVec::from_vec(buf).into_boxed_bitslice();
+-
+-        // blocking file to avoid double-buffering and double-memcpy
+-        let file = spawner
+-            .block_in_place_with_semaphore(|| {
+-                std::fs::OpenOptions::new()
+-                    .write(true)
+-                    .create(false)
+-                    .open(&filename)
+-            })
+-            .await
+-            .with_context(|| format!("error opening {filename:?}"))?;
++        let aborted = Arc::new(AtomicBool::new(false));
++        let aborted_bg = Arc::clone(&aborted);
++        let write_gate = Arc::new(parking_lot::Mutex::new(()));
++        let write_gate_bg = Arc::clone(&write_gate);
+ 
+         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DiskFlushRequest>();
+         librqbit_core::spawn_utils::spawn(
+@@ -70,35 +124,63 @@ impl DiskBackedBitV {
+                     let Some(mut req) = rx.recv().await else {
+                         break;
+                     };
+-                    while let Ok(r) = rx.try_recv() {
++                    let mut acks = Vec::new();
++                    if let Some(a) = req.ack.take() {
++                        acks.push(a);
++                    }
++                    while let Ok(mut r) = rx.try_recv() {
++                        if let Some(a) = r.ack.take() {
++                            acks.push(a);
++                        }
+                         req = r;
+                     }
+ 
+-                    if let Err(e) = spawner
+-                        .block_in_place_with_semaphore(|| {
+-                            file.pwrite_all(0, req.snapshot.as_raw_slice())
++                    let snapshot = req.snapshot;
++                    let target = filename.clone();
++                    let aborted_inner = Arc::clone(&aborted_bg);
++                    let gate_inner = Arc::clone(&write_gate_bg);
++                    let write_res = spawner
++                        .block_in_place_with_semaphore(move || {
++                            // Serialize abort with check+rename so deleting a file after
++                            // abort_persistence() returns can never resurrect it.
++                            let _g = gate_inner.lock();
++                            if aborted_inner.load(Ordering::Acquire) {
++                                return Err(anyhow::anyhow!("bitv persistence aborted"));
++                            }
++                            write_file_atomic_nofollow(&target, snapshot.as_raw_slice())
+                         })
+-                        .await
+-                    {
+-                        tracing::error!(?filename, "error writing to bitv: {e:#}");
+-                        if let Err(e) = tokio::fs::remove_file(&filename).await {
+-                            tracing::error!(?filename, "error removing bitv: {e:#}");
+-                        }
+-                        break;
+-                    }
++                        .await;
+ 
+-                    if let Err(e) = spawner
+-                        .block_in_place_with_semaphore(|| file.sync_all())
+-                        .await
+-                    {
+-                        tracing::error!(?filename, "error fsyncing bitv: {e:#}");
++                    match write_res {
++                        Ok(()) => {
++                            for a in acks {
++                                let _ = a.send(Ok(()));
++                            }
++                        }
++                        Err(e) => {
++                            if !aborted_bg.load(Ordering::Acquire) {
++                                tracing::error!(?filename, "error writing bitv atomically: {e:#}");
++                            }
++                            let msg = format!("{e:#}");
++                            for a in acks {
++                                let _ = a.send(Err(anyhow::anyhow!("{msg}")));
++                            }
++                            if aborted_bg.load(Ordering::Acquire) {
++                                break;
++                            }
++                        }
+                     }
+                 }
+ 
+                 Ok::<_, anyhow::Error>(())
+             },
+         );
+-        Ok(Self { bv, flush_tx: tx })
++        Ok(Self {
++            bv,
++            flush_tx: tx,
++            aborted,
++            write_gate,
++        })
+     }
+ }
+ 
+@@ -139,12 +221,38 @@ impl BitV for DiskBackedBitV {
+     }
+ 
+     fn flush(&mut self, _flush_async: bool) -> anyhow::Result<()> {
++        if self.aborted.load(Ordering::Acquire) {
++            return Ok(());
++        }
+         let req = DiskFlushRequest {
+             snapshot: self.bv.clone(),
++            ack: None,
+         };
+         self.flush_tx.send(req).context("flusher task is dead")
+     }
+ 
++    fn abort_persistence(&mut self) {
++        // Holding write_gate ensures any in-flight write+rename finishes before we return.
++        let _g = self.write_gate.lock();
++        self.aborted.store(true, Ordering::Release);
++    }
++
++    fn flush_with_ack(
++        &mut self,
++    ) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>> {
++        if self.aborted.load(Ordering::Acquire) {
++            return Ok(None);
++        }
++        let (tx, rx) = tokio::sync::oneshot::channel();
++        self.flush_tx
++            .send(DiskFlushRequest {
++                snapshot: self.bv.clone(),
++                ack: Some(tx),
++            })
++            .context("flusher task is dead")?;
++        Ok(Some(rx))
++    }
++
+     fn into_dyn(self) -> Box<dyn BitV> {
+         Box::new(self)
+     }
+@@ -167,7 +275,46 @@ impl BitV for Box<dyn BitV> {
+         (**self).flush(flush_async)
+     }
+ 
++    fn abort_persistence(&mut self) {
++        (**self).abort_persistence()
++    }
++
++    fn flush_with_ack(
++        &mut self,
++    ) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>> {
++        (**self).flush_with_ack()
++    }
++
+     fn into_dyn(self) -> Box<dyn BitV> {
+         self
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn disk_backed_bitv_flush_ack_and_abort_prevents_resurrection() {
++        let tmp = tempfile::tempdir().unwrap();
++        let path = tmp.path().join("abc.bitv");
++        std::fs::write(&path, [0u8; 4]).unwrap();
++
++        let spawner = BlockingSpawner::new(2);
++        let mut bv = DiskBackedBitV::new(path.clone(), spawner).await.unwrap();
++        bv.as_slice_mut().set(0, true);
++        let rx = bv.flush_with_ack().unwrap().expect("expected ack channel");
++        rx.await.unwrap().unwrap();
++        assert_eq!(std::fs::read(&path).unwrap()[0], 0b1000_0000);
++
++        // Queue a flush and immediately abort synchronously: once abort returns, removing
++        // the file must never be undone by the queued flush.
++        bv.as_slice_mut().set(1, true);
++        let aborted_rx = bv.flush_with_ack().unwrap().expect("expected ack channel");
++        bv.abort_persistence();
++        std::fs::remove_file(&path).unwrap();
++        assert!(aborted_rx.await.unwrap().is_err());
++        drop(bv);
++        assert!(!path.exists(), "aborted bitv must not resurrect file");
++    }
++}
+diff --git a/crates/librqbit/src/piece_tracker.rs b/crates/librqbit/src/piece_tracker.rs
+--- a/crates/librqbit/src/piece_tracker.rs
++++ b/crates/librqbit/src/piece_tracker.rs
+@@ -441,6 +441,11 @@ impl PieceTracker {
+     pub fn flush_have_pieces(&mut self, flush_async: bool) -> anyhow::Result<()> {
+         self.chunks.get_have_pieces_mut().flush(flush_async)
+     }
++
++    /// Stop background and drop-time persistence writes for the have pieces bitfield.
++    pub fn abort_have_pieces_persistence(&mut self) {
++        self.chunks.get_have_pieces_mut().abort_persistence();
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/librqbit/src/session.rs b/crates/librqbit/src/session.rs
+index 5e02415..dcb7eb2 100644
+--- a/crates/librqbit/src/session.rs
++++ b/crates/librqbit/src/session.rs
+@@ -25,7 +25,9 @@ use crate::{
+     merge_streams::merge_streams,
+     peer_connection::PeerConnectionOptions,
+     read_buf::ReadBuf,
+-    session_persistence::{SessionPersistenceStore, json::JsonSessionPersistenceStore},
++    session_persistence::{
++        SerializedTorrent, SessionPersistenceStore, json::JsonSessionPersistenceStore,
++    },
+     session_stats::SessionStats,
+     spawn_utils::BlockingSpawner,
+     storage::{
+@@ -130,6 +132,9 @@ pub struct Session {
+     peer_opts: PeerConnectionOptions,
+     default_storage_factory: Option<BoxStorageFactory>,
+     persistence: Option<Arc<dyn SessionPersistenceStore>>,
++    propagate_persistence_errors: bool,
++    force_initial_recheck_once: bool,
++    rechecked_hashes: parking_lot::Mutex<HashSet<Id20>>,
+     trackers: HashSet<url::Url>,
+ 
+     lsd: Option<LocalServiceDiscovery>,
+@@ -486,6 +491,17 @@ pub struct SessionOptions {
+     /// Override the client name and version used in User-Agent headers and
+     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
+     pub client_name_and_version: Option<String>,
++
++    /// When true, do not automatically restore persisted torrents during Session startup.
++    /// The host controls which persisted torrents are restored.
++    pub skip_persistence_auto_restore: bool,
++
++    /// When true, propagate persistence update and delete errors instead of only logging them.
++    pub propagate_persistence_errors: bool,
++
++    /// When true, force a one-time full initial checksum verification per torrent hash
++    /// while keeping `.bitv` persistence enabled for the remainder of the session.
++    pub force_initial_recheck_once: bool,
+ }
+ 
+ impl Default for SessionOptions {
+@@ -514,6 +530,9 @@ impl Default for SessionOptions {
+             disable_local_service_discovery: false,
+             ipv4_only: false,
+             client_name_and_version: None,
++            skip_persistence_auto_restore: false,
++            propagate_persistence_errors: false,
++            force_initial_recheck_once: false,
+         }
+     }
+ }
+@@ -784,8 +803,15 @@ impl Session {
+                 }
+             };
+ 
++            let skip_persistence_auto_restore = opts.skip_persistence_auto_restore;
++            let propagate_persistence_errors = opts.propagate_persistence_errors;
++            let force_initial_recheck_once = opts.force_initial_recheck_once;
++
+             let session = Arc::new(Self {
+                 persistence,
++                propagate_persistence_errors,
++                force_initial_recheck_once,
++                rechecked_hashes: parking_lot::Mutex::new(HashSet::new()),
+                 bitv_factory,
+                 peer_id,
+                 dht,
+@@ -868,36 +894,38 @@ impl Session {
+             if let Some(persistence) = session.persistence.as_ref() {
+                 info!("will use {persistence:?} for session persistence");
+ 
+-                let mut ps = persistence.stream_all().await?;
+-                let mut added_all = false;
+-                let mut futs = FuturesUnordered::new();
++                if !skip_persistence_auto_restore {
++                    let mut ps = persistence.stream_all().await?;
++                    let mut added_all = false;
++                    let mut futs = FuturesUnordered::new();
+ 
+-                while !added_all || !futs.is_empty() {
+-                    // NOTE: this closure exists purely to workaround rustfmt screwing up when inlining it.
+-                    let add_torrent_span = |info_hash: &Id20| -> tracing::Span {
+-                        debug_span!(parent: session.rs(), "add_torrent", info_hash=?info_hash)
+-                    };
+-                    tokio::select! {
+-                        Some(res) = futs.next(), if !futs.is_empty() => {
+-                            if let Err(e) = res {
+-                                error!("error adding torrent to session: {e:#}");
++                    while !added_all || !futs.is_empty() {
++                        // NOTE: this closure exists purely to workaround rustfmt screwing up when inlining it.
++                        let add_torrent_span = |info_hash: &Id20| -> tracing::Span {
++                            debug_span!(parent: session.rs(), "add_torrent", info_hash=?info_hash)
++                        };
++                        tokio::select! {
++                            Some(res) = futs.next(), if !futs.is_empty() => {
++                                if let Err(e) = res {
++                                    error!("error adding torrent to session: {e:#}");
++                                }
+                             }
+-                        }
+-                        st = ps.next(), if !added_all => {
+-                            match st {
+-                                Some(st) => {
+-                                    let (id, st) = st?;
+-                                    let span = add_torrent_span(st.info_hash());
+-                                    let (add_torrent, mut opts) = st.into_add_torrent()?;
+-                                    opts.preferred_id = Some(id);
+-                                    let fut = session.add_torrent(add_torrent, Some(opts));
+-                                    let fut = fut.instrument(span);
+-                                    futs.push(fut);
+-                                },
+-                                None => added_all = true
+-                            };
+-                        }
+-                    };
++                            st = ps.next(), if !added_all => {
++                                match st {
++                                    Some(st) => {
++                                        let (id, st) = st?;
++                                        let span = add_torrent_span(st.info_hash());
++                                        let (add_torrent, mut opts) = st.into_add_torrent()?;
++                                        opts.preferred_id = Some(id);
++                                        let fut = session.add_torrent(add_torrent, Some(opts));
++                                        let fut = fut.instrument(span);
++                                        futs.push(fut);
++                                    },
++                                    None => added_all = true
++                                };
++                            }
++                        };
++                    }
+                 }
+             }
+ 
+@@ -1451,6 +1479,30 @@ impl Session {
+                 })
+                 .context("no such torrent in db")?,
+         };
++        let handle = self
++            .db
++            .read()
++            .torrents
++            .get(&id)
++            .cloned()
++            .with_context(|| format!("torrent with id {id} did not exist"))?;
++
++        // Pause first to stop network/piece writers before removing persistence records.
++        if let Err(e) = handle.pause() {
++            debug!("error pausing torrent before deletion: {e:#}")
++        }
++
++        // When strict error propagation is enabled, delete persistence BEFORE removing from
++        // `self.db` so a failed flush (e.g. ENOSPC) leaves the torrent retryable.
++        if self.propagate_persistence_errors {
++            if let Some(p) = self.persistence.as_ref() {
++                p.delete(id)
++                    .await
++                    .context("error deleting torrent from persistence database")?;
++                debug!(?id, "deleted torrent from persistence database");
++            }
++        }
++
+         let removed = self
+             .db
+             .write()
+@@ -1458,8 +1510,12 @@ impl Session {
+             .remove(&id)
+             .with_context(|| format!("torrent with id {id} did not exist"))?;
+ 
+-        if let Err(e) = removed.pause() {
+-            debug!("error pausing torrent before deletion: {e:#}")
++        // Stop any background or drop-time bitfield writes before removing files/persistence.
++        removed.abort_bitv_persistence();
++        if self.propagate_persistence_errors {
++            // Re-clear `.bitv` after abort completes to close any window where a queued
++            // background flush renamed the file after `p.delete(id)` ran.
++            let _ = self.bitv_factory.clear(removed.info_hash().into()).await;
+         }
+ 
+         let metadata = removed.metadata.load_full().expect("TODO");
+@@ -1487,7 +1543,9 @@ impl Session {
+                     .create(removed.shared(), &metadata)
+             });
+ 
+-        if let Some(p) = self.persistence.as_ref() {
++        if !self.propagate_persistence_errors
++            && let Some(p) = self.persistence.as_ref()
++        {
+             if let Err(e) = p.delete(id).await {
+                 error!(
+                     ?id,
+@@ -1607,24 +1665,97 @@ impl Session {
+         )
+     }
+ 
+-    async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
++    pub(crate) fn should_force_recheck_once(&self, info_hash: Id20) -> bool {
++        if !self.force_initial_recheck_once {
++            return false;
++        }
++        !self.rechecked_hashes.lock().contains(&info_hash)
++    }
++
++    pub(crate) fn mark_initial_recheck_done(&self, info_hash: Id20) {
++        self.rechecked_hashes.lock().insert(info_hash);
++    }
++
++    pub fn has_rechecked_hash(&self, info_hash: &Id20) -> bool {
++        self.rechecked_hashes.lock().contains(info_hash)
++    }
++
++    pub fn rechecked_hash_hexes(&self) -> Vec<String> {
++        self.rechecked_hashes
++            .lock()
++            .iter()
++            .map(|h| format!("{h:?}").to_ascii_lowercase())
++            .collect()
++    }
++
++    /// Summary of a persisted torrent record returned without auto-restoring it.
++    pub async fn persisted_torrent_summaries(
++        &self,
++    ) -> anyhow::Result<Vec<(TorrentId, Id20, bool)>> {
++        let Some(p) = self.persistence.as_ref() else {
++            return Ok(Vec::new());
++        };
++        let mut ps = p.stream_all().await?;
++        let mut out = Vec::new();
++        while let Some(item) = ps.next().await {
++            let (id, st) = item?;
++            out.push((id, *st.info_hash(), st.is_paused));
++        }
++        Ok(out)
++    }
++
++    /// Remove a torrent record directly from the persistence store without touching files.
++    pub async fn delete_persisted_only(&self, id: TorrentId) -> anyhow::Result<()> {
++        let Some(p) = self.persistence.as_ref() else {
++            return Ok(());
++        };
++        p.delete(id).await
++    }
++
++    /// List all persisted torrent records without starting or restoring them.
++    pub async fn persisted_torrents(&self) -> anyhow::Result<Vec<(TorrentId, SerializedTorrent)>> {
++        let Some(p) = self.persistence.as_ref() else {
++            return Ok(Vec::new());
++        };
++        let mut ps = p.stream_all().await?;
++        let mut out = Vec::new();
++        while let Some(item) = ps.next().await {
++            out.push(item?);
++        }
++        Ok(out)
++    }
++
++    async fn try_update_persistence_metadata(
++        &self,
++        handle: &ManagedTorrentHandle,
++    ) -> anyhow::Result<()> {
+         if let Some(p) = self.persistence.as_ref()
+             && let Err(e) = p.update_metadata(handle.id(), handle).await
+         {
++            if self.propagate_persistence_errors {
++                return Err(e).context("error updating persistence metadata");
++            }
+             warn!(storage=?p, error=?e, "error updating metadata")
+         }
++        Ok(())
+     }
+ 
+     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+         handle.pause()?;
+-        self.try_update_persistence_metadata(handle).await;
++        if let Err(e) = handle.flush_bitv_sync().await {
++            if self.propagate_persistence_errors {
++                return Err(e).context("error flushing bitfield on pause");
++            }
++            warn!(id=?handle.id(), "error flushing bitfield on pause: {e:#}");
++        }
++        self.try_update_persistence_metadata(handle).await?;
+         Ok(())
+     }
+ 
+     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+         let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
+         handle.start(peer_rx, false)?;
+-        self.try_update_persistence_metadata(handle).await;
++        self.try_update_persistence_metadata(handle).await?;
+         Ok(())
+     }
+ 
+@@ -1634,7 +1765,7 @@ impl Session {
+         only_files: &HashSet<usize>,
+     ) -> anyhow::Result<()> {
+         handle.update_only_files(only_files)?;
+-        self.try_update_persistence_metadata(handle).await;
++        self.try_update_persistence_metadata(handle).await?;
+         Ok(())
+     }
+ 
+@@ -1864,4 +1995,137 @@ mod tests {
+         assert_eq!(parsed.info, generated_parsed.info);
+         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+     }
++
++    #[tokio::test]
++    async fn test_skip_persistence_auto_restore_and_propagate_errors() {
++        use super::{AddTorrent, AddTorrentOptions, Session, SessionOptions, SessionPersistenceConfig};
++        let tmp = tempfile::tempdir().unwrap();
++        let data_dir = tmp.path().join("data");
++        let state_dir = tmp.path().join("state");
++        std::fs::create_dir_all(&data_dir).unwrap();
++        std::fs::create_dir_all(&state_dir).unwrap();
++
++        let orig_full_torrent =
++            include_bytes!("../resources/ubuntu-21.04-desktop-amd64.iso.torrent");
++        let session = Session::new_with_opts(
++            data_dir.clone(),
++            SessionOptions {
++                dht: None,
++                disable_trackers: true,
++                disable_local_service_discovery: true,
++                listen: None,
++                persistence: Some(SessionPersistenceConfig::Json {
++                    folder: Some(state_dir.clone()),
++                }),
++                skip_persistence_auto_restore: true,
++                propagate_persistence_errors: true,
++                ..Default::default()
++            },
++        )
++        .await
++        .unwrap();
++
++        let added = session
++            .add_torrent(
++                AddTorrent::from_bytes(&orig_full_torrent[..]),
++                Some(AddTorrentOptions {
++                    paused: true,
++                    overwrite: true,
++                    ..Default::default()
++                }),
++            )
++            .await
++            .unwrap();
++        let handle = added.into_handle().expect("expected added handle");
++        let expected_hash = handle.info_hash();
++        session.stop().await;
++        drop(session);
++
++        // Restart with skip_persistence_auto_restore=true: must NOT auto-restore into session db.
++        let restarted = Session::new_with_opts(
++            data_dir,
++            SessionOptions {
++                dht: None,
++                disable_trackers: true,
++                disable_local_service_discovery: true,
++                listen: None,
++                persistence: Some(SessionPersistenceConfig::Json {
++                    folder: Some(state_dir.clone()),
++                }),
++                skip_persistence_auto_restore: true,
++                propagate_persistence_errors: true,
++                ..Default::default()
++            },
++        )
++        .await
++        .unwrap();
++        assert_eq!(restarted.with_torrents(|it| it.count()), 0);
++        let summaries = restarted.persisted_torrent_summaries().await.unwrap();
++        assert_eq!(summaries.len(), 1);
++        assert_eq!(summaries[0].1, expected_hash);
++
++        // Deleting a non-existent persisted record propagates error when enabled.
++        assert!(restarted.delete_persisted_only(999).await.is_err());
++
++        // Restore with explicit add, then verify delete fails when persistence dir is unwritable.
++        let readded = restarted
++            .add_torrent(
++                AddTorrent::from_bytes(&orig_full_torrent[..]),
++                Some(AddTorrentOptions {
++                    paused: true,
++                    overwrite: true,
++                    preferred_id: Some(summaries[0].0),
++                    ..Default::default()
++                }),
++            )
++            .await
++            .unwrap()
++            .into_handle()
++            .unwrap();
++        let db_file = state_dir.join("session.json");
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            let orig_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode();
++            let mut ro = std::fs::metadata(&state_dir).unwrap().permissions();
++            ro.set_mode(0o500);
++            std::fs::set_permissions(&state_dir, ro).unwrap();
++            let del_err = restarted.delete(readded.id().into(), false).await;
++            let mut restore = std::fs::metadata(&state_dir).unwrap().permissions();
++            restore.set_mode(orig_mode);
++            std::fs::set_permissions(&state_dir, restore).unwrap();
++
++            assert!(
++                del_err.is_err(),
++                "persistence flush error must propagate on delete"
++            );
++            assert!(db_file.exists());
++            // Retry after clearing fault MUST succeed because handle & db_content stayed intact.
++            assert_eq!(restarted.with_torrents(|it| it.count()), 1);
++            restarted.delete(readded.id().into(), false).await.unwrap();
++            assert_eq!(restarted.with_torrents(|it| it.count()), 0);
++            assert!(restarted.persisted_torrent_summaries().await.unwrap().is_empty());
++
++            // Verify failed store() leaves no ghost record in JsonSessionPersistenceStore.
++            let mut ro = std::fs::metadata(&state_dir).unwrap().permissions();
++            ro.set_mode(0o500);
++            std::fs::set_permissions(&state_dir, ro).unwrap();
++            let add_err = restarted
++                .add_torrent(
++                    AddTorrent::from_bytes(&orig_full_torrent[..]),
++                    Some(AddTorrentOptions {
++                        paused: true,
++                        overwrite: true,
++                        ..Default::default()
++                    }),
++                )
++                .await;
++            let mut restore = std::fs::metadata(&state_dir).unwrap().permissions();
++            restore.set_mode(orig_mode);
++            std::fs::set_permissions(&state_dir, restore).unwrap();
++            assert!(add_err.is_err());
++            assert!(restarted.persisted_torrent_summaries().await.unwrap().is_empty());
++        }
++        restarted.stop().await;
++    }
+ }
+diff --git a/crates/librqbit/src/session_persistence/json.rs b/crates/librqbit/src/session_persistence/json.rs
+index 780e0f1..10ca357 100644
+--- a/crates/librqbit/src/session_persistence/json.rs
++++ b/crates/librqbit/src/session_persistence/json.rs
+@@ -2,7 +2,7 @@ use std::{any::TypeId, collections::HashMap, path::PathBuf};
+ 
+ use crate::{
+     api::TorrentIdOrHash,
+-    bitv::{BitV, DiskBackedBitV},
++    bitv::{BitV, DiskBackedBitV, write_file_atomic_nofollow},
+     bitv_factory::BitVFactory,
+     session::TorrentId,
+     spawn_utils::BlockingSpawner,
+@@ -16,12 +16,12 @@ use futures::{StreamExt, stream::BoxStream};
+ use itertools::Itertools;
+ use librqbit_core::Id20;
+ use serde::{Deserialize, Serialize};
+-use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::io::AsyncReadExt;
+ use tracing::{debug, trace, warn};
+ 
+ use super::{SerializedTorrent, SessionPersistenceStore};
+ 
+-#[derive(Serialize, Deserialize, Default)]
++#[derive(Clone, Serialize, Deserialize, Default)]
+ struct SerializedSessionDatabase {
+     torrents: HashMap<usize, SerializedTorrent>,
+ }
+@@ -30,6 +30,7 @@ pub struct JsonSessionPersistenceStore {
+     output_folder: PathBuf,
+     db_filename: PathBuf,
+     db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
++    flush_lock: tokio::sync::Mutex<()>,
+     spawner: BlockingSpawner,
+ }
+ 
+@@ -66,6 +67,7 @@ impl JsonSessionPersistenceStore {
+             db_filename,
+             output_folder,
+             db_content: tokio::sync::RwLock::new(db),
++            flush_lock: tokio::sync::Mutex::new(()),
+             spawner,
+         })
+     }
+@@ -84,31 +86,13 @@ impl JsonSessionPersistenceStore {
+         }
+     }
+ 
+-    async fn flush(&self) -> anyhow::Result<()> {
+-        // we don't need the write lock technically, but we need to stop concurrent modifications
+-        let db_content = self.db_content.write().await;
+-        let tmp_filename = format!("{}.tmp", self.db_filename.to_str().unwrap());
+-        let mut tmp = tokio::fs::OpenOptions::new()
+-            .create(true)
+-            .truncate(true)
+-            .write(true)
+-            .open(&tmp_filename)
++    async fn flush_snapshot(&self, snapshot: &SerializedSessionDatabase) -> anyhow::Result<()> {
++        let buf = serde_json::to_vec(snapshot).context("error serializing")?;
++        let target = self.db_filename.clone();
++        self.spawner
++            .block_in_place_with_semaphore(move || write_file_atomic_nofollow(&target, &buf))
+             .await
+-            .with_context(|| format!("error opening {tmp_filename:?}"))?;
+-        trace!(?tmp_filename, "opened temp file");
+-
+-        let mut buf = Vec::new();
+-        serde_json::to_writer(&mut buf, &*db_content).context("error serializing")?;
+-
+-        trace!(?tmp_filename, "serialized DB as JSON");
+-        tmp.write_all(&buf)
+-            .await
+-            .with_context(|| format!("error writing {tmp_filename:?}"))?;
+-        trace!(?tmp_filename, "wrote to temp file");
+-
+-        tokio::fs::rename(&tmp_filename, &self.db_filename)
+-            .await
+-            .context("error renaming persistence file")?;
++            .context("error writing persistence file atomically")?;
+         trace!(filename=?self.db_filename, "wrote persistence");
+         Ok(())
+     }
+@@ -135,6 +119,10 @@ impl JsonSessionPersistenceStore {
+             bail!("storages other than FilesystemStorageFactory are not supported");
+         }
+ 
++        let _flush_guard = self.flush_lock.lock().await;
++
++        // Snapshot mutable torrent fields while holding flush_lock so concurrent
++        // pause/unpause/update_only_files calls cannot overwrite newer state with older snapshots.
+         let st = SerializedTorrent {
+             trackers: torrent
+                 .shared()
+@@ -159,26 +147,20 @@ impl JsonSessionPersistenceStore {
+ 
+         if write_torrent_file && !torrent_bytes.is_empty() {
+             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
+-            match tokio::fs::OpenOptions::new()
+-                .create(true)
+-                .write(true)
+-                .truncate(true)
+-                .open(&torrent_bytes_file)
++            let bytes = torrent_bytes.clone();
++            self.spawner
++                .block_in_place_with_semaphore(move || {
++                    write_file_atomic_nofollow(&torrent_bytes_file, &bytes)
++                })
+                 .await
+-            {
+-                Ok(mut f) => {
+-                    if let Err(e) = f.write_all(&torrent_bytes).await {
+-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
+-                    }
+-                }
+-                Err(e) => {
+-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
+-                }
+-            }
++                .context("error writing torrent bytes file atomically")?;
+         }
+ 
+-        self.db_content.write().await.torrents.insert(id, st);
+-        self.flush().await?;
++        // Only commit in-memory db_content after the snapshot is durably synced and renamed.
++        let mut next = self.db_content.read().await.clone();
++        next.torrents.insert(id, st);
++        self.flush_snapshot(&next).await?;
++        *self.db_content.write().await = next;
+ 
+         Ok(())
+     }
+@@ -205,9 +187,11 @@ impl BitVFactory for JsonSessionPersistenceStore {
+     async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
+         let h = self.to_hash(id).await?;
+         let filename = self.bitv_filename(&h);
+-        tokio::fs::remove_file(&filename)
+-            .await
+-            .with_context(|| format!("error removing {filename:?}"))
++        match tokio::fs::remove_file(&filename).await {
++            Ok(()) => Ok(()),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++            Err(e) => Err(e).with_context(|| format!("error removing {filename:?}")),
++        }
+     }
+ 
+     async fn store_initial_check(
+@@ -215,26 +199,29 @@ impl BitVFactory for JsonSessionPersistenceStore {
+         id: TorrentIdOrHash,
+         b: BF,
+     ) -> anyhow::Result<Box<dyn BitV>> {
++        let _flush_guard = self.flush_lock.lock().await;
+         let h = self.to_hash(id).await?;
+-        let filename = self.bitv_filename(&h);
+-        let tmp_filename = format!("{}.tmp", filename.to_str().context("bug")?);
+-        let mut dst = tokio::fs::OpenOptions::new()
+-            .write(true)
+-            .create(true)
+-            .truncate(true)
+-            .open(&tmp_filename)
+-            .await
+-            .with_context(|| format!("error opening {filename:?}"))?;
+-        tokio::io::copy(&mut b.as_raw_slice(), &mut dst)
++        let exists = self
++            .db_content
++            .read()
+             .await
+-            .context("error writing bitslice to {filename:?}")?;
+-        tokio::fs::rename(&tmp_filename, &filename)
++            .torrents
++            .values()
++            .any(|v| *v.info_hash() == h);
++        if !exists {
++            bail!("refusing to persist initial check bitfield for removed torrent");
++        }
++        let filename = self.bitv_filename(&h);
++        let target = filename.clone();
++        let raw = b.into_boxed_slice();
++        self.spawner
++            .block_in_place_with_semaphore(move || write_file_atomic_nofollow(&target, &raw))
+             .await
+-            .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
++            .context("error storing initial check bitfield")?;
+         trace!(?filename, "stored initial check bitfield");
+         Ok(DiskBackedBitV::new(filename.clone(), self.spawner.clone())
+             .await
+-            .with_context(|| format!("error constructing MmapBitV from file {filename:?}"))?
++            .with_context(|| format!("error constructing DiskBackedBitV from file {filename:?}"))?
+             .into_dyn())
+     }
+ }
+@@ -256,26 +243,28 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
+ 
+     async fn delete(&self, id: TorrentId) -> anyhow::Result<()> {
+         debug!(?id, "attempting to delete");
+-        // BIG NOTE: DO NOT inline this variable. Otherwise Rust doesn't drop the lock and it deadlocks
+-        // when calling flush - because let bindings prolong the duration.
+-        let removed = self.db_content.write().await.torrents.remove(&id);
+-        if let Some(t) = removed {
+-            debug!(?id, "deleted from in-memory db, flushing");
+-            self.flush().await?;
+-            for tf in [
+-                self.torrent_bytes_filename(&t.info_hash),
+-                self.bitv_filename(&t.info_hash),
+-            ] {
+-                if let Err(e) = tokio::fs::remove_file(&tf).await {
++        let _flush_guard = self.flush_lock.lock().await;
++        let mut next = self.db_content.read().await.clone();
++        let removed = next.torrents.remove(&id);
++        let Some(t) = removed else {
++            bail!("error deleting: didn't find torrent id={id}");
++        };
++        debug!(?id, "flushing snapshot without torrent");
++        // Commit in-memory state only after disk rename succeeds so failed deletes remain retryable.
++        self.flush_snapshot(&next).await?;
++        *self.db_content.write().await = next;
++        for tf in [
++            self.torrent_bytes_filename(&t.info_hash),
++            self.bitv_filename(&t.info_hash),
++        ] {
++            if let Err(e) = tokio::fs::remove_file(&tf).await {
++                if e.kind() != std::io::ErrorKind::NotFound {
+                     warn!(error=?e, filename=?tf, "error removing");
+-                } else {
+-                    debug!(filename=?tf, "removed");
+                 }
++            } else {
++                debug!(filename=?tf, "removed");
+             }
+-        } else {
+-            bail!("error deleting: didn't find torrent id={id}")
+         }
+-
+         Ok(())
+     }
+ 
+diff --git a/crates/librqbit/src/session_persistence/mod.rs b/crates/librqbit/src/session_persistence/mod.rs
+index c5b11d5..fa63192 100644
+--- a/crates/librqbit/src/session_persistence/mod.rs
++++ b/crates/librqbit/src/session_persistence/mod.rs
+@@ -29,7 +29,7 @@ pub struct SerializedTorrent {
+     trackers: HashSet<String>,
+     output_folder: PathBuf,
+     only_files: Option<Vec<usize>>,
+-    is_paused: bool,
++    pub(crate) is_paused: bool,
+ }
+ 
+ impl SerializedTorrent {
+diff --git a/crates/librqbit/src/torrent_state/initializing.rs b/crates/librqbit/src/torrent_state/initializing.rs
+index 37789dc..b5b2dcd 100644
+--- a/crates/librqbit/src/torrent_state/initializing.rs
++++ b/crates/librqbit/src/torrent_state/initializing.rs
+@@ -33,6 +33,7 @@ pub struct TorrentStateInitializing {
+     pub(crate) checked_bytes: AtomicU64,
+     pause_requested: AtomicBool,
+     check_running: AtomicBool,
++    aborted: AtomicBool,
+     previously_errored: bool,
+ }
+ 
+@@ -52,10 +53,20 @@ impl TorrentStateInitializing {
+             checked_bytes: AtomicU64::new(0),
+             pause_requested: AtomicBool::new(false),
+             check_running: AtomicBool::new(false),
++            aborted: AtomicBool::new(false),
+             previously_errored,
+         }
+     }
+ 
++    pub(crate) fn request_abort(&self) {
++        self.aborted.store(true, Ordering::Release);
++        self.pause_requested.store(true, Ordering::Relaxed);
++    }
++
++    pub(crate) fn is_aborted(&self) -> bool {
++        self.aborted.load(Ordering::Acquire)
++    }
++
+     pub fn get_checked_bytes(&self) -> u64 {
+         self.checked_bytes
+             .load(std::sync::atomic::Ordering::Relaxed)
+@@ -87,8 +98,10 @@ impl TorrentStateInitializing {
+         &self,
+         bitv_factory: &dyn BitVFactory,
+         have_pieces: Option<Box<dyn BitV>>,
+-    ) -> Option<Box<dyn BitV>> {
+-        let hp = have_pieces?;
++    ) -> anyhow::Result<Option<Box<dyn BitV>>> {
++        let Some(hp) = have_pieces else {
++            return Ok(None);
++        };
+         let actual = hp.as_bytes().len();
+         let expected = self.metadata.lengths().piece_bitfield_bytes();
+         if actual != expected {
+@@ -97,13 +110,13 @@ impl TorrentStateInitializing {
+                 expected,
+                 "the bitfield loaded isn't of correct length, ignoring it, will do full check"
+             );
+-            return None;
++            return Ok(None);
+         }
+ 
+         let is_broken = self
+             .shared
+             .spawner
+-            .block_in_place_with_semaphore(|| {
++            .block_in_place_with_semaphore(|| -> anyhow::Result<bool> {
+                 let fo = crate::file_ops::FileOps::new(
+                     &self.metadata.info,
+                     &self.files,
+@@ -154,8 +167,11 @@ impl TorrentStateInitializing {
+                     })
+                     .enumerate()
+                 {
+-                    if fo.check_piece(piece_id).is_err() {
+-                        return true;
++                    if let Err(err) = fo.check_piece(piece_id) {
++                        if crate::storage::filesystem::is_resource_exhaustion_error(&err) {
++                            return Err(err);
++                        }
++                        return Ok(true);
+                     }
+ 
+                     #[allow(clippy::cast_possible_truncation)]
+@@ -166,9 +182,9 @@ impl TorrentStateInitializing {
+                     self.checked_bytes.store(progress, Ordering::Relaxed);
+                 }
+ 
+-                false
++                Ok(false)
+             })
+-            .await;
++            .await?;
+ 
+         if is_broken {
+             warn!(
+@@ -180,22 +196,18 @@ impl TorrentStateInitializing {
+                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
+             }
+             self.checked_bytes.store(0, Ordering::Relaxed);
+-            return None;
++            return Ok(None);
+         }
+ 
+-        Some(hp)
++        Ok(Some(hp))
+     }
+ 
+     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
+         let id: TorrentIdOrHash = self.shared.info_hash.into();
+-        let bitv_factory = self
+-            .shared
+-            .session
+-            .upgrade()
+-            .context("session is dead")?
+-            .bitv_factory
+-            .clone();
+-        let have_pieces = if self.previously_errored {
++        let session = self.shared.session.upgrade().context("session is dead")?;
++        let bitv_factory = session.bitv_factory.clone();
++        let force_recheck = session.should_force_recheck_once(self.shared.info_hash);
++        let have_pieces = if self.previously_errored || force_recheck {
+             if let Err(e) = bitv_factory.clear(id).await {
+                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
+             }
+@@ -207,7 +219,9 @@ impl TorrentStateInitializing {
+                 .context("error loading have_pieces")?
+         };
+ 
+-        let have_pieces = self.validate_fastresume(&*bitv_factory, have_pieces).await;
++        let have_pieces = self
++            .validate_fastresume(&*bitv_factory, have_pieces)
++            .await?;
+ 
+         let have_pieces = match have_pieces {
+             Some(h) => h,
+@@ -221,10 +235,17 @@ impl TorrentStateInitializing {
+                             .initial_check(&self.checked_bytes, &self.pause_requested)
+                     })
+                     .await?;
+-                bitv_factory
++                if self.is_aborted() {
++                    anyhow::bail!("torrent deleted during initial check");
++                }
++                let stored = bitv_factory
+                     .store_initial_check(id, have_pieces)
+                     .await
+-                    .context("error storing initial check bitfield")?
++                    .context("error storing initial check bitfield")?;
++                if force_recheck {
++                    session.mark_initial_recheck_done(self.shared.info_hash);
++                }
++                stored
+             }
+         };
+ 
+@@ -273,6 +294,9 @@ impl TorrentStateInitializing {
+                             continue;
+                         }
+                         if let Err(err) = self.files.ensure_file_length(idx, fi.len) {
++                            if crate::storage::filesystem::is_resource_exhaustion_error(&err) {
++                                return Err(err);
++                            }
+                             warn!(
+                                 id=?self.shared.id, info_hash = ?self.shared.info_hash,
+                                 "Error setting length for file {:?} to {}: {:#?}",
+diff --git a/crates/librqbit/src/torrent_state/mod.rs b/crates/librqbit/src/torrent_state/mod.rs
+index db47001..a94d73a 100644
+--- a/crates/librqbit/src/torrent_state/mod.rs
++++ b/crates/librqbit/src/torrent_state/mod.rs
+@@ -472,6 +472,51 @@ impl ManagedTorrent {
+         self.locked.read().paused
+     }
+ 
++    pub fn is_initializing(&self) -> bool {
++        matches!(self.locked.read().state, ManagedTorrentState::Initializing(_))
++    }
++
++    pub fn is_error(&self) -> bool {
++        matches!(self.locked.read().state, ManagedTorrentState::Error(_))
++    }
++
++    /// Stop background and drop-time bitfield persistence writes for this torrent.
++    pub(crate) fn abort_bitv_persistence(&self) {
++        let mut g = self.locked.write();
++        match &mut g.state {
++            ManagedTorrentState::Initializing(init) => {
++                init.request_abort();
++            }
++            ManagedTorrentState::Paused(p) => {
++                p.chunk_tracker.get_have_pieces_mut().abort_persistence();
++            }
++            ManagedTorrentState::Live(live) => {
++                if let Some(pieces) = live.lock_write("abort_bitv").pieces.as_mut() {
++                    pieces.abort_have_pieces_persistence();
++                }
++            }
++            _ => {}
++        }
++    }
++
++    /// Wait until the paused torrent's bitfield snapshot is written, synced, and renamed.
++    pub async fn flush_bitv_sync(&self) -> anyhow::Result<()> {
++        let rx = {
++            let mut g = self.locked.write();
++            match &mut g.state {
++                ManagedTorrentState::Paused(p) => {
++                    p.chunk_tracker.get_have_pieces_mut().flush_with_ack()?
++                }
++                _ => None,
++            }
++        };
++        if let Some(rx) = rx {
++            rx.await
++                .map_err(|_| anyhow::anyhow!("bitv flusher dropped before ack"))??;
++        }
++        Ok(())
++    }
++
+     /// Pause the torrent if it's live.
+     pub(crate) fn pause(&self) -> anyhow::Result<()> {
+         let mut g = self.locked.write();

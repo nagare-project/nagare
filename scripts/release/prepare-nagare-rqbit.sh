@@ -73,7 +73,7 @@ while true; do
     exit 1
   fi
   patch_path="$patch_dir/$pf"
-  [[ -f "$patch_path" ]] || { echo "error: missing patch file $patch_path" >&2; exit 1; }
+  [[ ! -L "$patch_path" && -f "$patch_path" ]] || { echo "error: missing or symlink patch file $patch_path" >&2; exit 1; }
   got_sha="$(sha256_of "$patch_path")"
   if [[ "$got_sha" != "$ph" ]]; then
     echo "error: sha256 mismatch for $patch_path (want $ph, got $got_sha)" >&2
@@ -88,6 +88,34 @@ expected_stamp="commit=$upstream_commit"
 for entry in "${patch_hashes[@]}"; do
   expected_stamp+=$'\n'"patch=$entry"
 done
+
+compute_tree_sha256() {
+  local dir="$1"
+  python3 - "$dir" <<'PY'
+import hashlib, os, subprocess, sys
+d = sys.argv[1]
+h = hashlib.sha256()
+diff = subprocess.check_output(["git", "-C", d, "diff", "HEAD"])
+h.update(b"DIFF\n")
+h.update(diff)
+others = subprocess.check_output(
+    ["git", "-C", d, "ls-files", "--others", "--exclude-standard"]
+).decode("utf-8").splitlines()
+for rel in sorted(others):
+    if rel == ".nagare-prepared":
+        continue
+    p = os.path.join(d, rel)
+    if os.path.islink(p):
+        h.update(f"LINK {rel}\n".encode("utf-8"))
+        h.update(os.readlink(p).encode("utf-8"))
+    elif os.path.isfile(p):
+        h.update(f"FILE {rel}\n".encode("utf-8"))
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+print(h.hexdigest())
+PY
+}
 
 if [[ -L "$upstream_dir" ]]; then
   echo "error: $upstream_dir is a symlink; refusing to modify or delete it" >&2
@@ -104,9 +132,20 @@ if [[ -e "$upstream_dir" ]]; then
     exit 1
   fi
   if [[ -f "$stamp_file" ]]; then
-    actual_stamp="$(cat "$stamp_file")"
+    actual_stamp="$(grep -v '^tree_sha256=' "$stamp_file" || true)"
+    tree_sha_count="$(grep -c '^tree_sha256=' "$stamp_file" || true)"
+    stored_tree_sha="$(grep -E '^tree_sha256=' "$stamp_file" | head -n 1 | cut -d= -f2- || true)"
     if [[ "$actual_stamp" != "$expected_stamp" ]]; then
       echo "error: $upstream_dir stamp does not match $lock; refusing to modify or delete it" >&2
+      exit 1
+    fi
+    if [[ "$tree_sha_count" -ne 1 || -z "$stored_tree_sha" ]]; then
+      echo "error: $upstream_dir stamp is missing valid tree_sha256; refusing to proceed" >&2
+      exit 1
+    fi
+    actual_tree_sha="$(compute_tree_sha256 "$upstream_dir")"
+    if [[ "$actual_tree_sha" != "$stored_tree_sha" ]]; then
+      echo "error: $upstream_dir working tree was modified after prepare; refusing to proceed" >&2
       exit 1
     fi
     echo "OK: $upstream_dir already prepared at $upstream_commit"
@@ -125,7 +164,8 @@ if [[ -e "$upstream_dir" ]]; then
     for p in "${patch_files[@]}"; do
       git -C "$upstream_dir" apply "$p"
     done
-    printf '%s\n' "$expected_stamp" > "$stamp_file"
+    tree_sha="$(compute_tree_sha256 "$upstream_dir")"
+    printf '%s\ntree_sha256=%s\n' "$expected_stamp" "$tree_sha" > "$stamp_file"
     echo "OK: applied patches to existing $upstream_dir at $upstream_commit"
   fi
 else
@@ -145,7 +185,8 @@ else
   for p in "${patch_files[@]}"; do
     git -C "$upstream_dir" apply "$p"
   done
-  printf '%s\n' "$expected_stamp" > "$stamp_file"
+  tree_sha="$(compute_tree_sha256 "$upstream_dir")"
+  printf '%s\ntree_sha256=%s\n' "$expected_stamp" "$tree_sha" > "$stamp_file"
   echo "OK: cloned and patched $upstream_dir at $upstream_commit"
 fi
 
@@ -161,5 +202,8 @@ if [[ "$test_patches" -eq 1 ]]; then
     -- \
     chunk_tracker::tests \
     piece_tracker::tests \
-    http_api::handlers::tests
+    http_api::handlers::tests \
+    storage::filesystem \
+    bitv::tests \
+    session::tests
 fi
