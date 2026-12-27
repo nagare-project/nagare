@@ -41,6 +41,7 @@ type V2StartupConfig struct {
 	DownloadListenPort int    `json:"download_listen_port"`
 	PortForwarding     bool   `json:"port_forwarding"`
 	Build              string `json:"build,omitempty"`
+	FDLimit            *int   `json:"fd_limit,omitempty"`
 }
 
 // V2Handshake is emitted as a single JSON line on nagare-rqbit stdout.
@@ -59,7 +60,16 @@ type V2ScopeHealth struct {
 
 // V2RecoveryHealth reports whether the download scope has been reconciled.
 type V2RecoveryHealth struct {
-	State string `json:"state"`
+	State            string `json:"state"`
+	DirtyBoot        bool   `json:"dirtyBoot"`
+	QuarantinedCount int    `json:"quarantinedCount"`
+}
+
+// V2FDPoolHealth reports shared bounded file-descriptor pool utilization.
+type V2FDPoolHealth struct {
+	Cap  int `json:"cap"`
+	Open int `json:"open"`
+	Peak int `json:"peak"`
 }
 
 // V2HealthResponse is returned by GET /admin/health.
@@ -70,6 +80,7 @@ type V2HealthResponse struct {
 	Stream   V2ScopeHealth    `json:"stream"`
 	Download V2ScopeHealth    `json:"download"`
 	Recovery V2RecoveryHealth `json:"recovery"`
+	FDPool   V2FDPoolHealth   `json:"fdPool"`
 }
 
 // V2ReconcilePermit authorizes recovery state for one download job.
@@ -121,11 +132,17 @@ func NewV2Credentials() (instance, token string, err error) {
 
 var magnetRedactRe = regexp.MustCompile(`(?i)magnet(?::\?|%3a%3f)[^\s"'<>]+`)
 
-// SanitizeV2Log strips the management token and raw magnet URIs from diagnostic text.
+// SanitizeV2Log strips the management token (case-insensitively) and raw magnet URIs from diagnostic text.
 func SanitizeV2Log(raw, token string) string {
 	out := raw
 	if token != "" {
 		out = strings.ReplaceAll(out, token, "[REDACTED]")
+		if lower := strings.ToLower(token); lower != token {
+			out = strings.ReplaceAll(out, lower, "[REDACTED]")
+		}
+		if upper := strings.ToUpper(token); upper != token {
+			out = strings.ReplaceAll(out, upper, "[REDACTED]")
+		}
 	}
 	out = magnetRedactRe.ReplaceAllString(out, "magnet:[REDACTED]")
 	return out

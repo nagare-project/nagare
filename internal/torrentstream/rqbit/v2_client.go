@@ -45,8 +45,18 @@ func (e *V2APIStatusError) Error() string {
 type V2Client struct {
 	instance      string
 	token         string
+	expectedPort  int
 	controlClient *http.Client
 	streamClient  *http.Client
+}
+
+// BindPort locks this client to the single loopback port confirmed during handshake.
+func (c *V2Client) BindPort(port int) error {
+	if port <= 0 || port > 65535 {
+		return fmt.Errorf("invalid nagare-rqbit port %d", port)
+	}
+	c.expectedPort = port
+	return nil
 }
 
 // NewV2Client constructs an authenticated loopback client for one runtime instance.
@@ -82,6 +92,9 @@ func NewV2Client(instance, token string) *V2Client {
 		},
 	}
 }
+
+// Instance returns the instance identifier associated with this client.
+func (c *V2Client) Instance() string { return c.instance }
 
 // CloseIdle closes idle connections on both transports.
 func (c *V2Client) CloseIdle() {
@@ -124,6 +137,12 @@ func (c *V2Client) newRequest(ctx context.Context, method, baseURL, path string,
 	if err != nil {
 		return nil, err
 	}
+	if c.expectedPort > 0 {
+		p, _ := strconv.Atoi(base.Port())
+		if p != c.expectedPort {
+			return nil, fmt.Errorf("nagare-rqbit base URL port %d does not match bound port %d", p, c.expectedPort)
+		}
+	}
 	base.Path = path
 	if len(query) > 0 {
 		base.RawQuery = query.Encode()
@@ -152,10 +171,22 @@ func (c *V2Client) newRequest(ctx context.Context, method, baseURL, path string,
 	return req, nil
 }
 
+func (c *V2Client) wrapNetErr(err error) error {
+	msg := SanitizeV2Log(err.Error(), c.token)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s: %w", msg, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s: %w", msg, context.DeadlineExceeded)
+	default:
+		return errors.New(msg)
+	}
+}
+
 func (c *V2Client) doJSON(req *http.Request, dst any) error {
 	resp, err := c.controlClient.Do(req)
 	if err != nil {
-		return errors.New(SanitizeV2Log(err.Error(), c.token))
+		return c.wrapNetErr(err)
 	}
 	defer resp.Body.Close()
 
@@ -168,7 +199,7 @@ func (c *V2Client) doJSON(req *http.Request, dst any) error {
 		if json.Unmarshal(raw, &payload) == nil && (payload.Code != "" || payload.Error != "") {
 			return &V2APIStatusError{
 				StatusCode: resp.StatusCode,
-				Code:       payload.Code,
+				Code:       SanitizeV2Log(payload.Code, c.token),
 				Message:    SanitizeV2Log(payload.Error, c.token),
 			}
 		}
@@ -181,7 +212,10 @@ func (c *V2Client) doJSON(req *http.Request, dst any) error {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, v2MaxErrorBodyBytes))
 		return nil
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, v2MaxJSONBodyBytes)).Decode(dst)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, v2MaxJSONBodyBytes)).Decode(dst); err != nil {
+		return c.wrapNetErr(err)
+	}
+	return nil
 }
 
 // Health calls GET /admin/health.
@@ -304,6 +338,31 @@ func (c *V2Client) TorrentDetails(ctx context.Context, baseURL, scope string, id
 	return out, nil
 }
 
+// TorrentMetadata calls GET /{scope}/torrents/{id}/metadata and returns raw bencode bytes.
+func (c *V2Client) TorrentMetadata(ctx context.Context, baseURL, scope string, id int) ([]byte, int, error) {
+	if err := validateV2Scope(scope); err != nil {
+		return nil, 0, err
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, baseURL, fmt.Sprintf("/%s/torrents/%d/metadata", scope, id), nil, nil, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := c.controlClient.Do(req)
+	if err != nil {
+		return nil, 0, c.wrapNetErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, v2MaxErrorBodyBytes))
+		return nil, resp.StatusCode, fmt.Errorf("nagare-rqbit GET metadata returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, v2MaxJSONBodyBytes))
+	if err != nil {
+		return nil, resp.StatusCode, c.wrapNetErr(err)
+	}
+	return data, resp.StatusCode, nil
+}
+
 // TorrentStats calls GET /{scope}/torrents/{id}/stats/v1.
 func (c *V2Client) TorrentStats(ctx context.Context, baseURL, scope string, id int) (json.RawMessage, error) {
 	if err := validateV2Scope(scope); err != nil {
@@ -318,6 +377,44 @@ func (c *V2Client) TorrentStats(ctx context.Context, baseURL, scope string, id i
 		return nil, err
 	}
 	return out, nil
+}
+
+// Haves calls GET /{scope}/torrents/{id}/haves and returns the raw bitfield and piece count.
+func (c *V2Client) Haves(ctx context.Context, baseURL, scope string, id int) ([]byte, int64, error) {
+	const maxBytes = 1 << 20
+	if err := validateV2Scope(scope); err != nil {
+		return nil, 0, err
+	}
+	if id < 0 {
+		return nil, 0, fmt.Errorf("invalid torrent id %d", id)
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, baseURL, fmt.Sprintf("/%s/torrents/%d/haves", scope, id), nil, nil, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	resp, err := c.controlClient.Do(req)
+	if err != nil {
+		return nil, 0, c.wrapNetErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, v2MaxErrorBodyBytes))
+		return nil, 0, fmt.Errorf("nagare-rqbit haves status %d", resp.StatusCode)
+	}
+	count, err := strconv.ParseInt(resp.Header.Get("X-Bitfield-Len"), 10, 64)
+	if err != nil || count <= 0 || count > maxBytes*8 {
+		return nil, 0, errors.New("invalid piece count")
+	}
+	size := (count + 7) / 8
+	data, err := io.ReadAll(io.LimitReader(resp.Body, size+1))
+	if err != nil {
+		return nil, 0, c.wrapNetErr(err)
+	}
+	if int64(len(data)) != size {
+		return nil, 0, fmt.Errorf("unexpected bitfield length %d for %d pieces", len(data), count)
+	}
+	return data, count, nil
 }
 
 // Pause calls POST /{scope}/torrents/{id}/pause.
@@ -399,6 +496,12 @@ func (c *V2Client) OpenStream(ctx context.Context, method, baseURL string, id, f
 	if method != http.MethodGet && method != http.MethodHead {
 		return nil, fmt.Errorf("unsupported stream method %q", method)
 	}
+	if id < 0 || fileID < 0 {
+		return nil, fmt.Errorf("invalid stream target %d/%d", id, fileID)
+	}
+	if role != "" && role != "playback" && role != "startup" && role != "auxiliary" {
+		return nil, fmt.Errorf("invalid stream role %q", role)
+	}
 	req, err := c.newRequest(ctx, method, baseURL, fmt.Sprintf("/stream/torrents/%d/stream/%d", id, fileID), nil, nil, nil)
 	if err != nil {
 		return nil, err
@@ -406,12 +509,12 @@ func (c *V2Client) OpenStream(ctx context.Context, method, baseURL string, id, f
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	if role != "" {
+	if role != "" && method == http.MethodGet {
 		req.Header.Set("X-Nagare-Stream-Role", role)
 	}
 	resp, err := c.streamClient.Do(req)
 	if err != nil {
-		return nil, errors.New(SanitizeV2Log(err.Error(), c.token))
+		return nil, c.wrapNetErr(err)
 	}
 	return resp, nil
 }

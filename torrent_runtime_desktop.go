@@ -3,6 +3,8 @@
 package main
 
 import (
+	"path/filepath"
+
 	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
 	"github.com/nagare-project/nagare/internal/torrentstream/rqbit"
@@ -10,8 +12,8 @@ import (
 
 var streamExperiment string
 
-// newTorrentEngine initializes the desktop torrent runtime (rqbit sidecar with
-// transparent fallback to built-in anacrolix).
+// newTorrentEngine initializes the desktop torrent runtime (legacy rqbit CLI
+// with fallback to anacrolix by default; NAGARE_BT_MODE=stream|dual enables nagare-rqbit).
 func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir string, base *streamBaseHolder) (torrentstream.Runtime, error) {
 	c := st.TorrentConfig()
 	opts := rqbit.Options{
@@ -39,6 +41,30 @@ func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir
 			return nil, err
 		}
 		return engine, nil
+	}
+	mode := rqbit.CurrentBTMode()
+	if mode == rqbit.BTModeStream || mode == rqbit.BTModeDual {
+		dataDir := runtimeDir
+		if dataDir == "" {
+			dataDir = filepath.Dir(cacheDir)
+		}
+		host, err := rqbit.NewV2RuntimeHost(rqbit.V2RuntimeOptions{
+			ExeDir:             exeDir,
+			CacheDir:           cacheDir,
+			DataDir:            dataDir,
+			DownloadListenPort: c.ListenPort,
+			PortForwarding:     c.PortForwarding,
+			AutoReconcileEmpty: mode == rqbit.BTModeStream,
+		})
+		if err != nil {
+			return nil, err
+		}
+		streamRT, err := rqbit.NewV2Stream(opts, host, true)
+		if err != nil {
+			_ = host.Close()
+			return nil, err
+		}
+		return streamRT, nil
 	}
 	return rqbit.NewOrFallback(opts)
 }

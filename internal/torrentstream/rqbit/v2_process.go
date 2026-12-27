@@ -240,6 +240,9 @@ func StartV2Process(ctx context.Context, opts V2ProcessOptions) (*V2Process, err
 		return fail(fmt.Errorf("nagare-rqbit build mismatch: got %q want %q", handshake.Build, opts.ExpectedBuild))
 	}
 
+	if err := proc.client.BindPort(handshake.Port); err != nil {
+		return fail(err)
+	}
 	proc.baseURL = fmt.Sprintf("http://127.0.0.1:%d", handshake.Port)
 	proc.build = handshake.Build
 

@@ -30,21 +30,25 @@ var prepareWallTimeout = 50 * time.Second
 
 // Backend implements torrentstream.Runtime using a managed rqbit sidecar process.
 type Backend struct {
-	cacheDir    string
-	streamBase  func() string
-	api         *apiClient
-	proc        *processManager
-	trackerSync *torrentstream.TrackerSyncer
+	cacheDir         string
+	engineName       string
+	streamBase       func() string
+	api              streamAPI
+	proc             streamLauncher
+	trackerSync      *torrentstream.TrackerSyncer
+	onPlaybackActive func(active bool, gen uint64)
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
-	prepMu sync.Mutex
+	prepMu  sync.Mutex
+	leaseMu sync.Mutex
 
-	mu     sync.Mutex
-	cfg    torrentstream.Config
-	sess   *session
-	closed bool
+	mu          sync.Mutex
+	cfg         torrentstream.Config
+	sess        *session
+	playbackGen uint64
+	closed      bool
 
 	fetchTorrent func(context.Context, string) ([]byte, error)
 
@@ -99,15 +103,17 @@ func New(opts Options) (*Backend, error) {
 	}
 
 	b := &Backend{
-		cacheDir:     opts.CacheDir,
-		streamBase:   base,
-		api:          api,
-		proc:         pm,
-		trackerSync:  trackerSync,
-		rootCtx:      rootCtx,
-		rootCancel:   rootCancel,
-		cfg:          cfg,
-		fetchTorrent: fetchTorrentBytes,
+		cacheDir:         opts.CacheDir,
+		engineName:       "rqbit",
+		streamBase:       base,
+		api:              api,
+		proc:             pm,
+		trackerSync:      trackerSync,
+		rootCtx:          rootCtx,
+		rootCancel:       rootCancel,
+		cfg:              cfg,
+		fetchTorrent:     fetchTorrentBytes,
+		onPlaybackActive: opts.OnPlaybackActive,
 	}
 
 	if err := b.purgeCache(); err != nil {
@@ -130,7 +136,11 @@ func configNeedsSidecarRestart(a, b torrentstream.Config) bool {
 }
 
 func (b *Backend) BackendInfo() torrentstream.BackendInfo {
-	return torrentstream.BackendInfo{Engine: "rqbit"}
+	name := b.engineName
+	if name == "" {
+		name = "rqbit"
+	}
+	return torrentstream.BackendInfo{Engine: name}
 }
 
 func (b *Backend) Handler() http.Handler {
@@ -213,17 +223,31 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		return torrentstream.PrepareResult{}, err
 	}
 
-	// Reuse awaiting session if user is returning a file selection.
+	// Reuse awaiting session only if it belongs to the exact same running sidecar URL.
+	// If the sidecar restarted on a new port, drop the stale session without sending
+	// credentials to the old released port.
 	if reusable := b.reusableSession(locator); reusable != nil {
-		trace.event("resume", "session_play=%d", reusable.trace.id)
-		reusable.trace.event("selected_again", "request_play=%d", trace.id)
-		reusable.resume()
-		res, err := b.finishPrepare(ctx, prepCtx, reusable, baseURL, req)
-		if err != nil {
-			b.Stop()
-			return torrentstream.PrepareResult{}, err
+		reusable.mu.Lock()
+		sameEndpoint := reusable.baseURL == "" || reusable.baseURL == baseURL
+		reusable.mu.Unlock()
+		if sameEndpoint {
+			trace.event("resume", "session_play=%d", reusable.trace.id)
+			reusable.trace.event("selected_again", "request_play=%d", trace.id)
+			reusable.resume()
+			res, err := b.finishPrepare(ctx, prepCtx, reusable, baseURL, req)
+			if err != nil {
+				b.Stop()
+				return torrentstream.PrepareResult{}, err
+			}
+			return res, nil
 		}
-		return res, nil
+		b.mu.Lock()
+		if b.sess == reusable {
+			b.sess = nil
+		}
+		b.mu.Unlock()
+		_, _, _, leaseGen, _ := reusable.close()
+		notifyPlaybackLease(b, reusable, false, leaseGen)
 	}
 
 	b.Stop()
@@ -322,7 +346,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 			}
 			if parseErr == nil && priv {
 				delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
-				_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
+				_ = deleteTorrentWithHash(delCtx, b.api, baseURL, tid, infohash)
 				delCancel()
 				b.Stop()
 				return torrentstream.PrepareResult{}, errPrivateTorrent()
@@ -333,7 +357,7 @@ func (b *Backend) Prepare(ctx context.Context, req torrentstream.PrepareRequest)
 		if sess.closed {
 			sess.mu.Unlock()
 			delCtx, delCancel := context.WithTimeout(context.Background(), deleteActionTimeout)
-			_ = b.api.DeleteTorrent(delCtx, baseURL, tid)
+			_ = deleteTorrentWithHash(delCtx, b.api, baseURL, tid, infohash)
 			delCancel()
 			b.Stop()
 			return torrentstream.PrepareResult{}, errSessionStopped()
@@ -393,7 +417,7 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 	if sel.Need {
 		s.trace.event("selection", "choices=%d", len(sel.Files))
 		if hasTorrent {
-			_ = b.api.PauseTorrent(waitCtx, baseURL, tid)
+			_ = pauseTorrentWithHash(waitCtx, b.api, baseURL, tid, infohash)
 		}
 		s.markAwaiting()
 		return torrentstream.PrepareResult{NeedSelection: true, Files: sel.Files}, nil
@@ -402,7 +426,7 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 	s.trace.event("selected", "index=%d size_bytes=%d", sel.Index, sel.Item.Size)
 	if hasTorrent {
 		if len(entries) > 1 {
-			if err := b.api.UpdateOnlyFiles(waitCtx, baseURL, tid, []int{sel.Index}); err != nil {
+			if err := updateOnlyFilesWithHash(waitCtx, b.api, baseURL, tid, []int{sel.Index}, infohash); err != nil {
 				if parentCtx.Err() != nil {
 					return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
 				}
@@ -410,7 +434,7 @@ func (b *Backend) finishPrepare(parentCtx, waitCtx context.Context, s *session, 
 					"无法选定种子文件", "换一条资源后重试", err)
 			}
 		}
-		if err := b.api.StartTorrent(waitCtx, baseURL, tid); err != nil {
+		if err := startTorrentWithHash(waitCtx, b.api, baseURL, tid, infohash); err != nil {
 			s.trace.event("start", "result=%s", diagnosticResult(err))
 			if parentCtx.Err() != nil {
 				return torrentstream.PrepareResult{}, errRequestCanceled(parentCtx.Err())
@@ -520,8 +544,12 @@ func (b *Backend) newSession(trace playbackTrace, locator, cleanMagnet string, t
 		phase:        torrentstream.PhaseMetadata,
 	}
 	b.mu.Lock()
+	b.playbackGen++
+	gen := b.playbackGen
+	s.leaseGen = gen
 	b.sess = s
 	b.mu.Unlock()
+	notifyPlaybackLease(b, s, true, gen)
 	return s
 }
 
@@ -569,16 +597,17 @@ func (b *Backend) finishSession(sess *session) {
 	if sess == nil {
 		return
 	}
-	baseURL, tid, hasTorrent := sess.close()
+	baseURL, tid, infohash, leaseGen, hasTorrent := sess.close()
 	sess.trace.event("stop", "has_task=%t", hasTorrent)
 	if hasTorrent && baseURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), deleteActionTimeout)
-		if err := b.api.DeleteTorrent(ctx, baseURL, tid); err != nil {
+		if err := deleteTorrentWithHash(ctx, b.api, baseURL, tid, infohash); err != nil {
 			log.Printf("torrent: 删除 rqbit 任务失败：%v", err)
 		}
 		cancel()
 	}
 	_ = b.purgeCache()
+	notifyPlaybackLease(b, sess, false, leaseGen)
 }
 
 func (b *Backend) Stop() {
@@ -671,7 +700,7 @@ func (b *Backend) SetConfig(c torrentstream.Config) (bool, error) {
 	if !configNeedsSidecarRestart(c, old) {
 		return b.RestartRequired(), nil
 	}
-	if active || !b.proc.isRunning() {
+	if active || !b.proc.isRunning() || b.proc.isShared() {
 		return b.RestartRequired(), nil
 	}
 
@@ -730,7 +759,9 @@ func (b *Backend) Close() error {
 	defer b.prepMu.Unlock()
 
 	err := b.proc.close()
-	b.api.closeIdle()
+	if !b.proc.isShared() {
+		b.api.closeIdle()
+	}
 
 	if rmErr := os.RemoveAll(b.cacheDir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 		log.Printf("torrent: 退出时清理缓存目录失败：%v", rmErr)

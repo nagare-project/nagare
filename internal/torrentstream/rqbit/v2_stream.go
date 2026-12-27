@@ -1,0 +1,398 @@
+//go:build !android && !ios
+
+package rqbit
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	errs "github.com/nagare-project/nagare/internal/errors"
+	"github.com/nagare-project/nagare/internal/torrentstream"
+)
+
+// streamAPI abstracts control and streaming calls against either the legacy rqbit CLI
+// or the authenticated nagare-rqbit /stream scope.
+type streamAPI interface {
+	AddTorrent(ctx context.Context, baseURL string, body []byte, opts addTorrentOpts) (*addTorrentResponse, error)
+	TorrentDetails(ctx context.Context, baseURL string, id int) (*torrentDetails, error)
+	TorrentMetadata(ctx context.Context, baseURL string, id int) ([]byte, int, error)
+	TorrentStats(ctx context.Context, baseURL string, id int) (*torrentStats, error)
+	UpdateOnlyFiles(ctx context.Context, baseURL string, id int, onlyFiles []int) error
+	PauseTorrent(ctx context.Context, baseURL string, id int) error
+	StartTorrent(ctx context.Context, baseURL string, id int) error
+	DeleteTorrent(ctx context.Context, baseURL string, id int) error
+	OpenStream(ctx context.Context, baseURL string, id, fileIdx int, rangeHeader string) (*http.Response, error)
+	OpenStartupStream(ctx context.Context, baseURL string, id, fileIdx int, rangeHeader string) (*http.Response, error)
+	openStream(ctx context.Context, method, baseURL string, id, fileIdx int, rangeHeader, role string) (*http.Response, error)
+	haves(ctx context.Context, baseURL string, id int) ([]byte, int64, error)
+	closeIdle()
+}
+
+// streamHashAPI is optionally implemented by v2StreamAPI so every mutation carries
+// X-Nagare-Expected-Hash, X-Nagare-Generation, and a unique X-Nagare-Op-Id.
+type streamHashAPI interface {
+	UpdateOnlyFilesWithHash(ctx context.Context, baseURL string, id int, onlyFiles []int, expectedHash string) error
+	PauseTorrentWithHash(ctx context.Context, baseURL string, id int, expectedHash string) error
+	StartTorrentWithHash(ctx context.Context, baseURL string, id int, expectedHash string) error
+	DeleteTorrentWithHash(ctx context.Context, baseURL string, id int, expectedHash string) error
+}
+
+// streamLauncher abstracts lazy lifecycle management for legacy rqbit CLI or V2RuntimeHost.
+type streamLauncher interface {
+	ensureRunning(ctx context.Context, cfg torrentstream.Config) (string, error)
+	isRunning() bool
+	liveConfig() (torrentstream.Config, bool)
+	stop() error
+	close() error
+	isShared() bool
+}
+
+var (
+	_ streamAPI      = (*apiClient)(nil)
+	_ streamLauncher = (*processManager)(nil)
+	_ streamAPI      = (*v2StreamAPI)(nil)
+	_ streamHashAPI  = (*v2StreamAPI)(nil)
+	_ streamLauncher = (*v2StreamLauncher)(nil)
+)
+
+func (pm *processManager) isShared() bool { return false }
+
+// v2StreamAPI routes playback operations strictly to the /stream namespace of nagare-rqbit.
+// mutMu serializes generation assignment with HTTP dispatch so a concurrent Stop/Delete
+// can never race ahead of a higher-generation mutation and fail with 409 stale generation.
+type v2StreamAPI struct {
+	getClient func() *V2Client
+	mutMu     sync.Mutex
+	nextGen   uint64
+	nextOp    uint64
+}
+
+func newV2StreamAPI(getClient func() *V2Client) *v2StreamAPI {
+	return &v2StreamAPI{getClient: getClient}
+}
+
+func (a *v2StreamAPI) client() (*V2Client, error) {
+	if a == nil || a.getClient == nil {
+		return nil, errors.New("nagare-rqbit client unavailable")
+	}
+	c := a.getClient()
+	if c == nil {
+		return nil, errors.New("nagare-rqbit runtime is not running")
+	}
+	return c, nil
+}
+
+func (a *v2StreamAPI) withSerializedMutation(expectedHash, op string, fn func(c *V2Client, meta V2MutationMeta) error) error {
+	a.mutMu.Lock()
+	defer a.mutMu.Unlock()
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	a.nextOp++
+	a.nextGen++
+	meta := V2MutationMeta{
+		ExpectedHash: strings.ToLower(strings.TrimSpace(expectedHash)),
+		Generation:   a.nextGen,
+		OpID:         "stream-" + op + "-" + strconv.FormatUint(a.nextOp, 10),
+	}
+	return fn(c, meta)
+}
+
+func (a *v2StreamAPI) AddTorrent(ctx context.Context, baseURL string, body []byte, opts addTorrentOpts) (*addTorrentResponse, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	// Never send overwrite=true to v2; the strict query allowlist only accepts is_url, list_only, only_files.
+	raw, err := c.AddTorrent(ctx, baseURL, V2ScopeStream, body, opts.IsURL, opts.ListOnly, opts.OnlyFiles)
+	if err != nil {
+		return nil, err
+	}
+	var out addTorrentResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode v2 add torrent response: %w", err)
+	}
+	return &out, nil
+}
+
+func (a *v2StreamAPI) TorrentDetails(ctx context.Context, baseURL string, id int) (*torrentDetails, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.TorrentDetails(ctx, baseURL, V2ScopeStream, id)
+	if err != nil {
+		return nil, err
+	}
+	var out torrentDetails
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode v2 torrent details: %w", err)
+	}
+	return &out, nil
+}
+
+func (a *v2StreamAPI) TorrentMetadata(ctx context.Context, baseURL string, id int) ([]byte, int, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, 0, err
+	}
+	return c.TorrentMetadata(ctx, baseURL, V2ScopeStream, id)
+}
+
+func (a *v2StreamAPI) TorrentStats(ctx context.Context, baseURL string, id int) (*torrentStats, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.TorrentStats(ctx, baseURL, V2ScopeStream, id)
+	if err != nil {
+		return nil, err
+	}
+	var out torrentStats
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode v2 torrent stats: %w", err)
+	}
+	return &out, nil
+}
+
+func (a *v2StreamAPI) UpdateOnlyFiles(ctx context.Context, baseURL string, id int, onlyFiles []int) error {
+	return a.UpdateOnlyFilesWithHash(ctx, baseURL, id, onlyFiles, "")
+}
+
+func (a *v2StreamAPI) UpdateOnlyFilesWithHash(ctx context.Context, baseURL string, id int, onlyFiles []int, expectedHash string) error {
+	return a.withSerializedMutation(expectedHash, "onlyfiles", func(c *V2Client, meta V2MutationMeta) error {
+		return c.UpdateOnlyFiles(ctx, baseURL, V2ScopeStream, id, onlyFiles, meta)
+	})
+}
+
+func (a *v2StreamAPI) PauseTorrent(ctx context.Context, baseURL string, id int) error {
+	return a.PauseTorrentWithHash(ctx, baseURL, id, "")
+}
+
+func (a *v2StreamAPI) PauseTorrentWithHash(ctx context.Context, baseURL string, id int, expectedHash string) error {
+	return a.withSerializedMutation(expectedHash, "pause", func(c *V2Client, meta V2MutationMeta) error {
+		return c.Pause(ctx, baseURL, V2ScopeStream, id, meta)
+	})
+}
+
+func (a *v2StreamAPI) StartTorrent(ctx context.Context, baseURL string, id int) error {
+	return a.StartTorrentWithHash(ctx, baseURL, id, "")
+}
+
+func (a *v2StreamAPI) StartTorrentWithHash(ctx context.Context, baseURL string, id int, expectedHash string) error {
+	return a.withSerializedMutation(expectedHash, "start", func(c *V2Client, meta V2MutationMeta) error {
+		return c.Start(ctx, baseURL, V2ScopeStream, id, meta)
+	})
+}
+
+func (a *v2StreamAPI) DeleteTorrent(ctx context.Context, baseURL string, id int) error {
+	return a.DeleteTorrentWithHash(ctx, baseURL, id, "")
+}
+
+func (a *v2StreamAPI) DeleteTorrentWithHash(ctx context.Context, baseURL string, id int, expectedHash string) error {
+	return a.withSerializedMutation(expectedHash, "delete", func(c *V2Client, meta V2MutationMeta) error {
+		return c.DeleteStream(ctx, baseURL, id, meta)
+	})
+}
+
+func (a *v2StreamAPI) OpenStream(ctx context.Context, baseURL string, id, fileIdx int, rangeHeader string) (*http.Response, error) {
+	return a.openStream(ctx, http.MethodGet, baseURL, id, fileIdx, rangeHeader, "auxiliary")
+}
+
+func (a *v2StreamAPI) OpenStartupStream(ctx context.Context, baseURL string, id, fileIdx int, rangeHeader string) (*http.Response, error) {
+	return a.openStream(ctx, http.MethodGet, baseURL, id, fileIdx, rangeHeader, "startup")
+}
+
+func (a *v2StreamAPI) openStream(ctx context.Context, method, baseURL string, id, fileIdx int, rangeHeader, role string) (*http.Response, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	return c.OpenStream(ctx, method, baseURL, id, fileIdx, rangeHeader, role)
+}
+
+func (a *v2StreamAPI) haves(ctx context.Context, baseURL string, id int) ([]byte, int64, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, 0, err
+	}
+	return c.Haves(ctx, baseURL, V2ScopeStream, id)
+}
+
+func (a *v2StreamAPI) closeIdle() {
+	if a == nil || a.getClient == nil {
+		return
+	}
+	if c := a.getClient(); c != nil {
+		c.CloseIdle()
+	}
+}
+
+type v2StreamLauncher struct {
+	host     *V2RuntimeHost
+	ownsHost bool
+}
+
+func (l *v2StreamLauncher) ensureRunning(ctx context.Context, cfg torrentstream.Config) (string, error) {
+	if l.ownsHost {
+		l.host.SetListenConfig(cfg.ListenPort, cfg.PortForwarding)
+	}
+	baseURL, _, _, err := l.host.EnsureStarted(ctx)
+	return baseURL, err
+}
+
+func (l *v2StreamLauncher) isRunning() bool {
+	return l.host.IsRunning()
+}
+
+func (l *v2StreamLauncher) liveConfig() (torrentstream.Config, bool) {
+	return l.host.LiveConfig()
+}
+
+func (l *v2StreamLauncher) stop() error {
+	if !l.ownsHost {
+		// Never stop a shared dual-mode host from playback SetConfig.
+		return nil
+	}
+	return l.host.Stop()
+}
+
+func (l *v2StreamLauncher) close() error {
+	if !l.ownsHost {
+		return nil
+	}
+	return l.host.Close()
+}
+
+func (l *v2StreamLauncher) isShared() bool {
+	return !l.ownsHost
+}
+
+// NewV2Stream constructs a playback Backend backed by the /stream namespace of
+// a nagare-rqbit V2RuntimeHost. When ownsHost is false (dual mode), Close and
+// SetConfig never terminate the shared sidecar serving downloads.
+func NewV2Stream(opts Options, host *V2RuntimeHost, ownsHost bool) (*Backend, error) {
+	if host == nil {
+		return nil, errs.New(errs.CategoryInternal, "torrentstream.rqbitv2.new",
+			"新版磁力运行宿主未初始化", "这是 nagare 自身的问题，请反馈")
+	}
+	if strings.TrimSpace(opts.CacheDir) == "" {
+		return nil, errs.New(errs.CategoryInternal, "torrentstream.rqbitv2.new",
+			"磁力缓存目录未配置", "这是 nagare 自身的问题，请反馈")
+	}
+
+	base := opts.StreamBase
+	if base == nil {
+		base = func() string { return "" }
+	}
+	cleanCache := filepath.Clean(opts.CacheDir)
+	v2CacheRoot := filepath.Join(cleanCache, "rqbit-v2")
+	// Scope Backend.cacheDir strictly to playback sidecar subtitles and verify
+	// neither ancestor nor leaf is a symlink before purgeCache() deletes children.
+	subsCacheDir := filepath.Join(v2CacheRoot, "playback-subs")
+	if err := checkNoSymlinkPath(v2CacheRoot); err != nil {
+		return nil, errs.Wrap(errs.CategoryStorage, "torrentstream.rqbitv2.new",
+			"磁力缓存目录异常", "检查缓存目录权限后重试", err)
+	}
+	if err := checkNoSymlinkPath(subsCacheDir); err != nil {
+		return nil, errs.Wrap(errs.CategoryStorage, "torrentstream.rqbitv2.new",
+			"磁力字幕缓存目录异常", "检查缓存目录权限后重试", err)
+	}
+
+	cfg := normalizeConfig(opts.Config)
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	trackerDir := filepath.Join(filepath.Dir(cleanCache), "torrent-trackers")
+	trackerSync := torrentstream.NewTrackerSyncer(rootCtx, trackerDir)
+	if cfg.AutoUpdateTrackers {
+		trackerSync.EnsureFresh()
+	}
+
+	api := newV2StreamAPI(host.Client)
+	launcher := &v2StreamLauncher{host: host, ownsHost: ownsHost}
+
+	b := &Backend{
+		cacheDir:         subsCacheDir,
+		engineName:       "nagare-rqbit",
+		streamBase:       base,
+		api:              api,
+		proc:             launcher,
+		trackerSync:      trackerSync,
+		rootCtx:          rootCtx,
+		rootCancel:       rootCancel,
+		cfg:              cfg,
+		fetchTorrent:     fetchTorrentBytes,
+		onPlaybackActive: opts.OnPlaybackActive,
+	}
+
+	if err := b.purgeCache(); err != nil {
+		rootCancel()
+		trackerSync.Wait()
+		return nil, err
+	}
+	return b, nil
+}
+
+func pauseTorrentWithHash(ctx context.Context, api streamAPI, baseURL string, id int, expectedHash string) error {
+	if h, ok := api.(streamHashAPI); ok {
+		return h.PauseTorrentWithHash(ctx, baseURL, id, expectedHash)
+	}
+	return api.PauseTorrent(ctx, baseURL, id)
+}
+
+func startTorrentWithHash(ctx context.Context, api streamAPI, baseURL string, id int, expectedHash string) error {
+	if h, ok := api.(streamHashAPI); ok {
+		return h.StartTorrentWithHash(ctx, baseURL, id, expectedHash)
+	}
+	return api.StartTorrent(ctx, baseURL, id)
+}
+
+func updateOnlyFilesWithHash(ctx context.Context, api streamAPI, baseURL string, id int, onlyFiles []int, expectedHash string) error {
+	if h, ok := api.(streamHashAPI); ok {
+		return h.UpdateOnlyFilesWithHash(ctx, baseURL, id, onlyFiles, expectedHash)
+	}
+	return api.UpdateOnlyFiles(ctx, baseURL, id, onlyFiles)
+}
+
+func deleteTorrentWithHash(ctx context.Context, api streamAPI, baseURL string, id int, expectedHash string) error {
+	if h, ok := api.(streamHashAPI); ok {
+		return h.DeleteTorrentWithHash(ctx, baseURL, id, expectedHash)
+	}
+	return api.DeleteTorrent(ctx, baseURL, id)
+}
+
+func notifyPlaybackLease(b *Backend, s *session, active bool, gen uint64) {
+	if b == nil || b.onPlaybackActive == nil {
+		return
+	}
+	b.leaseMu.Lock()
+	defer b.leaseMu.Unlock()
+	if active {
+		if s == nil || s.isClosed() || b.currentSession() != s {
+			return
+		}
+		if s.leaseActive {
+			return
+		}
+		s.leaseActive = true
+	} else {
+		if s == nil || !s.leaseActive {
+			return
+		}
+		s.leaseActive = false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("torrent: playback lease hook panicked: %v", r)
+		}
+	}()
+	b.onPlaybackActive(active, gen)
+}

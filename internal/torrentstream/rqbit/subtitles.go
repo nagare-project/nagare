@@ -61,7 +61,7 @@ func (s *session) downloadSubtitles(ctx context.Context, videoIndex int) []strin
 	stopWatch := context.AfterFunc(s.ctx, cancel)
 	defer stopWatch()
 
-	if err := s.backend.api.UpdateOnlyFiles(subCtx, baseURL, tid, onlyFiles); err != nil {
+	if err := updateOnlyFilesWithHash(subCtx, s.backend.api, baseURL, tid, onlyFiles, infohash); err != nil {
 		log.Printf("torrent: 更新外挂字幕文件列表失败，已跳过：%v", err)
 		return nil
 	}

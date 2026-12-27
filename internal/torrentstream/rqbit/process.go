@@ -49,6 +49,9 @@ type Options struct {
 
 	HealthTimeout  time.Duration
 	StartupTimeout time.Duration
+
+	// OnPlaybackActive is an optional lease hook notified when playback starts or stops.
+	OnPlaybackActive func(active bool, gen uint64)
 }
 
 // fallbackRuntime wraps an anacrolix Runtime to expose why rqbit fell back.
