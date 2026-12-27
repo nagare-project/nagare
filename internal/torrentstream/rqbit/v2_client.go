@@ -59,6 +59,11 @@ func (c *V2Client) BindPort(port int) error {
 	return nil
 }
 
+// SanitizeText redacts this client's management token and raw magnet URIs from diagnostic text.
+func (c *V2Client) SanitizeText(raw string) string {
+	return SanitizeV2Log(raw, c.token)
+}
+
 // NewV2Client constructs an authenticated loopback client for one runtime instance.
 func NewV2Client(instance, token string) *V2Client {
 	noRedirect := func(_ *http.Request, _ []*http.Request) error {

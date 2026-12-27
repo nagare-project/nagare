@@ -25,6 +25,8 @@ const (
 	CategoryFS Category = "fs"
 	// CategoryInput：调用方输入不合法。
 	CategoryInput Category = "input"
+	// CategoryConflict：状态或版本冲突（HTTP 409）。
+	CategoryConflict Category = "conflict"
 	// CategoryInternal：nagare 自身缺陷，兜底类。
 	CategoryInternal Category = "internal"
 

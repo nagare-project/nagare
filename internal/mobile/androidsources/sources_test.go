@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -490,5 +491,44 @@ func TestManagedDownloadsConcurrentLifecycleNoRace(t *testing.T) {
 	}
 	if active, count, _ := md.ActiveSummary(); active || count != 0 {
 		t.Fatalf("after Close ActiveSummary = (%v, %d), want (false, 0)", active, count)
+	}
+}
+
+func TestMobileTorrentLifecycleRoutesHandleNilEngine(t *testing.T) {
+	origNew := newTorrentEngine
+	newTorrentEngine = func(torrentstream.Options) (*torrentstream.Engine, error) {
+		return nil, errors.New("simulated engine init failure")
+	}
+	t.Cleanup(func() { newTorrentEngine = origNew })
+
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	mux := http.NewServeMux()
+	err = installExtension(mobile.ExtraDeps{
+		DataDir:        filepath.Join(root, "data"),
+		CacheDir:       filepath.Join(root, "cache"),
+		Version:        "test",
+		Store:          st,
+		RegisterRoutes: func(fn func(*http.ServeMux)) { fn(mux) },
+	})
+	if err != nil {
+		t.Fatalf("installExtension: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/mobile/torrent/activity", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET activity status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/mobile/torrent/pause", nil)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST pause status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 }

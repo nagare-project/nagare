@@ -3,11 +3,16 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"io/fs"
+	"log"
 	"path/filepath"
 
 	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
 	"github.com/nagare-project/nagare/internal/torrentstream/rqbit"
+	"github.com/nagare-project/nagare/internal/torrentstream/transfer"
 )
 
 var streamExperiment string
@@ -15,6 +20,31 @@ var streamExperiment string
 // newTorrentEngine initializes the desktop torrent runtime (legacy rqbit CLI
 // with fallback to anacrolix by default; NAGARE_BT_MODE=stream|dual enables nagare-rqbit).
 func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir string, base *streamBaseHolder) (torrentstream.Runtime, error) {
+	eng, host, err := newTorrentEngineWithHost(st, cacheDir, dhtCacheDir, runtimeDir, filepath.Dir(cacheDir), exeDir, base)
+	if err != nil {
+		return nil, err
+	}
+	if host != nil {
+		// Standalone callers that don't manage the shared host close it via engine wrapper.
+		return &hostOwnedRuntime{Runtime: eng, host: host}, nil
+	}
+	return eng, nil
+}
+
+type hostOwnedRuntime struct {
+	torrentstream.Runtime
+	host *rqbit.V2RuntimeHost
+}
+
+func (r *hostOwnedRuntime) Close() error {
+	err := r.Runtime.Close()
+	if hErr := r.host.Close(); err == nil {
+		err = hErr
+	}
+	return err
+}
+
+func newTorrentEngineWithHost(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, dataDir, exeDir string, base *streamBaseHolder) (torrentstream.Runtime, *rqbit.V2RuntimeHost, error) {
 	c := st.TorrentConfig()
 	opts := rqbit.Options{
 		Options: torrentstream.Options{
@@ -38,13 +68,12 @@ func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir
 		opts.FocusedStartup = true
 		engine, err := torrentstream.New(opts.Options)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return engine, nil
+		return engine, nil, nil
 	}
 	mode := rqbit.CurrentBTMode()
 	if mode == rqbit.BTModeStream || mode == rqbit.BTModeDual {
-		dataDir := runtimeDir
 		if dataDir == "" {
 			dataDir = filepath.Dir(cacheDir)
 		}
@@ -57,14 +86,104 @@ func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir
 			AutoReconcileEmpty: mode == rqbit.BTModeStream,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		streamRT, err := rqbit.NewV2Stream(opts, host, true)
+		ownsHost := mode == rqbit.BTModeStream
+		streamRT, err := rqbit.NewV2Stream(opts, host, ownsHost)
 		if err != nil {
 			_ = host.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		return streamRT, nil
+		if ownsHost {
+			return streamRT, nil, nil
+		}
+		return streamRT, host, nil
 	}
-	return rqbit.NewOrFallback(opts)
+	rt, err := rqbit.NewOrFallback(opts)
+	return rt, nil, err
+}
+
+func newDesktopDownloadService(dataDir string, legacy *torrentstream.Downloader, v2Host *rqbit.V2RuntimeHost, rootFn func() string) downloadService {
+	var legacyAPI transfer.LegacyDownloader
+	if legacy != nil {
+		legacyAPI = legacy
+	}
+	mode := rqbit.CurrentBTMode()
+	if mode == rqbit.BTModeDual && v2Host != nil {
+		st, stErr := transfer.OpenStore(dataDir, false)
+		if stErr != nil {
+			log.Printf("磁力新版数据库打开失败，已禁用新增下载：%v", stErr)
+		}
+		adapter := transfer.NewV2DownloadAdapter(func(ctx context.Context) (string, *rqbit.V2Client, error) {
+			u, c, _, err := v2Host.EnsureStarted(ctx)
+			return u, c, err
+		})
+		mgr, err := transfer.NewManager(transfer.ManagerOptions{
+			Store:           st,
+			StoreErr:        stErr,
+			Legacy:          legacyAPI,
+			Engine:          adapter,
+			Root:            rootFn,
+			EnableNewV2Adds: stErr == nil,
+			StagingBaseDir:  v2Host.DownloadDir(),
+		})
+		if err != nil {
+			if st != nil {
+				_ = st.Close()
+			}
+			// Fail closed: never drop to bare legacy when v2 store state is uncertain.
+			log.Printf("磁力组合下载管理器初始化失败，已暂停新增下载：%v", err)
+			if fc, fcErr := transfer.NewManager(transfer.ManagerOptions{
+				StoreErr:        err,
+				Legacy:          legacyAPI,
+				Root:            rootFn,
+				EnableNewV2Adds: false,
+			}); fcErr == nil {
+				fc.Resume()
+				return fc
+			}
+			if legacy != nil {
+				legacy.Resume()
+			}
+			return legacy
+		}
+		mgr.Resume()
+		return mgr
+	}
+
+	// Legacy / stream rollback compatibility: if a previous v2 tasks.sqlite exists,
+	// mount it read-only so existing v2 jobs remain visible after rolling back to legacy.
+	roStore, roErr := transfer.OpenStore(dataDir, true)
+	if roErr == nil && roStore != nil {
+		mgr, err := transfer.NewManager(transfer.ManagerOptions{
+			Store:           roStore,
+			Legacy:          legacyAPI,
+			Root:            rootFn,
+			EnableNewV2Adds: false,
+			AllowReadOnlyV2: true,
+		})
+		if err == nil {
+			log.Print("磁力下载：检测到既有 v2 任务数据库，已以只读兼容模式挂载")
+			mgr.Resume()
+			return mgr
+		}
+		_ = roStore.Close()
+		roErr = err
+	}
+	if roErr != nil && !errors.Is(roErr, fs.ErrNotExist) {
+		log.Printf("磁力下载：读取既有 v2 任务数据库失败，已暂停新增下载以防止重复写入：%v", roErr)
+		if mgr, err := transfer.NewManager(transfer.ManagerOptions{
+			StoreErr:        roErr,
+			Legacy:          legacyAPI,
+			Root:            rootFn,
+			EnableNewV2Adds: false,
+		}); err == nil {
+			mgr.Resume()
+			return mgr
+		}
+	}
+	if legacy != nil {
+		legacy.Resume()
+	}
+	return legacy
 }

@@ -132,8 +132,12 @@ func installExtension(deps mobile.ExtraDeps) error {
 
 	if deps.RegisterRoutes != nil {
 		deps.RegisterRoutes(sourcesHandler.Register)
+		var lifecycleEngine mobileTorrentEngine
+		if engine != nil {
+			lifecycleEngine = engine
+		}
 		deps.RegisterRoutes(func(mux *http.ServeMux) {
-			registerMobileTorrentLifecycleRoutes(mux, deps.Player, engine, downloads)
+			registerMobileTorrentLifecycleRoutes(mux, deps.Player, lifecycleEngine, downloads)
 		})
 	}
 	if deps.RegisterTorrentSettings != nil {
@@ -189,10 +193,15 @@ type mobileTorrentActivity struct {
 	DownloadCount     int    `json:"downloadCount"`
 }
 
+type mobileTorrentEngine interface {
+	Status() torrentstream.Status
+	Stop()
+}
+
 func registerMobileTorrentLifecycleRoutes(
 	mux *http.ServeMux,
 	player interface{ Stop() },
-	engine *torrentstream.Engine,
+	engine mobileTorrentEngine,
 	downloads *managedDownloads,
 ) {
 	mux.HandleFunc("GET /api/mobile/torrent/activity", func(w http.ResponseWriter, _ *http.Request) {
