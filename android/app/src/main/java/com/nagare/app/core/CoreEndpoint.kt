@@ -11,7 +11,10 @@ data class CoreEndpoint(
     val port: Int = 0,
     val token: String = "",
     val running: Boolean = false,
-)
+) {
+    override fun toString(): String =
+        "CoreEndpoint(baseUrl=$baseUrl, port=$port, token=[REDACTED], running=$running)"
+}
 
 /**
  * Startup configuration serialized to `nagare_mobile_start(config_json)`.
@@ -25,7 +28,14 @@ data class CoreStartConfig(
     val memoryLimitMiB: Long = DEFAULT_MEMORY_LIMIT_MIB,
     val bundledSourceExecutable: String = "",
     val bundledSourceRoot: String = "",
+    val btMode: String = "",
+    val v2Port: Int = 0,
+    val v2Instance: String = "",
+    val v2Token: String = "",
 ) {
+    override fun toString(): String =
+        "CoreStartConfig(version=$version, btMode=$btMode, v2Port=$v2Port, v2Token=[REDACTED])"
+
     companion object {
         const val DEFAULT_MEMORY_LIMIT_MIB: Long = 256L
     }

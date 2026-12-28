@@ -20,6 +20,7 @@ use crate::runtime::{NagareRuntime, StartupConfig};
 struct ActiveAndroidRuntime {
     tokio_rt: Runtime,
     runtime: Arc<NagareRuntime>,
+    port: u16,
     server_task: tokio::task::JoinHandle<()>,
 }
 
@@ -67,14 +68,30 @@ pub extern "system" fn Java_com_nagare_app_core_NagareRqbitBridge_nativeStart(
             if raw.len() > MAX_ANDROID_CONFIG_BYTES {
                 return Err("startup config exceeded size limit");
             }
-            let mut slot = state_slot().lock();
-            if let Some(active) = slot.as_ref() {
-                let runtime = Arc::clone(&active.runtime);
-                let health = active.tokio_rt.block_on(runtime.health());
-                return Ok(serde_json::json!({ "ok": true, "health": health }));
-            }
             let cfg: StartupConfig =
                 serde_json::from_str(&raw).map_err(|_| "invalid startup config JSON")?;
+            let existing = {
+                let slot = state_slot().lock();
+                slot.as_ref().map(|active| {
+                    (
+                        active.tokio_rt.handle().clone(),
+                        Arc::clone(&active.runtime),
+                        active.port,
+                    )
+                })
+            };
+            if let Some((handle, runtime, port)) = existing {
+                if runtime.instance() != cfg.instance {
+                    return Err("runtime already running with a different instance");
+                }
+                let health = handle.block_on(runtime.health());
+                let handshake = runtime.handshake(port);
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "handshake": handshake,
+                    "health": health
+                }));
+            }
             let runtime = NagareRuntime::new(cfg).map_err(|_| "failed to initialize runtime")?;
             let tokio_rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -93,9 +110,16 @@ pub extern "system" fn Java_com_nagare_app_core_NagareRqbitBridge_nativeStart(
                 })
                 .map_err(|_| "failed to bind control listener")?;
             let handshake = runtime.handshake(addr.port());
+            let mut slot = state_slot().lock();
+            if slot.is_some() {
+                server_task.abort();
+                tokio_rt.block_on(runtime.shutdown());
+                return Err("runtime concurrently initialized");
+            }
             *slot = Some(ActiveAndroidRuntime {
                 tokio_rt,
                 runtime,
+                port: addr.port(),
                 server_task,
             });
             Ok(serde_json::json!({ "ok": true, "handshake": handshake }))
@@ -146,8 +170,9 @@ pub extern "system" fn Java_com_nagare_app_core_NagareRqbitBridge_nativeStop(
     let result = catch_unwind(AssertUnwindSafe(|| {
         let active = state_slot().lock().take();
         if let Some(active) = active {
-            active.tokio_rt.block_on(active.runtime.shutdown());
+            // Stop accepting new loopback requests before flushing runtime state.
             active.server_task.abort();
+            active.tokio_rt.block_on(active.runtime.shutdown());
             drop(active.tokio_rt);
         }
         serde_json::json!({ "ok": true, "stopped": true })

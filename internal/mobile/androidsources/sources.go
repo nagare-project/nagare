@@ -129,9 +129,11 @@ func installExtension(deps mobile.ExtraDeps) error {
 	}
 
 	sourcesHandler := sources.New(sDeps)
+	safExports := NewSAFExportService(deps.V2Instance, nil)
 
 	if deps.RegisterRoutes != nil {
 		deps.RegisterRoutes(sourcesHandler.Register)
+		deps.RegisterRoutes(safExports.Register)
 		var lifecycleEngine mobileTorrentEngine
 		if engine != nil {
 			lifecycleEngine = engine

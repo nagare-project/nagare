@@ -22,6 +22,10 @@ type ExtraDeps struct {
 	Version                 string
 	BundledSourceExecutable string
 	BundledSourceRoot       string
+	BTMode                  string
+	V2Port                  int
+	V2Instance              string
+	V2Token                 string
 	StreamBase              func() string
 	RegisterRoutes          func(func(*http.ServeMux))
 	RegisterStreamHandler   func(http.Handler)

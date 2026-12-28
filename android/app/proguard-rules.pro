@@ -1,5 +1,8 @@
-# Keep JNI entry points for native Go core bridge
+# Keep JNI entry points for native Go core and nagare-rqbit bridges
 -keep class com.nagare.app.core.NativeCoreBridge {
+    native <methods>;
+}
+-keep class com.nagare.app.core.NagareRqbitBridge {
     native <methods>;
 }
 

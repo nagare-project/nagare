@@ -42,6 +42,7 @@ import kotlinx.serialization.json.Json
  */
 class NagareCoreManager(
     private val bridge: CoreBridge = NativeCoreBridge,
+    private val rqbitBridge: RqbitV2Bridge = NagareRqbitBridge,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val activityClient: TorrentActivityClient = HttpTorrentActivityClient(),
     private val serviceControllerOverride: TorrentServiceController? = null,
@@ -66,6 +67,9 @@ class NagareCoreManager(
 
     @Volatile
     private var started = false
+
+    @Volatile
+    private var rqbitStarted = false
 
     @Volatile
     private var skipNextStopWorkCallback = false
@@ -426,12 +430,26 @@ class NagareCoreManager(
     internal suspend fun stopBlocking() {
         transitionMutex.withLock {
             activityEpoch.incrementAndGet()
-            if (!started) return
+            if (!started && !rqbitStarted) return
             stopActivityMonitor()
             coordinator.onCoreStopped()
-            bridge.stop()
-            started = false
-            _state.value = CoreState.Suspended
+            // Always stop Go core BEFORE stopping the Rust nagare-rqbit runtime.
+            try {
+                if (started) {
+                    bridge.stop()
+                }
+            } finally {
+                if (rqbitStarted) {
+                    try {
+                        rqbitBridge.stop()
+                    } catch (_: Throwable) {
+                        // Keep shutdown resilient.
+                    }
+                    rqbitStarted = false
+                }
+                started = false
+                _state.value = CoreState.Suspended
+            }
         }
     }
 
