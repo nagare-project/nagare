@@ -80,21 +80,21 @@ type Manager struct {
 	poller      *ActivePoller
 	nowFn       func() time.Time
 
-	mu                sync.Mutex
-	owners            map[string]OwnerKind
-	live              map[string]LiveProgress
-	engineIDByJob     map[string]int
+	mu                  sync.Mutex
+	owners              map[string]OwnerKind
+	live                map[string]LiveProgress
+	engineIDByJob       map[string]int
 	persistedProgress   map[string][2]int64
 	persistedProgressAt map[string]time.Time
 	rateHistory         map[string][]rateSamplePoint
-	hashShards        [64]sync.Mutex
-	suspended         bool
-	closed            bool
-	inFlightAddCnt    int
-	pollStarted       bool
-	pollCtx           context.Context
-	pollCancel        context.CancelFunc
-	pollWG            sync.WaitGroup
+	hashShards          [64]sync.Mutex
+	suspended           bool
+	closed              bool
+	inFlightAddCnt      int
+	pollStarted         bool
+	pollCtx             context.Context
+	pollCancel          context.CancelFunc
+	pollWG              sync.WaitGroup
 }
 
 type rateSamplePoint struct {
@@ -104,12 +104,12 @@ type rateSamplePoint struct {
 }
 
 const (
-	rateWindowDuration        = 8 * time.Second
-	rateIdleZeroDuration      = 6 * time.Second
-	rateMinDisplayBps         = 1024
-	rateHistoryMaxPoints      = 16
-	progressPersistMinGap     = 5 * time.Second
-	progressPersistMinDeltaB  = 256 * 1024
+	rateWindowDuration       = 8 * time.Second
+	rateIdleZeroDuration     = 6 * time.Second
+	rateMinDisplayBps        = 1024
+	rateHistoryMaxPoints     = 16
+	progressPersistMinGap    = 5 * time.Second
+	progressPersistMinDeltaB = 256 * 1024
 )
 
 // NewManager creates a composite Manager. If Store failed to open (StoreErr != nil),
@@ -126,14 +126,14 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		arbiter = NewRateLimitArbiter(nil)
 	}
 	m := &Manager{
-		opts:              opts,
-		arbiter:           arbiter,
-		diagnostics:       NewStallMonitor(),
-		poller:            NewActivePollerWithInterval(opts.PollInterval),
-		nowFn:             time.Now,
-		owners:            map[string]OwnerKind{},
-		live:              map[string]LiveProgress{},
-		engineIDByJob:     map[string]int{},
+		opts:                opts,
+		arbiter:             arbiter,
+		diagnostics:         NewStallMonitor(),
+		poller:              NewActivePollerWithInterval(opts.PollInterval),
+		nowFn:               time.Now,
+		owners:              map[string]OwnerKind{},
+		live:                map[string]LiveProgress{},
+		engineIDByJob:       map[string]int{},
 		persistedProgress:   map[string][2]int64{},
 		persistedProgressAt: map[string]time.Time{},
 		rateHistory:         map[string][]rateSamplePoint{},

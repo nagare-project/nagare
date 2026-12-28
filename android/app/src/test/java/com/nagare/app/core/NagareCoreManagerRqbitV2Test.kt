@@ -57,8 +57,8 @@ class NagareCoreManagerRqbitV2Test {
             rqbitBridge = fakeRqbit,
             ioDispatcher = dispatcher,
             activityClient = object : TorrentActivityClient {
-                override fun fetchActivity(endpoint: CoreEndpoint): TorrentActivitySnapshot = TorrentActivitySnapshot()
-                override fun stopActiveWork(endpoint: CoreEndpoint): Boolean = true
+                override suspend fun fetchActivity(endpoint: CoreEndpoint): TorrentActivitySnapshot? = TorrentActivitySnapshot()
+                override suspend fun stopActiveWork(endpoint: CoreEndpoint) = Unit
             },
             activityPollIntervalMs = 0L,
         )
@@ -122,8 +122,8 @@ class NagareCoreManagerRqbitV2Test {
             rqbitBridge = fakeRqbit,
             ioDispatcher = dispatcher,
             activityClient = object : TorrentActivityClient {
-                override fun fetchActivity(endpoint: CoreEndpoint): TorrentActivitySnapshot = TorrentActivitySnapshot()
-                override fun stopActiveWork(endpoint: CoreEndpoint): Boolean = true
+                override suspend fun fetchActivity(endpoint: CoreEndpoint): TorrentActivitySnapshot? = TorrentActivitySnapshot()
+                override suspend fun stopActiveWork(endpoint: CoreEndpoint) = Unit
             },
             activityPollIntervalMs = 0L,
         )
