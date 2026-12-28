@@ -13,6 +13,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/nagare-project/nagare/internal/library"
 )
@@ -40,8 +43,8 @@ var (
 func isWindowsReservedJobID(s string) bool {
 	switch s {
 	case "con", "prn", "aux", "nul",
-		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		"com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
 		return true
 	default:
 		return false
@@ -127,6 +130,9 @@ func checkRootRelNoSymlink(r *os.Root, rel string) error {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
+			if errors.Is(err, syscall.ENOTDIR) {
+				return fmt.Errorf("%w: existing file blocks directory path", errTargetConflict)
+			}
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -136,7 +142,7 @@ func checkRootRelNoSymlink(r *os.Root, rel string) error {
 	return nil
 }
 
-func ensureRootDirNoSymlink(r *os.Root, rel string, perm os.FileMode) error {
+func ensureRootDirNoSymlink(r *os.Root, rootAbs string, rel string, perm os.FileMode) error {
 	parts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
 	cur := ""
 	for _, p := range parts {
@@ -146,18 +152,28 @@ func ensureRootDirNoSymlink(r *os.Root, rel string, perm os.FileMode) error {
 		if p == ".." {
 			return fmt.Errorf("invalid relative path segment")
 		}
+		parentRel := cur
 		if cur == "" {
 			cur = p
 		} else {
 			cur = cur + "/" + p
 		}
 		info, err := r.Lstat(cur)
+		created := false
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
+				if errors.Is(err, syscall.ENOTDIR) {
+					return fmt.Errorf("%w: existing file blocks directory path", errTargetConflict)
+				}
 				return err
 			}
 			if mErr := r.Mkdir(cur, perm); mErr != nil && !errors.Is(mErr, fs.ErrExist) {
+				if errors.Is(mErr, syscall.ENOTDIR) {
+					return fmt.Errorf("%w: existing file blocks directory path", errTargetConflict)
+				}
 				return mErr
+			} else if mErr == nil {
+				created = true
 			}
 			// Re-verify newly created entry is a real directory.
 			info, err = r.Lstat(cur)
@@ -169,7 +185,16 @@ func ensureRootDirNoSymlink(r *os.Root, rel string, perm os.FileMode) error {
 			return fmt.Errorf("refusing symlink directory")
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("expected directory entry")
+			return fmt.Errorf("%w: existing non-directory blocks folder creation", errTargetConflict)
+		}
+		if created && rootAbs != "" {
+			parentAbs := rootAbs
+			if parentRel != "" {
+				parentAbs = filepath.Join(rootAbs, filepath.FromSlash(parentRel))
+			}
+			if sErr := syncDir(parentAbs); sErr != nil {
+				return sErr
+			}
 		}
 	}
 	return nil
@@ -270,6 +295,9 @@ func validateDeliveryRefs(job Job, d Delivery) (tempRel string, targetRel string
 	if !isValidJobID(job.ID) {
 		return "", "", fmt.Errorf("invalid job id")
 	}
+	if strings.ContainsRune(job.Root, '\x00') {
+		return "", "", fmt.Errorf("invalid job root")
+	}
 	root := filepath.Clean(job.Root)
 	tempBase := filepath.Join(root, library.IncompleteDirName, "v2-"+job.ID)
 	if d.TempRef == "" || !filepath.IsAbs(d.TempRef) {
@@ -282,19 +310,30 @@ func validateDeliveryRefs(job Job, d Delivery) (tempRel string, targetRel string
 	if err != nil || relFromTemp == "." || relFromTemp == ".." || strings.HasPrefix(relFromTemp, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("temp_ref outside job temp dir")
 	}
-	if _, err := SanitizeRelativePath(relFromTemp); err != nil {
+	relFromTempSlash := filepath.ToSlash(relFromTemp)
+	cleanTempRel, err := SanitizeRelativePath(relFromTempSlash)
+	if err != nil || cleanTempRel != relFromTempSlash {
 		return "", "", fmt.Errorf("unsafe temp_ref relative path")
 	}
-	tempRel = filepath.ToSlash(filepath.Join(library.IncompleteDirName, "v2-"+job.ID, relFromTemp))
+	tempRel = filepath.ToSlash(filepath.Join(library.IncompleteDirName, "v2-"+job.ID, cleanTempRel))
 
 	relTarget, err := filepath.Rel(root, filepath.Clean(d.TargetRef))
 	if err != nil || relTarget == "." || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("target_ref outside job root")
 	}
-	if _, err := SanitizeRelativePath(relTarget); err != nil {
+	relTargetSlash := filepath.ToSlash(relTarget)
+	cleanTargetRel, err := SanitizeRelativePath(relTargetSlash)
+	if err != nil || cleanTargetRel != relTargetSlash {
 		return "", "", fmt.Errorf("unsafe target_ref relative path")
 	}
-	targetRel = filepath.ToSlash(relTarget)
+	top := cleanTargetRel
+	if idx := strings.IndexByte(cleanTargetRel, '/'); idx > 0 {
+		top = cleanTargetRel[:idx]
+	}
+	if strings.HasPrefix(top, ".") || strings.EqualFold(top, library.IncompleteDirName) {
+		return "", "", fmt.Errorf("target_ref cannot use hidden or incomplete directory")
+	}
+	targetRel = cleanTargetRel
 	return tempRel, targetRel, nil
 }
 
@@ -318,7 +357,36 @@ func sanitizeSelectedFiles(selected []JobFile) error {
 	return nil
 }
 
-func planLocalDeliveries(job Job, selected []JobFile) ([]Delivery, error) {
+func pickUniqueJobFolder(ctx context.Context, st *Store, job Job, baseFolder string) string {
+	used := map[string]struct{}{}
+	if st != nil {
+		if dbUsed, err := st.ListOtherJobTargetTopDirs(ctx, job.Root, job.ID); err == nil {
+			for k := range dbUsed {
+				used[k] = struct{}{}
+			}
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Clean(job.Root)); err == nil {
+		for _, e := range entries {
+			used[strings.ToLower(norm.NFC.String(e.Name()))] = struct{}{}
+		}
+	}
+	for i := 1; i <= maxNumberedFolderTries; i++ {
+		cand := NumberedFolderName(baseFolder, i)
+		key := strings.ToLower(norm.NFC.String(cand))
+		if _, taken := used[key]; !taken {
+			return cand
+		}
+	}
+	// Deterministic unique fallback if 1..999 are all occupied.
+	suffix := job.ID
+	if len(suffix) > 8 {
+		suffix = suffix[len(suffix)-8:]
+	}
+	return fmt.Sprintf("%s-%s", baseFolder, suffix)
+}
+
+func planLocalDeliveries(ctx context.Context, st *Store, job Job, allFiles []JobFile, selected []JobFile) ([]Delivery, error) {
 	relInputs := make([]string, len(selected))
 	for i, f := range selected {
 		relInputs[i] = f.RelativePath
@@ -327,14 +395,23 @@ func planLocalDeliveries(job Job, selected []JobFile) ([]Delivery, error) {
 	if err != nil {
 		return nil, err
 	}
+	folder := ResolveJobFolder(job, allFiles, selected, resolvedTargets)
+	if folder != "" {
+		folder = pickUniqueJobFolder(ctx, st, job, folder)
+	}
 	tempBase := filepath.Join(filepath.Clean(job.Root), library.IncompleteDirName, "v2-"+job.ID)
 	deliveries := make([]Delivery, len(selected))
 	for i, f := range selected {
+		targetRel := resolvedTargets[i]
+		if folder != "" {
+			targetRel = filepath.Join(folder, targetRel)
+		}
 		deliveries[i] = Delivery{
 			JobID:     job.ID,
 			FileIdx:   f.FileIdx,
+			// TempRef stays directly under v2-<jobId>/ to keep staging paths short on Windows.
 			TempRef:   filepath.Join(tempBase, resolvedTargets[i]),
-			TargetRef: filepath.Join(filepath.Clean(job.Root), resolvedTargets[i]),
+			TargetRef: filepath.Join(filepath.Clean(job.Root), targetRel),
 			Step:      DeliveryPlanned,
 		}
 	}
@@ -415,7 +492,7 @@ func (e *LocalExporter) Export(ctx context.Context, job Job, files []JobFile, de
 	defer func() { _ = stagingRoot.Close() }()
 
 	tempPrefix := filepath.ToSlash(filepath.Join(library.IncompleteDirName, "v2-"+job.ID))
-	if err := ensureRootDirNoSymlink(targetRoot, tempPrefix, 0o700); err != nil {
+	if err := ensureRootDirNoSymlink(targetRoot, rootDir, tempPrefix, 0o700); err != nil {
 		return deliveries, err
 	}
 
@@ -450,6 +527,9 @@ func (e *LocalExporter) Export(ctx context.Context, job Job, files []JobFile, de
 		// Always verify target first: if present and matching, mark published idempotently;
 		// if present and non-matching or symlink, NEVER overwrite.
 		if err := checkRootRelNoSymlink(targetRoot, targetRel); err != nil {
+			if errors.Is(err, errTargetConflict) {
+				return out, err
+			}
 			return out, fmt.Errorf("%w: refusing symlink target %q", errTargetConflict, filepath.Base(targetRel))
 		}
 		if _, statErr := targetRoot.Lstat(targetRel); statErr == nil {
@@ -501,7 +581,7 @@ func (e *LocalExporter) Export(ctx context.Context, job Job, files []JobFile, de
 			}
 			d.Step = DeliveryCopying
 			d.PublishedRef = ""
-			if err := ensureRootDirNoSymlink(targetRoot, filepath.ToSlash(filepath.Dir(tempRel)), 0o700); err != nil {
+			if err := ensureRootDirNoSymlink(targetRoot, rootDir, filepath.ToSlash(filepath.Dir(tempRel)), 0o700); err != nil {
 				return out, err
 			}
 			if err := stageNoReplace(stagingRoot, srcRel, targetRoot, tempRel, job.Staging, rootDir, f.SHA256, f.ByteLength, e.ForceCrossVolume, spaceFn, reserved); err != nil {
@@ -531,7 +611,7 @@ func (e *LocalExporter) Export(ctx context.Context, job Job, files []JobFile, de
 		}
 
 		// Publish tempRel -> targetRel inside targetRoot without overwriting existing files.
-		if err := ensureRootDirNoSymlink(targetRoot, filepath.ToSlash(filepath.Dir(targetRel)), 0o700); err != nil {
+		if err := ensureRootDirNoSymlink(targetRoot, rootDir, filepath.ToSlash(filepath.Dir(targetRel)), 0o755); err != nil {
 			return out, err
 		}
 		if err := publishNoReplace(targetRoot, tempRel, targetRel, rootDir, f.SHA256, f.ByteLength, e.ForceCrossVolume, spaceFn, reserved); err != nil {
@@ -797,12 +877,15 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 		}
 		_ = stagingRoot.Close()
 
-		deliveries, err = planLocalDeliveries(job, selected)
+		deliveries, err = planLocalDeliveries(ctx, deps.Store, job, files, selected)
 		if err != nil {
 			return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
 		}
 		job, err = deps.Store.BeginCommit(ctx, job.ID, job.Generation, hashes, deliveries)
 		if err != nil {
+			if isUniqueConstraintErr(err) {
+				return setCommitError(ctx, deps.Store, job, ErrCodeTargetConflict), fmt.Errorf("%w: delivery target already claimed by another job", errTargetConflict)
+			}
 			return job, err
 		}
 		if err := deps.checkStep("after_begin_commit", job.ID, -1); err != nil {
@@ -820,7 +903,7 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 			if err := checkNoSymlinkPath(job.Root); err != nil {
 				return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
 			}
-			deliveries, err = planLocalDeliveries(job, selected)
+			deliveries, err = planLocalDeliveries(ctx, deps.Store, job, files, selected)
 			if err != nil {
 				return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
 			}
@@ -833,6 +916,9 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 			}
 			job, err = deps.Store.BeginCommit(ctx, job.ID, job.Generation, hashes, deliveries)
 			if err != nil {
+				if isUniqueConstraintErr(err) {
+					return setCommitError(ctx, deps.Store, job, ErrCodeTargetConflict), fmt.Errorf("%w: delivery target already claimed by another job", errTargetConflict)
+				}
 				return job, err
 			}
 		}
@@ -937,6 +1023,14 @@ func cleanupJobArtifacts(stagingBase string, job Job) {
 			}
 		}
 	}
+}
+
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
 }
 
 func setCommitError(ctx context.Context, st *Store, job Job, code string) Job {

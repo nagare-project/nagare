@@ -211,8 +211,10 @@ func TestCommitGateFaultInjectionMatrix(t *testing.T) {
 	partialPublishes := 0
 	{
 		content := []byte("new-episode-bytes")
-		_, st, job, dlRoot := setupCommitFixture(t, "6666666666666666666666666666666666666666", map[string][]byte{"ep01.mkv": content})
-		sentinel := filepath.Join(dlRoot, "ep01.mkv")
+		_, st, job, dlRoot := setupCommitFixture(t, "6666666666666666666666666666666666666666", map[string][]byte{"Show/ep01.mkv": content})
+		sentinelDir := filepath.Join(dlRoot, "Show")
+		require.NoError(t, os.MkdirAll(sentinelDir, 0o755))
+		sentinel := filepath.Join(sentinelDir, "ep01.mkv")
 		require.NoError(t, os.WriteFile(sentinel, []byte("existing-user-sentinel"), 0o600))
 		got, err := CommitJob(ctx, job.ID, CommitDeps{Store: st, VolumeSpace: generousSpace})
 		require.Error(t, err)
@@ -251,7 +253,7 @@ func TestCommitGateFaultInjectionMatrix(t *testing.T) {
 		rep, rErr := Reconcile(ctx, deps, nil)
 		require.NoError(t, rErr)
 		assert.Contains(t, rep.ResumedCommit, job.ID)
-		gotSum, hErr := hashFileSHA256(filepath.Join(dlRoot, "ep01.mkv"), int64(len(content)))
+		gotSum, hErr := hashFileSHA256(filepath.Join(dlRoot, "ep01.mkv", "ep01.mkv"), int64(len(content)))
 		if hErr != nil || gotSum != sha256Hex(content) {
 			partialPublishes++
 		}
@@ -442,4 +444,174 @@ func TestManagerResumeJobRetriesBlockedCommit(t *testing.T) {
 	after, _, _ := st.GetJob(ctx, job.ID)
 	assert.False(t, after.ScanPending)
 	assert.Equal(t, PhaseDone, after.Phase)
+}
+
+func TestCommitSubfoldersAndLibraryGrouping(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dlRoot := filepath.Join(tmp, "downloads")
+	require.NoError(t, os.MkdirAll(dlRoot, 0o700))
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	// Video files must be >= 1 MiB for library.ScanDir.
+	bigVid := make([]byte, 1024*1024+16)
+	subBytes := []byte("[Script Info]\nTitle: Sub\n")
+
+	// 1. Multi-file flat pack (with subset selection) -> <root>/Fate_stay night/<files>
+	stagingA := filepath.Join(tmp, "rqbit-v2", "jobs", "job-pack-a", "payload")
+	require.NoError(t, os.MkdirAll(stagingA, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingA, "ShowA - 01.mkv"), bigVid, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingA, "ShowA - 01.ass"), subBytes, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingA, "ShowA - 02.mkv"), bigVid, 0o600))
+	jobA, err := st.CreateJob(ctx, Job{
+		ID: "job-pack-a", InfoHash: "2121212121212121212121212121212121212121",
+		SourceKind: "magnet", SourceRef: "magnet:?xt=urn:btih:2121212121212121212121212121212121212121",
+		Title: "Fate/stay night.mkv", Root: dlRoot, Staging: stagingA,
+		Wanted: WantedRun, Phase: PhaseVerified,
+	}, []JobFile{
+		{FileIdx: 0, RelativePath: "ShowA - 01.mkv", ByteLength: int64(len(bigVid)), Selected: true},
+		{FileIdx: 1, RelativePath: "ShowA - 01.ass", ByteLength: int64(len(subBytes)), Selected: true},
+		{FileIdx: 2, RelativePath: "ShowA - 02.mkv", ByteLength: int64(len(bigVid)), Selected: false},
+	})
+	require.NoError(t, err)
+	gotA, err := CommitJob(ctx, jobA.ID, CommitDeps{Store: st, VolumeSpace: generousSpace})
+	require.NoError(t, err)
+	assert.Equal(t, PhaseDone, gotA.Phase)
+	_, err = os.Stat(filepath.Join(dlRoot, "Fate_stay night", "ShowA - 01.mkv"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(dlRoot, "Fate_stay night", "ShowA - 01.ass"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(dlRoot, "Fate_stay night", "ShowA - 02.mkv"))
+	assert.True(t, os.IsNotExist(err))
+
+	// 2. Single-file torrent -> <root>/SingleEp - 01.mkv/SingleEp - 01.mkv
+	stagingB := filepath.Join(tmp, "rqbit-v2", "jobs", "job-single-b", "payload")
+	require.NoError(t, os.MkdirAll(stagingB, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingB, "SingleEp - 01.mkv"), bigVid, 0o600))
+	jobB, err := st.CreateJob(ctx, Job{
+		ID: "job-single-b", InfoHash: "2323232323232323232323232323232323232323",
+		SourceKind: "magnet", SourceRef: "magnet:?xt=urn:btih:2323232323232323232323232323232323232323",
+		Title: "Single Show", Root: dlRoot, Staging: stagingB,
+		Wanted: WantedRun, Phase: PhaseVerified,
+	}, []JobFile{
+		{FileIdx: 0, RelativePath: "SingleEp - 01.mkv", ByteLength: int64(len(bigVid)), Selected: true},
+	})
+	require.NoError(t, err)
+	gotB, err := CommitJob(ctx, jobB.ID, CommitDeps{Store: st, VolumeSpace: generousSpace})
+	require.NoError(t, err)
+	assert.Equal(t, PhaseDone, gotB.Phase)
+	_, err = os.Stat(filepath.Join(dlRoot, "SingleEp - 01.mkv", "SingleEp - 01.mkv"))
+	require.NoError(t, err)
+
+	// 3. Scan & group with library.ScanDir + GroupByFolder: multi-file must NOT land in __root__.
+	scanRes, err := library.ScanDir(dlRoot)
+	require.NoError(t, err)
+	var sources []library.SourceFile
+	for _, f := range scanRes.Files {
+		if f.Kind == "video" {
+			sources = append(sources, library.SourceFile{RelPath: f.RelPath, AbsPath: f.AbsPath, Size: f.Size, MTimeMs: f.MTimeMs})
+		}
+	}
+	groups := library.GroupByFolder(library.BuildItems(sources))
+	require.GreaterOrEqual(t, len(groups), 1)
+	foundPackGroup := false
+	foundSingle := false
+	for _, f := range scanRes.Files {
+		if f.RelPath == "Fate_stay night/ShowA - 01.mkv" {
+			foundPackGroup = true
+		}
+		if f.RelPath == "SingleEp - 01.mkv" {
+			foundSingle = true
+		}
+	}
+	assert.True(t, foundPackGroup, "multi-file download must scan inside its subfolder")
+	assert.True(t, foundSingle, "single-file bundle must scan as an ExFAT-style bundle entry")
+	groupKeys := make([]string, 0, len(groups))
+	for _, g := range groups {
+		groupKeys = append(groupKeys, g.GroupKey)
+	}
+	assert.Contains(t, groupKeys, "Fate_stay night")
+	assert.Contains(t, groupKeys, "__root__")
+
+	// 4. Second multi-file pack with colliding sanitized title auto-numbers to "Fate_stay night (2)".
+	stagingC := filepath.Join(tmp, "rqbit-v2", "jobs", "job-pack-c", "payload")
+	require.NoError(t, os.MkdirAll(stagingC, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingC, "ShowA - 01.mkv"), bigVid, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingC, "ShowA - 02.mkv"), bigVid, 0o600))
+	jobC, err := st.CreateJob(ctx, Job{
+		ID: "job-pack-c", InfoHash: "2424242424242424242424242424242424242424",
+		SourceKind: "magnet", SourceRef: "magnet:?xt=urn:btih:2424242424242424242424242424242424242424",
+		Title: "Fate:stay night", Root: dlRoot, Staging: stagingC,
+		Wanted: WantedRun, Phase: PhaseVerified,
+	}, []JobFile{
+		{FileIdx: 0, RelativePath: "ShowA - 01.mkv", ByteLength: int64(len(bigVid)), Selected: true},
+		{FileIdx: 1, RelativePath: "ShowA - 02.mkv", ByteLength: int64(len(bigVid)), Selected: true},
+	})
+	require.NoError(t, err)
+	gotC, err := CommitJob(ctx, jobC.ID, CommitDeps{Store: st, VolumeSpace: generousSpace})
+	require.NoError(t, err)
+	assert.Equal(t, PhaseDone, gotC.Phase)
+	_, err = os.Stat(filepath.Join(dlRoot, "Fate_stay night (2)", "ShowA - 01.mkv"))
+	require.NoError(t, err)
+
+	// 5. Second single-file torrent with same filename auto-numbers to "SingleEp - 01 (2).mkv".
+	stagingD := filepath.Join(tmp, "rqbit-v2", "jobs", "job-single-d", "payload")
+	require.NoError(t, os.MkdirAll(stagingD, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingD, "SingleEp - 01.mkv"), bigVid, 0o600))
+	jobD, err := st.CreateJob(ctx, Job{
+		ID: "job-single-d", InfoHash: "2525252525252525252525252525252525252525",
+		SourceKind: "magnet", SourceRef: "magnet:?xt=urn:btih:2525252525252525252525252525252525252525",
+		Title: "Single Show 2", Root: dlRoot, Staging: stagingD,
+		Wanted: WantedRun, Phase: PhaseVerified,
+	}, []JobFile{
+		{FileIdx: 0, RelativePath: "SingleEp - 01.mkv", ByteLength: int64(len(bigVid)), Selected: true},
+	})
+	require.NoError(t, err)
+	gotD, err := CommitJob(ctx, jobD.ID, CommitDeps{Store: st, VolumeSpace: generousSpace})
+	require.NoError(t, err)
+	assert.Equal(t, PhaseDone, gotD.Phase)
+	_, err = os.Stat(filepath.Join(dlRoot, "SingleEp - 01 (2).mkv", "SingleEp - 01.mkv"))
+	require.NoError(t, err)
+
+	// 6. Existing regular file blocking a fixed delivery target directory returns ERR_TARGET_CONFLICT (not symlink msg).
+	stagingE := filepath.Join(tmp, "rqbit-v2", "jobs", "job-enotdir", "payload")
+	require.NoError(t, os.MkdirAll(stagingE, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingE, "block.mkv"), []byte("payload"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dlRoot, "block.mkv"), []byte("legacy-flat-file"), 0o600))
+	jobE, err := st.CreateJob(ctx, Job{
+		ID: "job-enotdir", InfoHash: "2626262626262626262626262626262626262626",
+		SourceKind: "magnet", SourceRef: "magnet:?xt=urn:btih:2626262626262626262626262626262626262626",
+		Title: "Blocked", Root: dlRoot, Staging: stagingE,
+		Wanted: WantedRun, Phase: PhaseVerified,
+	}, []JobFile{
+		{FileIdx: 0, RelativePath: "block.mkv", ByteLength: 7, Selected: true},
+	})
+	require.NoError(t, err)
+	_, err = st.BeginCommit(ctx, jobE.ID, jobE.Generation, map[int]string{0: sha256Hex([]byte("payload"))}, []Delivery{
+		{
+			FileIdx:   0,
+			TempRef:   filepath.Join(dlRoot, library.IncompleteDirName, "v2-"+jobE.ID, "block.mkv"),
+			TargetRef: filepath.Join(dlRoot, "block.mkv", "block.mkv"),
+			Step:      DeliveryPlanned,
+		},
+	})
+	require.NoError(t, err)
+	gotE, err := CommitJob(ctx, jobE.ID, CommitDeps{Store: st, VolumeSpace: generousSpace})
+	require.Error(t, err)
+	assert.Equal(t, ErrCodeTargetConflict, gotE.ErrorCode)
+	assert.NotContains(t, err.Error(), "symlink")
+
+	// 7. validateDeliveryRefs rejects hidden and .nagare-incomplete target top dirs.
+	_, _, vErr := validateDeliveryRefs(jobA, Delivery{
+		TempRef:   filepath.Join(dlRoot, library.IncompleteDirName, "v2-"+jobA.ID, "x.mkv"),
+		TargetRef: filepath.Join(dlRoot, library.IncompleteDirName, "v2-other", "x.mkv"),
+	})
+	assert.Error(t, vErr)
+	_, _, vErr = validateDeliveryRefs(jobA, Delivery{
+		TempRef:   filepath.Join(dlRoot, library.IncompleteDirName, "v2-"+jobA.ID, "x.mkv"),
+		TargetRef: filepath.Join(dlRoot, ".git", "config"),
+	})
+	assert.Error(t, vErr)
 }

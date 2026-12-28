@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/text/unicode/norm"
+
 	errs "github.com/nagare-project/nagare/internal/errors"
 	_ "modernc.org/sqlite"
 )
@@ -1089,6 +1091,46 @@ func (s *Store) SetScanPendingError(ctx context.Context, jobID string) (Job, err
 		       added_ms, updated_ms, completed_ms, scan_pending
 		FROM jobs WHERE id = ?`, jobID)
 	return scanJob(row)
+}
+
+// ListOtherJobTargetTopDirs returns NFC- and lowercase-normalized top-level
+// entry names under root already claimed by other jobs' persisted deliveries.
+func (s *Store) ListOtherJobTargetTopDirs(ctx context.Context, root, excludeJobID string) (map[string]struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return nil, err
+	}
+	cleanRoot := filepath.Clean(root)
+	rows, err := db.QueryContext(ctx, `
+		SELECT d.target_ref
+		FROM deliveries d
+		JOIN jobs j ON j.id = d.job_id
+		WHERE d.job_id != ? AND j.root = ?
+	`, excludeJobID, cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	used := map[string]struct{}{}
+	for rows.Next() {
+		var targetRef string
+		if err := rows.Scan(&targetRef); err != nil {
+			return nil, err
+		}
+		rel, rErr := filepath.Rel(cleanRoot, filepath.Clean(targetRef))
+		if rErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		slash := filepath.ToSlash(rel)
+		top := slash
+		if idx := strings.IndexByte(slash, '/'); idx > 0 {
+			top = slash[:idx]
+		}
+		used[strings.ToLower(norm.NFC.String(top))] = struct{}{}
+	}
+	return used, rows.Err()
 }
 
 // DeleteJob removes a job row (cascading to job_files and deliveries).

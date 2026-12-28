@@ -536,7 +536,7 @@ func TestManagerPollAutoCommitsAndAdvancesQueueWithoutResumingPaused(t *testing.
 	assert.False(t, cExists, "paused job C must never start")
 	assert.True(t, bAdded, "queued job B must be registered with its own jobID")
 
-	published, err := os.ReadFile(filepath.Join(rootDir, "ep1.mkv"))
+	published, err := os.ReadFile(filepath.Join(rootDir, "ep1.mkv", "ep1.mkv"))
 	require.NoError(t, err)
 	assert.Equal(t, payload, published)
 }
@@ -614,7 +614,7 @@ func TestManagerResumeRecoversCheckingJobAndResetEngineCache(t *testing.T) {
 		cur, okCur, _ := st.GetJobByInfoHash(ctx, hash)
 		return okCur && cur.Phase == PhaseDone
 	}, 3*time.Second, 20*time.Millisecond)
-	published, err := os.ReadFile(filepath.Join(rootDir, "check.mkv"))
+	published, err := os.ReadFile(filepath.Join(rootDir, "check.mkv", "check.mkv"))
 	require.NoError(t, err)
 	assert.Equal(t, payload, published)
 }
