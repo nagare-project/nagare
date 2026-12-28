@@ -81,7 +81,7 @@ pub extern "system" fn Java_com_nagare_app_core_NagareRqbitBridge_nativeStart(
                 })
             };
             if let Some((handle, runtime, port)) = existing {
-                if runtime.instance() != cfg.instance {
+                if runtime.instance != cfg.instance.trim() {
                     return Err("runtime already running with a different instance");
                 }
                 let health = handle.block_on(runtime.health());
