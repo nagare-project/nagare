@@ -72,6 +72,9 @@ class NagareCoreManager(
     private var rqbitStarted = false
 
     @Volatile
+    private var activeV2StreamDir: File? = null
+
+    @Volatile
     private var skipNextStopWorkCallback = false
 
     private var activityMonitorJob: Job? = null
@@ -327,8 +330,31 @@ class NagareCoreManager(
 
     private suspend fun startLocked(config: CoreStartConfig) {
         _state.value = CoreState.Starting
-        val payload = json.encodeToString(config)
-        val resp = parseResponse(bridge.start(payload))
+        val wantDual = config.btMode.isBlank() || config.btMode.equals("dual", ignoreCase = true)
+        var effectiveConfig = config
+        var startedRqbitHere = false
+        if (wantDual && config.v2Port == 0 && !rqbitStarted) {
+            val v2 = startRqbitV2Locked(File(config.dataDir), File(config.cacheDir))
+            if (v2 != null) {
+                startedRqbitHere = true
+                effectiveConfig = config.copy(
+                    btMode = "dual",
+                    v2Port = v2.port,
+                    v2Instance = v2.instance,
+                    v2Token = v2.token,
+                )
+            }
+        }
+        val payload = json.encodeToString(effectiveConfig)
+        val resp = try {
+            parseResponse(bridge.start(payload))
+        } catch (err: Throwable) {
+            if (startedRqbitHere) {
+                stopRqbitV2Locked()
+            }
+            _state.value = CoreState.Error("embedded core failed to start")
+            return
+        }
         val endpoint = resp.endpoint
         if (resp.ok && endpoint != null && endpoint.running && endpoint.baseUrl.isNotBlank()) {
             started = true
@@ -346,7 +372,168 @@ class NagareCoreManager(
                 coordinator.onStop()
             }
         } else {
+            if (startedRqbitHere) {
+                stopRqbitV2Locked()
+            }
             _state.value = CoreState.Error(resp.error ?: "embedded core failed to start")
+        }
+    }
+
+    private data class RqbitV2StartResult(
+        val port: Int,
+        val instance: String,
+        val token: String,
+    )
+
+    private fun isSafeDir(dir: File): Boolean {
+        val path = dir.toPath()
+        if (java.nio.file.Files.isSymbolicLink(path)) {
+            return false
+        }
+        return !dir.exists() || dir.isDirectory
+    }
+
+    private fun redactToken(text: String, token: String): String {
+        if (token.isEmpty()) return text
+        return text.replace(token, "[REDACTED]")
+    }
+
+    private fun startRqbitV2Locked(dataDir: File, cacheDir: File): RqbitV2StartResult? {
+        var token = ""
+        var streamDir: File? = null
+        var bridgeStartInvoked = false
+        return try {
+            val rng = java.security.SecureRandom()
+            val instanceBytes = ByteArray(16)
+            val tokenBytes = ByteArray(32)
+            rng.nextBytes(instanceBytes)
+            rng.nextBytes(tokenBytes)
+            val instance = "android-" + instanceBytes.joinToString("") { "%02x".format(it) }
+            token = tokenBytes.joinToString("") { "%02x".format(it) }
+
+            val cacheV2Root = File(cacheDir, "rqbit-v2")
+            val dataV2Root = File(dataDir, "rqbit-v2")
+            val streamRoot = File(cacheV2Root, "stream")
+            val downloadDir = File(dataV2Root, "jobs")
+            val downloadStateDir = File(dataV2Root, "state")
+            val downloadDhtDir = File(dataV2Root, "dht")
+            for (d in listOf(cacheV2Root, dataV2Root, streamRoot, downloadDir, downloadStateDir, downloadDhtDir)) {
+                if (!isSafeDir(d)) {
+                    Log.w(TAG, "Refusing unsafe rqbit-v2 directory; falling back to legacy engine")
+                    return null
+                }
+            }
+            if (streamRoot.isDirectory) {
+                val canonicalRoot = streamRoot.canonicalFile
+                streamRoot.listFiles()?.forEach { child ->
+                    try {
+                        if (!java.nio.file.Files.isSymbolicLink(child.toPath()) &&
+                            child.canonicalFile.parentFile == canonicalRoot
+                        ) {
+                            child.deleteRecursively()
+                        }
+                    } catch (_: Throwable) {
+                        // Best-effort cleanup of stale stream cache directories.
+                    }
+                }
+            }
+            streamRoot.mkdirs()
+            val createdStreamDir = File(streamRoot, instance)
+            if (!isSafeDir(createdStreamDir)) {
+                Log.w(TAG, "Refusing unsafe rqbit-v2 stream directory; falling back to legacy engine")
+                return null
+            }
+            createdStreamDir.mkdirs()
+            streamDir = createdStreamDir
+            downloadDir.mkdirs()
+            downloadStateDir.mkdirs()
+            downloadDhtDir.mkdirs()
+
+            val cfg = RqbitV2StartupConfig(
+                protocol = 1,
+                instance = instance,
+                token = token,
+                streamDir = createdStreamDir.absolutePath,
+                downloadDir = downloadDir.absolutePath,
+                downloadStateDir = downloadStateDir.absolutePath,
+                downloadDhtDir = downloadDhtDir.absolutePath,
+                fdLimit = 32,
+                build = "nagare-rqbit-v1",
+            )
+            bridgeStartInvoked = true
+            val raw = rqbitBridge.start(NagareRqbitBridge.encodeStartupConfig(json, cfg))
+            val parsed = NagareRqbitBridge.parseResponse(json, raw)
+            val hs = parsed.handshake
+            if (parsed.ok && hs != null && hs.protocol == 1 && hs.port in 1..65535 && hs.instance == instance) {
+                rqbitStarted = true
+                activeV2StreamDir = createdStreamDir
+                RqbitV2StartResult(
+                    port = hs.port,
+                    instance = hs.instance,
+                    token = token,
+                )
+            } else {
+                if (parsed.ok) {
+                    try {
+                        rqbitBridge.stop()
+                    } catch (_: Throwable) {
+                        // Best-effort teardown when handshake validation fails after start.
+                    }
+                }
+                safeDeleteStreamDir(streamRoot, createdStreamDir)
+                val safeErr = redactToken(parsed.error ?: "invalid handshake", token)
+                Log.w(TAG, "nagare-rqbit unavailable ($safeErr); falling back to legacy engine")
+                null
+            }
+        } catch (err: Throwable) {
+            if (bridgeStartInvoked) {
+                try {
+                    rqbitBridge.stop()
+                } catch (_: Throwable) {
+                    // Best-effort cleanup if native startup partially succeeded before throwing.
+                }
+            }
+            val dir = streamDir
+            if (dir != null) {
+                safeDeleteStreamDir(File(cacheDir, "rqbit-v2/stream"), dir)
+            }
+            val safeMsg = redactToken(err.message ?: err.javaClass.simpleName, token)
+            Log.w(TAG, "Failed to start nagare-rqbit ($safeMsg); falling back to legacy engine")
+            null
+        }
+    }
+
+    private fun safeDeleteStreamDir(streamRoot: File, dir: File) {
+        try {
+            if (java.nio.file.Files.isSymbolicLink(streamRoot.toPath()) ||
+                java.nio.file.Files.isSymbolicLink(dir.toPath())
+            ) {
+                return
+            }
+            if (dir.canonicalFile.parentFile == streamRoot.canonicalFile) {
+                dir.deleteRecursively()
+            }
+        } catch (_: Throwable) {
+            // Best-effort cleanup.
+        }
+    }
+
+    private fun stopRqbitV2Locked() {
+        if (rqbitStarted) {
+            try {
+                rqbitBridge.stop()
+            } catch (_: Throwable) {
+                // Keep shutdown resilient.
+            }
+            rqbitStarted = false
+        }
+        val dir = activeV2StreamDir
+        activeV2StreamDir = null
+        if (dir != null) {
+            val root = dir.parentFile
+            if (root != null) {
+                safeDeleteStreamDir(root, dir)
+            }
         }
     }
 
@@ -439,14 +626,7 @@ class NagareCoreManager(
                     bridge.stop()
                 }
             } finally {
-                if (rqbitStarted) {
-                    try {
-                        rqbitBridge.stop()
-                    } catch (_: Throwable) {
-                        // Keep shutdown resilient.
-                    }
-                    rqbitStarted = false
-                }
+                stopRqbitV2Locked()
                 started = false
                 _state.value = CoreState.Suspended
             }

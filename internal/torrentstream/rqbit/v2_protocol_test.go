@@ -24,7 +24,7 @@ func TestParseBTMode(t *testing.T) {
 		in   string
 		want BTMode
 	}{
-		{"", BTModeLegacy},
+		{"", BTModeDual},
 		{"legacy", BTModeLegacy},
 		{"LEGACY", BTModeLegacy},
 		{" stream ", BTModeStream},

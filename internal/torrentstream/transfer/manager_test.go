@@ -1224,13 +1224,14 @@ func TestManagerPollJobEngineStatesAndEMASmoothing(t *testing.T) {
 		assert.Zero(t, lp.zeroRateStreak)
 	})
 
-	t.Run("EMA smoothing dampens drops and zeroes on sustained zero or pause", func(t *testing.T) {
+	t.Run("rolling window smoothing dampens drops and zeroes on sustained zero or pause", func(t *testing.T) {
 		const hash = "4000000000000000000000000000000000000001"
 		tmp := t.TempDir()
 		st, err := OpenStore(tmp, false)
 		require.NoError(t, err)
 		defer func() { _ = st.Close() }()
 
+		now := time.Unix(1_700_000_000, 0)
 		eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
 		mgr, err := NewManager(ManagerOptions{
 			Store:           st,
@@ -1240,6 +1241,7 @@ func TestManagerPollJobEngineStatesAndEMASmoothing(t *testing.T) {
 			MaxConcurrent:   2,
 		})
 		require.NoError(t, err)
+		mgr.nowFn = func() time.Time { return now }
 		defer func() { _ = mgr.Close() }()
 
 		_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
@@ -1253,27 +1255,35 @@ func TestManagerPollJobEngineStatesAndEMASmoothing(t *testing.T) {
 		require.NoError(t, mgr.pollJob(ctx, j))
 		assert.Equal(t, int64(10000), mgr.liveSnapshot(j.ID).DownRate)
 
-		// Non-zero drop is EMA-smoothed (0.35*2000 + 0.65*10000 = 7200).
+		// Non-zero drop is averaged across the 8s window ((10000 + 2000)/2 = 6000).
+		now = now.Add(2 * time.Second)
 		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 0, TotalBytes: 100000, DownRate: 2000})
 		require.NoError(t, mgr.pollJob(ctx, j))
 		lp := mgr.liveSnapshot(j.ID)
-		assert.Equal(t, int64(7200), lp.DownRate)
+		assert.Equal(t, int64(6000), lp.DownRate)
 		assert.Equal(t, int64(1000), lp.BytesDone, "progress high-water mark preserved while not finished")
 
-		// Zero tick 1 -> halved (3600).
+		// Zero ticks stay smoothed while within idle window, then drop to 0 once idle window completes.
+		now = now.Add(2 * time.Second)
 		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 1200, TotalBytes: 100000, DownRate: 0})
 		require.NoError(t, mgr.pollJob(ctx, j))
-		assert.Equal(t, int64(3600), mgr.liveSnapshot(j.ID).DownRate)
+		assert.Equal(t, int64(4000), mgr.liveSnapshot(j.ID).DownRate)
 
-		// Zero tick 2 -> halved (1800).
+		now = now.Add(2 * time.Second)
 		require.NoError(t, mgr.pollJob(ctx, j))
-		assert.Equal(t, int64(1800), mgr.liveSnapshot(j.ID).DownRate)
+		assert.Equal(t, int64(3000), mgr.liveSnapshot(j.ID).DownRate)
 
-		// Zero tick 3 (sustained) -> 0.
+		now = now.Add(2 * time.Second)
+		require.NoError(t, mgr.pollJob(ctx, j))
+		assert.Equal(t, int64(2400), mgr.liveSnapshot(j.ID).DownRate)
+
+		// At t=10s, all samples in the trailing 6s idle window [4s, 10s] are zero with no byte progress -> 0.
+		now = now.Add(2 * time.Second)
 		require.NoError(t, mgr.pollJob(ctx, j))
 		assert.Zero(t, mgr.liveSnapshot(j.ID).DownRate)
 
-		// Pause zeroes immediately even from a high live rate.
+		// Pause zeroes immediately even from a high live rate and clears window history.
+		now = now.Add(2 * time.Second)
 		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 2000, TotalBytes: 100000, DownRate: 16000, Peers: 3, Seeders: 1})
 		require.NoError(t, mgr.pollJob(ctx, j))
 		paused, err := mgr.PauseJob(ctx, hash)
@@ -1399,4 +1409,199 @@ func TestManagerPauseResumeEngineDivergenceHardening(t *testing.T) {
 		assert.Equal(t, WantedRun, got.Wanted)
 		assert.Equal(t, PhaseDownloading, got.Phase)
 	})
+}
+
+func TestManagerPausedProgressPersistsAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	const hash = "7000000000000000000000000000000000000001"
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+
+	eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+	})
+	require.NoError(t, err)
+
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+	require.NoError(t, err)
+	j, ok, err := st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	eng.setStats(LiveProgress{EngineState: "live", BytesDone: 15_319_731, TotalBytes: 288_998_067, DownRate: 512_000})
+	require.NoError(t, mgr.pollJob(ctx, j))
+	_, err = mgr.PauseJob(ctx, hash)
+	require.NoError(t, err)
+	require.NoError(t, mgr.Close())
+
+	// Reopen store and manager with an empty live map; List() must immediately show persisted progress.
+	st2, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st2.Close() }()
+	mgr2, err := NewManager(ManagerOptions{
+		Store:           st2,
+		Engine:          &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}},
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr2.Close() }()
+
+	views := mgr2.List()
+	require.Len(t, views, 1)
+	assert.Equal(t, PhasePaused, views[0].Phase)
+	assert.Equal(t, int64(15_319_731), views[0].BytesDone)
+	assert.Equal(t, int64(288_998_067), views[0].Size)
+}
+
+type failingExistsEngine struct {
+	fakeEngine
+	err error
+}
+
+func (e *failingExistsEngine) Exists(_ context.Context, _ string) (int, bool, error) {
+	return 0, false, e.err
+}
+
+func TestManagerRemoveFailedJobCleansOwnedStagingEvenWhenEngineErrors(t *testing.T) {
+	ctx := context.Background()
+	const hash = "8000000000000000000000000000000000000001"
+	tmp := t.TempDir()
+	stagingBase := filepath.Join(tmp, "rqbit-v2", "jobs")
+	jobStaging := filepath.Join(stagingBase, "job-failed-1", "payload")
+	outsideFile := filepath.Join(tmp, "downloads", "keep.mkv")
+	require.NoError(t, os.MkdirAll(jobStaging, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(jobStaging, "partial.mkv"), []byte("partial"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Dir(outsideFile), 0o700))
+	require.NoError(t, os.WriteFile(outsideFile, []byte("keep"), 0o600))
+
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	_, err = st.CreateJob(ctx, Job{
+		ID:         "job-failed-1",
+		InfoHash:   hash,
+		Wanted:     WantedPause,
+		Phase:      PhaseFailed,
+		ErrorCode:  ErrCodeEngineError,
+		SourceKind: "magnet",
+		SourceRef:  "magnet:?xt=urn:btih:" + hash,
+		Title:      "Failed Show",
+		Root:       filepath.Join(tmp, "downloads"),
+		Staging:    jobStaging,
+	}, nil)
+	require.NoError(t, err)
+
+	eng := &failingExistsEngine{fakeEngine: fakeEngine{infohash: hash}, err: assert.AnError}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		StagingBaseDir:  stagingBase,
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	ok, err := mgr.Remove(hash)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	_, err = os.Stat(jobStaging)
+	assert.True(t, os.IsNotExist(err), "failed job staging dir must be removed")
+	_, err = os.Stat(outsideFile)
+	assert.NoError(t, err, "files outside staging must remain untouched")
+}
+
+func TestManagerSmoothDownRateRollingWindowAndIdleZero(t *testing.T) {
+	tmp := t.TempDir()
+	mgr, err := NewManager(ManagerOptions{
+		Root:          func() string { return tmp },
+		MaxConcurrent: 2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	t0 := time.Unix(1_700_000_000, 0)
+	samples := []struct {
+		offset time.Duration
+		rate   int64
+		bytes  int64
+		want   int64
+	}{
+		{0 * time.Second, 800_000, 1_000_000, 800_000},
+		{2 * time.Second, 0, 1_000_000, 400_000},
+		{4 * time.Second, 400_000, 2_000_000, 400_000},
+		{6 * time.Second, 0, 2_000_000, 300_000},
+		{8 * time.Second, 600_000, 3_000_000, 360_000},
+	}
+	for _, s := range samples {
+		got := mgr.smoothDownRate("job-1", t0.Add(s.offset), s.rate, s.bytes)
+		assert.Equal(t, s.want, got, "at offset=%v", s.offset)
+	}
+
+	// Sustained zero rate with no byte progress for >= 6s must drop display rate to 0.
+	_ = mgr.smoothDownRate("job-1", t0.Add(10*time.Second), 0, 3_000_000)
+	_ = mgr.smoothDownRate("job-1", t0.Add(12*time.Second), 0, 3_000_000)
+	_ = mgr.smoothDownRate("job-1", t0.Add(14*time.Second), 0, 3_000_000)
+	gotIdle := mgr.smoothDownRate("job-1", t0.Add(16*time.Second), 0, 3_000_000)
+	assert.Zero(t, gotIdle)
+
+	// Resetting history clears prior samples cleanly.
+	mgr.resetRateHistory("job-1")
+	gotFresh := mgr.smoothDownRate("job-1", t0.Add(18*time.Second), 500_000, 3_500_000)
+	assert.Equal(t, int64(500_000), gotFresh)
+}
+
+type suspendableFakeLegacy struct {
+	fakeLegacy
+	suspendCalls atomic.Int32
+}
+
+func (f *suspendableFakeLegacy) Suspend() {
+	f.suspendCalls.Add(1)
+}
+
+func TestManagerActiveSummaryAndSuspendLegacy(t *testing.T) {
+	ctx := context.Background()
+	const hash = "9000000000000000000000000000000000000001"
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	leg := &suspendableFakeLegacy{}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Legacy:          leg,
+		Engine:          &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}},
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash, Title: "Show"})
+	require.NoError(t, err)
+
+	active, count, title := mgr.ActiveSummary()
+	assert.True(t, active)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, "Show", title)
+
+	mgr.Suspend()
+	assert.Equal(t, int32(1), leg.suspendCalls.Load())
+	active, count, title = mgr.ActiveSummary()
+	assert.False(t, active)
+	assert.Zero(t, count)
+	assert.Empty(t, title)
 }

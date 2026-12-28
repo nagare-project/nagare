@@ -703,12 +703,13 @@ function DownloadRow({
 
   const active = isTaskActive(task)
   const isPaused = task.phase === 'paused'
+  const isQueued = task.phase === 'queued'
   const isCommitting = task.phase === 'committing'
   const pct = task.size ? Math.min(100, Math.floor((task.bytesDone / task.size) * 100)) : 0
   const name = task.name ?? task.title
   const removeLabel = active ? '取消并删除已下载部分' : task.state === 'done' ? '从列表移除' : '删除'
   const eta =
-    !isPaused && !isCommitting && task.state === 'downloading' && task.downRate > 0 && task.size !== undefined && task.size > task.bytesDone
+    !isPaused && !isQueued && !isCommitting && task.state === 'downloading' && task.downRate > 0 && task.size !== undefined && task.size > task.bytesDone
       ? formatEta((task.size - task.bytesDone) / task.downRate)
       : ''
   const firstPath = task.paths && task.paths.length > 0 ? task.paths[0] : undefined
@@ -744,6 +745,9 @@ function DownloadRow({
           {isPaused && (
             <span className="task-pill task-pill--warn">已暂停</span>
           )}
+          {isQueued && !isPaused && !isCommitting && (
+            <span className="task-pill task-pill--warn">排队中</span>
+          )}
           {task.phase === 'checking' && !isPaused && !isCommitting && (
             <span className="task-pill task-pill--warn">校验中</span>
           )}
@@ -774,13 +778,24 @@ function DownloadRow({
           </div>
         )}
 
-        {active && !isCommitting && (
+        {active && !isCommitting && !isQueued && (
           <p className="task-meta" style={mono}>
             {[
               task.size ? `${formatBytes(task.bytesDone)} / ${formatBytes(task.size)}` : null,
               task.state === 'downloading' ? formatRate(task.downRate) : null,
               eta || null,
               `分享者 ${task.peers}`,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        )}
+
+        {isQueued && (
+          <p className="task-meta" style={mono}>
+            {[
+              task.size ? `${formatBytes(task.bytesDone)} / ${formatBytes(task.size)}` : null,
+              '等待其他任务完成后自动开始',
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -823,7 +838,7 @@ function DownloadRow({
       </div>
 
       <div className="task-right">
-        {task.state === 'downloading' && !isPaused && !isCommitting && (
+        {task.state === 'downloading' && !isPaused && !isCommitting && !isQueued && (
           <span className="task-pct" style={mono}>
             {pct}%
           </span>

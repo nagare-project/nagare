@@ -418,6 +418,48 @@ describe('磁力下载页主列表（DownloadsPanel）', () => {
     await unmount()
   })
 
+  it('renders 排队中 pill and waiting hint only when phase is queued', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Queued Show',
+          state: 'downloading',
+          phase: 'queued',
+          bytesDone: 0,
+          downRate: 0,
+          peers: 0,
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Downloading Show',
+          state: 'downloading',
+          phase: 'downloading',
+        }),
+        task({
+          id: '3'.repeat(40),
+          title: 'Paused Show',
+          state: 'downloading',
+          phase: 'paused',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    const queuedPill = rows[0]?.querySelector('.task-pill.task-pill--warn')
+    expect(queuedPill?.textContent).toBe('排队中')
+    const queuedMeta = rows[0]?.querySelector('.task-meta')?.textContent ?? ''
+    expect(queuedMeta).toContain('等待其他任务完成后自动开始')
+    expect(queuedMeta).not.toContain('0 B/s')
+    expect(queuedMeta).not.toContain('分享者 0')
+    expect(rows[0]?.querySelector('.task-pct')).toBeNull()
+    expect(rows[1]?.textContent).not.toContain('排队中')
+    expect(rows[2]?.textContent).not.toContain('排队中')
+    await unmount()
+  })
+
   it('shows non-empty task.error when state is not failed and errorCode is empty, but hides it when done', async () => {
     vi.mocked(fetchDownloads).mockResolvedValue({
       dir: '/downloads',

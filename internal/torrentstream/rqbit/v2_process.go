@@ -63,6 +63,25 @@ type V2Process struct {
 	closeErr  error
 }
 
+// DetectBundledV2Binary locates a nagare-rqbit executable strictly inside
+// application-bundled sibling paths (never searching PATH).
+func DetectBundledV2Binary(exeDir string) (string, error) {
+	binName := nagareRqbitBinaryName()
+	if exeDir != "" {
+		candidates := []string{
+			filepath.Join(exeDir, binName),
+			filepath.Join(exeDir, "..", "Resources", binName),
+			filepath.Join(exeDir, "..", "lib", "nagare", binName),
+		}
+		for _, c := range candidates {
+			if isRegularExecutable(c) {
+				return cleanAbs(c)
+			}
+		}
+	}
+	return "", fmt.Errorf("bundled %s binary not found", binName)
+}
+
 // DetectV2Binary locates the nagare-rqbit executable in precedence order:
 // explicit path -> NAGARE_RQBIT_V2_BIN -> bundled sibling paths -> PATH.
 func DetectV2Binary(binaryPath, exeDir string) (string, error) {
@@ -78,19 +97,10 @@ func DetectV2Binary(binaryPath, exeDir string) (string, error) {
 		}
 		return "", fmt.Errorf("nagare-rqbit binary not found at %s=%q", envV2BinaryPath, env)
 	}
-	binName := nagareRqbitBinaryName()
-	if exeDir != "" {
-		candidates := []string{
-			filepath.Join(exeDir, binName),
-			filepath.Join(exeDir, "..", "Resources", binName),
-			filepath.Join(exeDir, "..", "lib", "nagare", binName),
-		}
-		for _, c := range candidates {
-			if isRegularExecutable(c) {
-				return cleanAbs(c)
-			}
-		}
+	if bundled, err := DetectBundledV2Binary(exeDir); err == nil {
+		return bundled, nil
 	}
+	binName := nagareRqbitBinaryName()
 	if found, err := exec.LookPath(binName); err == nil && isRegularExecutable(found) {
 		return cleanAbs(found)
 	}

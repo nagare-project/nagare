@@ -136,9 +136,9 @@ func sanitizeSegment(seg string) string {
 }
 
 const (
-	maxJobFolderBytes     = 180
-	maxJobFolderUTF16     = 180
-	maxPreservedExtBytes  = 16
+	maxJobFolderBytes      = 180
+	maxJobFolderUTF16      = 180
+	maxPreservedExtBytes   = 16
 	maxNumberedFolderTries = 999
 )
 

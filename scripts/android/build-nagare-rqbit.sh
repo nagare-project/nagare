@@ -22,7 +22,7 @@ if [[ ${#abis[@]} -eq 0 ]]; then
   abis=("arm64-v8a" "x86_64")
 fi
 
-ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
 if [[ -z "$ndk" || ! -d "$ndk" ]]; then
   echo "error: ANDROID_NDK_HOME (or ANDROID_NDK_ROOT) pointing to NDK r27+ is required" >&2
   exit 2

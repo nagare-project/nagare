@@ -78,20 +78,39 @@ type Manager struct {
 	arbiter     *RateLimitArbiter
 	diagnostics *StallMonitor
 	poller      *ActivePoller
+	nowFn       func() time.Time
 
-	mu             sync.Mutex
-	owners         map[string]OwnerKind
-	live           map[string]LiveProgress
-	engineIDByJob  map[string]int
-	hashShards     [64]sync.Mutex
-	suspended      bool
-	closed         bool
-	inFlightAddCnt int
-	pollStarted    bool
-	pollCtx        context.Context
-	pollCancel     context.CancelFunc
-	pollWG         sync.WaitGroup
+	mu                sync.Mutex
+	owners            map[string]OwnerKind
+	live              map[string]LiveProgress
+	engineIDByJob     map[string]int
+	persistedProgress   map[string][2]int64
+	persistedProgressAt map[string]time.Time
+	rateHistory         map[string][]rateSamplePoint
+	hashShards        [64]sync.Mutex
+	suspended         bool
+	closed            bool
+	inFlightAddCnt    int
+	pollStarted       bool
+	pollCtx           context.Context
+	pollCancel        context.CancelFunc
+	pollWG            sync.WaitGroup
 }
+
+type rateSamplePoint struct {
+	at        time.Time
+	rate      int64
+	bytesDone int64
+}
+
+const (
+	rateWindowDuration        = 8 * time.Second
+	rateIdleZeroDuration      = 6 * time.Second
+	rateMinDisplayBps         = 1024
+	rateHistoryMaxPoints      = 16
+	progressPersistMinGap     = 5 * time.Second
+	progressPersistMinDeltaB  = 256 * 1024
+)
 
 // NewManager creates a composite Manager. If Store failed to open (StoreErr != nil),
 // new v2 adds fail closed without falling back to creating duplicate legacy jobs.
@@ -107,13 +126,17 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		arbiter = NewRateLimitArbiter(nil)
 	}
 	m := &Manager{
-		opts:          opts,
-		arbiter:       arbiter,
-		diagnostics:   NewStallMonitor(),
-		poller:        NewActivePollerWithInterval(opts.PollInterval),
-		owners:        map[string]OwnerKind{},
-		live:          map[string]LiveProgress{},
-		engineIDByJob: map[string]int{},
+		opts:              opts,
+		arbiter:           arbiter,
+		diagnostics:       NewStallMonitor(),
+		poller:            NewActivePollerWithInterval(opts.PollInterval),
+		nowFn:             time.Now,
+		owners:            map[string]OwnerKind{},
+		live:              map[string]LiveProgress{},
+		engineIDByJob:     map[string]int{},
+		persistedProgress:   map[string][2]int64{},
+		persistedProgressAt: map[string]time.Time{},
+		rateHistory:         map[string][]rateSamplePoint{},
 	}
 	if err := m.reloadOwnership(context.Background()); err != nil && opts.StoreErr == nil {
 		return nil, err
@@ -279,12 +302,140 @@ func (m *Manager) ResetEngineCache() {
 	m.mu.Unlock()
 }
 
+func (m *Manager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Manager) resetRateHistory(jobID string) {
+	m.mu.Lock()
+	delete(m.rateHistory, jobID)
+	m.mu.Unlock()
+}
+
+func (m *Manager) smoothDownRate(jobID string, now time.Time, rawRate, bytesDone int64) int64 {
+	if rawRate < 0 {
+		rawRate = 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	hist := append(m.rateHistory[jobID], rateSamplePoint{at: now, rate: rawRate, bytesDone: bytesDone})
+	cutoff := now.Add(-rateWindowDuration)
+	keep := 0
+	for keep < len(hist) && hist[keep].at.Before(cutoff) {
+		keep++
+	}
+	if keep > 0 {
+		hist = append([]rateSamplePoint(nil), hist[keep:]...)
+	}
+	if len(hist) > rateHistoryMaxPoints {
+		hist = append([]rateSamplePoint(nil), hist[len(hist)-rateHistoryMaxPoints:]...)
+	}
+	m.rateHistory[jobID] = hist
+
+	if len(hist) == 0 {
+		return 0
+	}
+	idleCutoff := now.Add(-rateIdleZeroDuration)
+	allZero := true
+	var oldestIdle time.Time
+	var minBytes, maxBytes int64
+	firstIdle := true
+	zeroCount := 0
+	for _, pt := range hist {
+		if pt.at.Before(idleCutoff) {
+			continue
+		}
+		if firstIdle {
+			oldestIdle = pt.at
+			minBytes = pt.bytesDone
+			maxBytes = pt.bytesDone
+			firstIdle = false
+		} else {
+			if pt.bytesDone < minBytes {
+				minBytes = pt.bytesDone
+			}
+			if pt.bytesDone > maxBytes {
+				maxBytes = pt.bytesDone
+			}
+		}
+		if pt.rate > 0 {
+			allZero = false
+		} else {
+			zeroCount++
+		}
+	}
+	if !firstIdle && allZero && maxBytes <= minBytes && (now.Sub(oldestIdle) >= rateIdleZeroDuration || zeroCount >= 3) {
+		return 0
+	}
+	var sum int64
+	for _, pt := range hist {
+		sum = satAddInt64(sum, pt.rate)
+	}
+	mean := sum / int64(len(hist))
+	if mean < rateMinDisplayBps {
+		return 0
+	}
+	return mean
+}
+
+func (m *Manager) persistProgressIfChanged(ctx context.Context, jobID string, bytesDone, totalBytes int64, force bool) {
+	if m.opts.Store == nil || m.opts.Store.readOnly {
+		return
+	}
+	if bytesDone < 0 {
+		bytesDone = 0
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
+	}
+	if bytesDone == 0 && totalBytes == 0 {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	prev, seen := m.persistedProgress[jobID]
+	lastAt := m.persistedProgressAt[jobID]
+	m.mu.Unlock()
+	if seen && prev[0] == bytesDone && (totalBytes == 0 || prev[1] == totalBytes) {
+		return
+	}
+	if !force && seen && (totalBytes == 0 || prev[1] == totalBytes) {
+		delta := bytesDone - prev[0]
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta < progressPersistMinDeltaB && now.Sub(lastAt) < progressPersistMinGap {
+			return
+		}
+	}
+	nextTotal := totalBytes
+	if nextTotal == 0 && seen {
+		nextTotal = prev[1]
+	}
+	if err := m.opts.Store.UpdateJobProgress(ctx, jobID, bytesDone, nextTotal); err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.persistedProgress[jobID] = [2]int64{bytesDone, nextTotal}
+	m.persistedProgressAt[jobID] = now
+	m.mu.Unlock()
+}
+
 func (m *Manager) forgetJobTracking(jobID string) {
 	m.poller.Forget(jobID)
 	m.poller.Forget("scan:" + jobID)
 	m.poller.Forget("start:" + jobID)
 	m.poller.Forget("commit:" + jobID)
 	m.diagnostics.Reset(jobID)
+	m.mu.Lock()
+	delete(m.persistedProgress, jobID)
+	delete(m.persistedProgressAt, jobID)
+	delete(m.rateHistory, jobID)
+	m.mu.Unlock()
 }
 
 func (m *Manager) clearLiveActiveMetricsLocked(jobID string) {
@@ -729,8 +880,11 @@ func (m *Manager) List() []torrentstream.DownloadView {
 	return mergeViews(legacy, v2, liveCopy, owners)
 }
 
-// ActiveSummary aggregates active jobs across both engines, excluding paused v2 jobs.
+// ActiveSummary aggregates active jobs across both engines, excluding paused or suspended jobs.
 func (m *Manager) ActiveSummary() (active bool, count int, title string) {
+	if m == nil || m.isSuspended() {
+		return false, 0, ""
+	}
 	for _, item := range m.List() {
 		if !item.Active() {
 			continue
@@ -771,18 +925,25 @@ func (m *Manager) Remove(id string) (bool, error) {
 				return false, conflictErr("transfer.remove", "任务正在校验并入库，暂不允许删除", "请等待提交完成或重试提交后再操作")
 			}
 			// Mark removing before asking engine to forget active handle.
-			if j.Phase != PhaseDone && j.Phase != PhaseFailed {
+			// Failed jobs still need staging cleanup, though engine lookup/forget is best-effort.
+			if j.Phase != PhaseDone {
+				wasFailed := j.Phase == PhaseFailed
 				j, err = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRemove, PhaseRemoving, j.ErrorCode, true)
 				if err != nil {
 					return false, err
 				}
 				engID, has, err := m.resolveEngineID(ctx, j)
 				if err != nil {
-					return false, err
-				}
-				if has && m.opts.Engine != nil {
-					if err := m.opts.Engine.Forget(ctx, engID, j.InfoHash, j.Generation); err != nil {
+					if !wasFailed {
 						return false, err
+					}
+					log.Printf("transfer: resolve engine id while removing failed job %s failed (category=%s)", j.ID, safeErrCategory(err))
+				} else if has && m.opts.Engine != nil {
+					if err := m.opts.Engine.Forget(ctx, engID, j.InfoHash, j.Generation); err != nil {
+						if !wasFailed {
+							return false, err
+						}
+						log.Printf("transfer: forget engine handle for failed job %s failed (category=%s)", j.ID, safeErrCategory(err))
 					}
 				}
 				// Only remove this job's verified private staging dir, never published user files.
@@ -884,13 +1045,21 @@ func (m *Manager) PauseJob(ctx context.Context, id string) (torrentstream.Downlo
 	}
 	m.mu.Lock()
 	lp := m.live[j.ID]
+	if lp.BytesDone <= 0 && j.BytesDone > 0 {
+		lp.BytesDone = j.BytesDone
+	}
+	if lp.TotalBytes <= 0 && j.TotalBytes > 0 {
+		lp.TotalBytes = j.TotalBytes
+	}
 	lp.DownRate = 0
 	lp.Peers = 0
 	lp.Seeders = 0
 	lp.zeroRateStreak = 0
 	lp.Error = ""
 	m.live[j.ID] = lp
+	delete(m.rateHistory, j.ID)
 	m.mu.Unlock()
+	m.persistProgressIfChanged(ctx, j.ID, lp.BytesDone, lp.TotalBytes, true)
 	return ProjectJobView(j, lp, false), nil
 }
 
@@ -1079,6 +1248,7 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 	lp.zeroRateStreak = 0
 	lp.Error = ""
 	m.live[j.ID] = lp
+	delete(m.rateHistory, j.ID)
 	m.mu.Unlock()
 	return ProjectJobView(j, lp, false), nil
 }
@@ -1250,7 +1420,11 @@ func (m *Manager) Suspend() {
 		return
 	}
 	m.suspended = true
+	clear(m.rateHistory)
 	m.mu.Unlock()
+	if s, ok := m.opts.Legacy.(interface{ Suspend() }); ok {
+		s.Suspend()
+	}
 	if m.opts.Store == nil || m.opts.Engine == nil || m.opts.Store.readOnly {
 		return
 	}
@@ -1697,6 +1871,12 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		if lp.BytesDone == 0 && prev.BytesDone > 0 {
 			lp.BytesDone = prev.BytesDone
 		}
+		if lp.BytesDone == 0 && cur.BytesDone > 0 {
+			lp.BytesDone = cur.BytesDone
+		}
+		if lp.TotalBytes == 0 && cur.TotalBytes > 0 {
+			lp.TotalBytes = cur.TotalBytes
+		}
 		lp.DownRate = 0
 		lp.Peers = 0
 		lp.Seeders = 0
@@ -1711,7 +1891,9 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		}
 		m.mu.Lock()
 		m.live[cur.ID] = lp
+		delete(m.rateHistory, cur.ID)
 		m.mu.Unlock()
+		m.persistProgressIfChanged(ctx, cur.ID, lp.BytesDone, lp.TotalBytes, true)
 		unlock()
 		return nil
 	}
@@ -1720,6 +1902,12 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		rawErr := lp.Error
 		if lp.BytesDone == 0 && prev.BytesDone > 0 {
 			lp.BytesDone = prev.BytesDone
+		}
+		if lp.BytesDone == 0 && cur.BytesDone > 0 {
+			lp.BytesDone = cur.BytesDone
+		}
+		if lp.TotalBytes == 0 && cur.TotalBytes > 0 {
+			lp.TotalBytes = cur.TotalBytes
 		}
 		lp.DownRate = 0
 		lp.zeroRateStreak = 0
@@ -1737,7 +1925,9 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		})
 		m.mu.Lock()
 		m.live[cur.ID] = lp
+		delete(m.rateHistory, cur.ID)
 		m.mu.Unlock()
+		m.persistProgressIfChanged(ctx, cur.ID, lp.BytesDone, lp.TotalBytes, true)
 		unlock()
 		return nil
 	}
@@ -1746,12 +1936,20 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		if lp.BytesDone == 0 && prev.BytesDone > 0 {
 			lp.BytesDone = prev.BytesDone
 		}
+		if lp.BytesDone == 0 && cur.BytesDone > 0 {
+			lp.BytesDone = cur.BytesDone
+		}
+		if lp.TotalBytes == 0 && cur.TotalBytes > 0 {
+			lp.TotalBytes = cur.TotalBytes
+		}
 		lp.DownRate = 0
 		lp.zeroRateStreak = 0
 		lp.Error = ""
 		m.mu.Lock()
 		m.live[cur.ID] = lp
+		delete(m.rateHistory, cur.ID)
 		m.mu.Unlock()
+		m.persistProgressIfChanged(ctx, cur.ID, lp.BytesDone, lp.TotalBytes, true)
 		// Keep lockHash held across Engine.Start so a concurrent PauseJob cannot
 		// race ahead and have a stale generation re-start a user-paused job.
 		if !m.isSuspended() {
@@ -1770,25 +1968,15 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 	if lp.BytesDone == 0 && prev.BytesDone > 0 && !lp.Finished {
 		lp.BytesDone = prev.BytesDone
 	}
+	if lp.BytesDone == 0 && cur.BytesDone > 0 && !lp.Finished {
+		lp.BytesDone = cur.BytesDone
+	}
+	if lp.TotalBytes == 0 && cur.TotalBytes > 0 {
+		lp.TotalBytes = cur.TotalBytes
+	}
 	if lp.EngineState == "live" || lp.EngineState == "" {
-		if lp.DownRate > 0 {
-			if prev.DownRate > 0 {
-				lp.DownRate = int64(0.35*float64(lp.DownRate) + 0.65*float64(prev.DownRate))
-			}
-			lp.zeroRateStreak = 0
-		} else if prev.DownRate > 0 {
-			if prev.zeroRateStreak < 2 {
-				lp.zeroRateStreak = prev.zeroRateStreak + 1
-				lp.DownRate = prev.DownRate / 2
-				if lp.DownRate < 1024 {
-					lp.DownRate = 0
-					lp.zeroRateStreak = 0
-				}
-			} else {
-				lp.DownRate = 0
-				lp.zeroRateStreak = 0
-			}
-		}
+		lp.DownRate = m.smoothDownRate(cur.ID, m.now(), lp.DownRate, lp.BytesDone)
+		lp.zeroRateStreak = 0
 	}
 
 	rawErr := lp.Error
@@ -1814,9 +2002,11 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 	m.live[cur.ID] = lp
 	m.mu.Unlock()
 	shouldCommit := lp.Finished && lp.TotalBytes > 0
+	m.persistProgressIfChanged(ctx, cur.ID, lp.BytesDone, lp.TotalBytes, shouldCommit)
 	unlock()
 
 	if shouldCommit {
+		m.resetRateHistory(cur.ID)
 		m.dispatchCommit(ctx, cur.ID, "commit:"+cur.ID)
 	}
 	return nil

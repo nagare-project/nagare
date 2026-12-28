@@ -33,9 +33,51 @@ jobs:
     permissions:
       contents: read
 
-  # Android 正式版签名 APK（内置 arm64-v8a & x86_64 Go core），与 libmpv 并行构建。
+  # 无 secret 的独立 job 构建 Android libnagare_rqbit.so，避免在持有生产签名密钥的 android job 中执行外部安装器。
+  android-rqbit:
+    name: Android libnagare_rqbit.so
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（Android target，锁定 1.100.1）
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: 安装 cargo-ndk（锁定 4.1.2）
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # main
+        with:
+          tool: cargo-ndk@4.1.2
+
+      - name: 构建 Android libnagare_rqbit.so（arm64-v8a & x86_64）
+        run: |
+          scripts/release/prepare-nagare-rqbit.sh
+          scripts/android/build-nagare-rqbit.sh arm64-v8a x86_64
+          mkdir -p "$RUNNER_TEMP/android-rqbit-out/arm64-v8a" "$RUNNER_TEMP/android-rqbit-out/x86_64"
+          cp android/app/src/main/jniLibs/arm64-v8a/libnagare_rqbit.so "$RUNNER_TEMP/android-rqbit-out/arm64-v8a/libnagare_rqbit.so"
+          cp android/app/src/main/jniLibs/x86_64/libnagare_rqbit.so "$RUNNER_TEMP/android-rqbit-out/x86_64/libnagare_rqbit.so"
+          (
+            cd "$RUNNER_TEMP/android-rqbit-out"
+            sha256sum arm64-v8a/libnagare_rqbit.so x86_64/libnagare_rqbit.so > sha256sums.txt
+            cat sha256sums.txt
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-rqbit-jni
+          path: ${{ runner.temp }}/android-rqbit-out
+          if-no-files-found: error
+
+  # Android 正式版签名 APK（内置 arm64-v8a & x86_64 Go core 与 libnagare_rqbit.so），与 libmpv 并行构建。
   android:
     name: Android 正式版 APK
+    needs: [android-rqbit]
     if: github.event_name != 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -91,6 +133,25 @@ jobs:
       - name: 构建内置 Go core（arm64-v8a & x86_64）
         run: scripts/android/build-go-core.sh arm64-v8a x86_64
 
+      - name: 取回并校验 Android libnagare_rqbit.so
+        uses: actions/download-artifact@v4
+        with:
+          name: android-rqbit-jni
+          path: ${{ runner.temp }}/android-rqbit-dl
+
+      - name: 核对并布置 libnagare_rqbit.so
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/android-rqbit-dl"
+          (cd "$dl" && sha256sum -c sha256sums.txt)
+          for abi in arm64-v8a x86_64; do
+            src="$dl/$abi/libnagare_rqbit.so"
+            test -f "$src" && test ! -L "$src"
+            mkdir -p "android/app/src/main/jniLibs/$abi"
+            cp -- "$src" "android/app/src/main/jniLibs/$abi/libnagare_rqbit.so"
+          done
+          ls -lh android/app/src/main/jniLibs/*/libnagare_rqbit.so
+
       - name: 运行 Android 单元测试
         working-directory: android
         run: gradle :app:testDebugUnitTest
@@ -142,9 +203,98 @@ jobs:
           path: ${{ runner.temp }}/android-out/*.apk
           if-no-files-found: error
 
+  # 四端 nagare-rqbit 双会话运行时二进制（macOS universal、Windows x86_64、Linux x86_64/arm64）
+  nagare-rqbit:
+    name: nagare-rqbit（${{ matrix.label }}）
+    if: github.event_name != 'release'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - label: MacOS_universal
+            runner: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact: nagare-rqbit-MacOS_universal
+          - label: Windows_x86_64
+            runner: windows-latest
+            targets: ""
+            artifact: nagare-rqbit-Windows_x86_64
+          - label: Linux_x86_64
+            runner: ubuntu-latest
+            targets: ""
+            artifact: nagare-rqbit-Linux_x86_64
+          - label: Linux_arm64
+            runner: ubuntu-24.04-arm
+            targets: ""
+            artifact: nagare-rqbit-Linux_arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        if: matrix.label == 'Windows_x86_64'
+        with:
+          python-version: '3.12'
+
+      - name: 安装 Rust 工具链（锁定 1.100.1）
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          targets: ${{ matrix.targets }}
+
+      - name: 准备上游 rqbit 源码并应用补丁
+        shell: bash
+        run: scripts/release/prepare-nagare-rqbit.sh
+
+      - name: 构建 nagare-rqbit（macOS universal，minos 13.0）
+        if: matrix.label == 'MacOS_universal'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          cd rust/nagare-rqbit
+          cargo build --locked --release --target aarch64-apple-darwin --bin nagare-rqbit
+          cargo build --locked --release --target x86_64-apple-darwin --bin nagare-rqbit
+          mkdir -p "$RUNNER_TEMP/rqbit-out"
+          lipo -create \
+            target/aarch64-apple-darwin/release/nagare-rqbit \
+            target/x86_64-apple-darwin/release/nagare-rqbit \
+            -output "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
+          chmod 755 "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
+          lipo -archs "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
+          (cd "$RUNNER_TEMP/rqbit-out" && shasum -a 256 nagare-rqbit > sha256sums.txt)
+
+      - name: 构建 nagare-rqbit（Windows x86_64）
+        if: matrix.label == 'Windows_x86_64'
+        shell: bash
+        run: |
+          cd rust/nagare-rqbit
+          cargo build --locked --release --bin nagare-rqbit
+          mkdir -p "$RUNNER_TEMP/rqbit-out"
+          cp target/release/nagare-rqbit.exe "$RUNNER_TEMP/rqbit-out/nagare-rqbit.exe"
+          (cd "$RUNNER_TEMP/rqbit-out" && sha256sum nagare-rqbit.exe > sha256sums.txt)
+
+      - name: 构建 nagare-rqbit（Linux）
+        if: matrix.label == 'Linux_x86_64' || matrix.label == 'Linux_arm64'
+        run: |
+          cd rust/nagare-rqbit
+          cargo build --locked --release --bin nagare-rqbit
+          mkdir -p "$RUNNER_TEMP/rqbit-out"
+          cp target/release/nagare-rqbit "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
+          chmod 755 "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
+          (cd "$RUNNER_TEMP/rqbit-out" && sha256sum nagare-rqbit > sha256sums.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/rqbit-out/*
+          if-no-files-found: error
+
   release:
     name: 构建并发布
-    needs: [libmpv, android]
+    needs: [libmpv, android, nagare-rqbit]
     # release: published 事件是给下面的 homebrew job 用的，构建这一条不能跟着跑：
     # 那时没有 dist/，「配了密钥就必须产出签名」会直接把一次正常的发布点成红的。
     if: github.event_name != 'release'
@@ -243,6 +393,40 @@ jobs:
         run: |
           ls -lh .build-cache/android-apk/*.apk
           echo "ANDROID_APK_DIR=.build-cache/android-apk" >> "$GITHUB_ENV"
+
+      - name: 取回四端 nagare-rqbit 二进制
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nagare-rqbit-*
+          path: .build-cache/nagare-rqbit-dl
+      - name: 校验并布置 nagare-rqbit 二进制
+        run: |
+          set -euo pipefail
+          for spec in \
+            "MacOS_universal:nagare-rqbit" \
+            "Windows_x86_64:nagare-rqbit.exe" \
+            "Linux_x86_64:nagare-rqbit" \
+            "Linux_arm64:nagare-rqbit"
+          do
+            target="${spec%%:*}"
+            bin="${spec##*:}"
+            dl=".build-cache/nagare-rqbit-dl/nagare-rqbit-$target"
+            test -f "$dl/sha256sums.txt" && test ! -L "$dl/sha256sums.txt"
+            (cd "$dl" && shasum -a 256 -c sha256sums.txt)
+            test -f "$dl/$bin" && test ! -L "$dl/$bin"
+            mkdir -p ".build-cache/nagare-rqbit/$target"
+            cp -- "$dl/$bin" ".build-cache/nagare-rqbit/$target/$bin"
+          done
+          chmod 755 \
+            .build-cache/nagare-rqbit/MacOS_universal/nagare-rqbit \
+            .build-cache/nagare-rqbit/Linux_x86_64/nagare-rqbit \
+            .build-cache/nagare-rqbit/Linux_arm64/nagare-rqbit
+          lipo -archs .build-cache/nagare-rqbit/MacOS_universal/nagare-rqbit | grep -q 'arm64'
+          lipo -archs .build-cache/nagare-rqbit/MacOS_universal/nagare-rqbit | grep -q 'x86_64'
+          file .build-cache/nagare-rqbit/*/*
+          ls -lh .build-cache/nagare-rqbit/*/*
+          echo "NAGARE_RQBIT_V2_UNIVERSAL_BIN=$PWD/.build-cache/nagare-rqbit/MacOS_universal/nagare-rqbit" >> "$GITHUB_ENV"
+          echo "NAGARE_RQBIT_V2_WIN_BIN=$PWD/.build-cache/nagare-rqbit/Windows_x86_64/nagare-rqbit.exe" >> "$GITHUB_ENV"
 
       - name: 生成图标产物是否入库自检
         run: test -f packaging/icon/nagare.icns && test -f packaging/icon/nagare.ico && test -f packaging/icon/nagare-256.png

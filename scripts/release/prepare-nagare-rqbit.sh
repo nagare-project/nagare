@@ -91,7 +91,16 @@ done
 
 compute_tree_sha256() {
   local dir="$1"
-  python3 - "$dir" <<'PY'
+  local py_bin=""
+  if python3 -c 'import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+    py_bin="python3"
+  elif python -c 'import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+    py_bin="python"
+  else
+    echo "error: Python 3 is required to compute upstream tree SHA-256" >&2
+    exit 1
+  fi
+  "$py_bin" - "$dir" <<'PY'
 import hashlib, os, subprocess, sys
 d = sys.argv[1]
 h = hashlib.sha256()
@@ -170,7 +179,7 @@ if [[ -e "$upstream_dir" ]]; then
   fi
 else
   mkdir -p "$(dirname "$upstream_dir")"
-  git clone --quiet --depth 1 --branch "$upstream_tag" -- "$upstream_repo" "$upstream_dir"
+  git clone -c core.autocrlf=false --quiet --depth 1 --branch "$upstream_tag" -- "$upstream_repo" "$upstream_dir"
   actual_commit="$(git -C "$upstream_dir" rev-parse HEAD)"
   if [[ "$actual_commit" != "$upstream_commit" ]]; then
     echo "error: cloned commit '$actual_commit' does not match expected '$upstream_commit' at $upstream_dir" >&2

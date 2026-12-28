@@ -8,6 +8,7 @@ package androidsources
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/nagare-project/nagare/internal/api/sources"
 	"github.com/nagare-project/nagare/internal/httpserver"
+	"github.com/nagare-project/nagare/internal/library"
 	"github.com/nagare-project/nagare/internal/mobile"
 	"github.com/nagare-project/nagare/internal/netproxy"
 	"github.com/nagare-project/nagare/internal/rules"
@@ -26,6 +28,8 @@ import (
 	"github.com/nagare-project/nagare/internal/sourceplugin"
 	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
+	"github.com/nagare-project/nagare/internal/torrentstream/rqbit"
+	"github.com/nagare-project/nagare/internal/torrentstream/transfer"
 )
 
 var (
@@ -42,50 +46,144 @@ func installExtension(deps mobile.ExtraDeps) error {
 	torrentCacheDir := filepath.Join(deps.CacheDir, "torrent")
 	dhtCacheDir := filepath.Join(deps.CacheDir, "torrent-dht")
 	defaultDownloadDir := filepath.Join(deps.DataDir, "downloads")
+	if strings.TrimSpace(deps.DataDir) != "" {
+		library.RegisterExcludedDir(filepath.Join(filepath.Clean(deps.DataDir), "rqbit-v2"))
+	}
+	if strings.TrimSpace(deps.CacheDir) != "" {
+		library.RegisterExcludedDir(filepath.Join(filepath.Clean(deps.CacheDir), "rqbit-v2"))
+	}
+	if strings.TrimSpace(torrentCacheDir) != "" {
+		library.RegisterExcludedDir(filepath.Join(filepath.Clean(torrentCacheDir), "rqbit-v2"))
+	}
 
 	torrentCfg := deps.Store.TorrentConfig()
-	engine, err := newTorrentEngine(torrentstream.Options{
-		CacheDir:    torrentCacheDir,
-		DHTCacheDir: dhtCacheDir,
-		Version:     deps.Version,
-		StreamBase:  deps.StreamBase,
-		Config: torrentstream.Config{
-			Seeding:            torrentCfg.Seeding,
-			Trackers:           torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
-			AutoUpdateTrackers: !torrentCfg.DisableAutoUpdateTrackers,
-			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
-			PortForwarding:     torrentCfg.PortForwarding,
-			ListenPort:         torrentCfg.ListenPort,
-		},
-	})
+	rootFn := func() string { return sources.DownloadDir(deps.Store.TorrentConfig(), defaultDownloadDir) }
+	baseTrackersFn := func() []string {
+		c := deps.Store.TorrentConfig()
+		return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
+	}
 
-	var downloads *managedDownloads
-	if err != nil {
-		log.Printf("androidsources: 磁力引擎不可用（不影响本地库与目录服务）：%v", err)
-		engine = nil
-	} else {
-		if deps.RegisterStreamHandler != nil {
-			deps.RegisterStreamHandler(engine.Handler())
-		}
-		dlOpts := torrentstream.DownloaderOptions{
-			Store: deps.Store,
-			Root:  func() string { return sources.DownloadDir(deps.Store.TorrentConfig(), defaultDownloadDir) },
-			Trackers: func() []string {
-				c := deps.Store.TorrentConfig()
-				return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
-			},
-			PortForwarding: func() bool { return deps.Store.TorrentConfig().PortForwarding },
-			OnComplete: func(root string) {
-				if deps.Lib != nil {
-					deps.Lib.IncludeDownloads(root)
+	var (
+		engine             torrentstream.Runtime
+		downloadsAPI       sources.DownloadsAPI
+		downloadsLifecycle mobileTorrentDownloads
+		onSuspendDL        func()
+		onResumeDL         func()
+		onStopDL           func()
+		dualActive         bool
+		v2StoreFailed      bool
+	)
+
+	if rqbit.ParseBTMode(deps.BTMode) == rqbit.BTModeDual &&
+		deps.V2Port > 0 &&
+		strings.TrimSpace(deps.V2Token) != "" &&
+		strings.TrimSpace(deps.V2Instance) != "" {
+		v2Engine, v2Mgr, v2Lifecycle, storeErr, v2Err := initDualMode(deps, torrentCacheDir, dhtCacheDir, torrentCfg, rootFn, baseTrackersFn)
+		if v2Err != nil {
+			log.Printf("androidsources: nagare-rqbit 双会话初始化失败：%s", rqbit.SanitizeV2Log(v2Err.Error(), deps.V2Token))
+			if storeErr != nil {
+				// Fail closed when the v2 SQLite store exists/failed: never fall back to writable legacy downloads.
+				v2StoreFailed = true
+				var legacyAPI transfer.LegacyDownloader
+				if deps.Store != nil && len(deps.Store.Downloads()) > 0 {
+					legacyAPI = newManagedDownloads(torrentstream.DownloaderOptions{
+						Store:              deps.Store,
+						Root:               rootFn,
+						Trackers:           baseTrackersFn,
+						PortForwarding:     func() bool { return deps.Store.TorrentConfig().PortForwarding },
+						OnComplete:         func(root string) { includeDownloads(deps, root) },
+						Version:            deps.Version,
+						PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+						CacheDir:           deps.CacheDir,
+						AutoUpdateTrackers: func() bool { return false },
+					})
 				}
-			},
-			Version:            deps.Version,
-			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
-			CacheDir:           deps.CacheDir,
-			AutoUpdateTrackers: func() bool { return !deps.Store.TorrentConfig().DisableAutoUpdateTrackers },
+				fc, fcErr := transfer.NewManager(transfer.ManagerOptions{
+					StoreErr:        storeErr,
+					Legacy:          legacyAPI,
+					Root:            rootFn,
+					EnableNewV2Adds: false,
+				})
+				if fcErr == nil {
+					fc.Resume()
+					downloadsAPI = fc
+					downloadsLifecycle = &managerDownloadsLifecycle{mgr: fc}
+					onSuspendDL = fc.Suspend
+					onResumeDL = fc.Resume
+					onStopDL = func() {
+						if err := fc.Close(); err != nil {
+							log.Printf("androidsources: 关闭只读磁力下载失败：%v", err)
+						}
+					}
+				} else if legacyAPI != nil {
+					_ = legacyAPI.Close()
+				}
+			}
+		} else {
+			dualActive = true
+			engine = v2Engine
+			downloadsAPI = v2Mgr
+			downloadsLifecycle = v2Lifecycle
+			onSuspendDL = v2Mgr.Suspend
+			onResumeDL = v2Mgr.Resume
+			onStopDL = func() {
+				if err := v2Mgr.Close(); err != nil {
+					log.Printf("androidsources: 关闭新版磁力下载失败：%v", err)
+				}
+			}
+			if deps.RegisterStreamHandler != nil {
+				deps.RegisterStreamHandler(v2Engine.Handler())
+			}
+			log.Printf("androidsources: 磁力引擎：nagare-rqbit（dual）")
 		}
-		downloads = newManagedDownloads(dlOpts)
+	}
+
+	if engine == nil {
+		legacyEngine, err := newTorrentEngine(torrentstream.Options{
+			CacheDir:    torrentCacheDir,
+			DHTCacheDir: dhtCacheDir,
+			Version:     deps.Version,
+			StreamBase:  deps.StreamBase,
+			Config: torrentstream.Config{
+				Seeding:            torrentCfg.Seeding,
+				Trackers:           torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
+				AutoUpdateTrackers: !torrentCfg.DisableAutoUpdateTrackers,
+				PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+				PortForwarding:     torrentCfg.PortForwarding,
+				ListenPort:         torrentCfg.ListenPort,
+			},
+		})
+		if err != nil {
+			log.Printf("androidsources: 磁力引擎不可用（不影响本地库与目录服务）：%v", err)
+		} else {
+			engine = legacyEngine
+			if deps.RegisterStreamHandler != nil {
+				deps.RegisterStreamHandler(legacyEngine.Handler())
+			}
+			if !v2StoreFailed {
+				dlOpts := torrentstream.DownloaderOptions{
+					Store:              deps.Store,
+					Root:               rootFn,
+					Trackers:           baseTrackersFn,
+					PortForwarding:     func() bool { return deps.Store.TorrentConfig().PortForwarding },
+					OnComplete:         func(root string) { includeDownloads(deps, root) },
+					Version:            deps.Version,
+					PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+					CacheDir:           deps.CacheDir,
+					AutoUpdateTrackers: func() bool { return !deps.Store.TorrentConfig().DisableAutoUpdateTrackers },
+				}
+				downloads := newManagedDownloads(dlOpts)
+				downloadsAPI = downloads
+				downloadsLifecycle = downloads
+				onSuspendDL = downloads.Suspend
+				onResumeDL = downloads.Resume
+				onStopDL = func() {
+					if err := downloads.Close(); err != nil {
+						log.Printf("androidsources: 关闭磁力下载失败：%v", err)
+					}
+				}
+			}
+		}
 	}
 
 	sourceClient := &http.Client{Timeout: 20 * time.Second, Transport: netproxy.NewSanitizingTransport()}
@@ -124,12 +222,16 @@ func installExtension(deps mobile.ExtraDeps) error {
 	if engine != nil {
 		sDeps.Torrent = engine
 	}
-	if downloads != nil {
-		sDeps.Downloads = downloads
+	if downloadsAPI != nil {
+		sDeps.Downloads = downloadsAPI
 	}
 
 	sourcesHandler := sources.New(sDeps)
-	safExports := NewSAFExportService(deps.V2Instance, nil)
+	safInstance := ""
+	if dualActive {
+		safInstance = strings.TrimSpace(deps.V2Instance)
+	}
+	safExports := NewSAFExportService(safInstance, nil)
 
 	if deps.RegisterRoutes != nil {
 		deps.RegisterRoutes(sourcesHandler.Register)
@@ -139,7 +241,7 @@ func installExtension(deps mobile.ExtraDeps) error {
 			lifecycleEngine = engine
 		}
 		deps.RegisterRoutes(func(mux *http.ServeMux) {
-			registerMobileTorrentLifecycleRoutes(mux, deps.Player, lifecycleEngine, downloads)
+			registerMobileTorrentLifecycleRoutes(mux, deps.Player, lifecycleEngine, downloadsLifecycle)
 		})
 	}
 	if deps.RegisterTorrentSettings != nil {
@@ -153,8 +255,8 @@ func installExtension(deps mobile.ExtraDeps) error {
 			if engine != nil {
 				engine.Stop()
 			}
-			if downloads != nil {
-				downloads.Suspend()
+			if onSuspendDL != nil {
+				onSuspendDL()
 			}
 			pluginService.Stop()
 		})
@@ -164,28 +266,230 @@ func installExtension(deps mobile.ExtraDeps) error {
 			if err := pluginService.StartConfigured(); err != nil {
 				log.Printf("androidsources: 恢复来源插件失败（不影响本地播放）：%v", err)
 			}
-			if downloads != nil {
-				downloads.Resume()
+			if onResumeDL != nil {
+				onResumeDL()
 			}
 		})
 	}
 	if deps.RegisterOnStop != nil {
 		deps.RegisterOnStop(func() {
 			pluginService.Stop()
+			if onStopDL != nil {
+				onStopDL()
+			}
 			if engine != nil {
 				if err := engine.Close(); err != nil {
 					log.Printf("androidsources: 关闭磁力引擎失败：%v", err)
-				}
-			}
-			if downloads != nil {
-				if err := downloads.Close(); err != nil {
-					log.Printf("androidsources: 关闭磁力下载失败：%v", err)
 				}
 			}
 		})
 	}
 
 	return nil
+}
+
+func includeDownloads(deps mobile.ExtraDeps, root string) {
+	if deps.Lib != nil {
+		deps.Lib.IncludeDownloads(root)
+	}
+}
+
+func initDualMode(
+	deps mobile.ExtraDeps,
+	torrentCacheDir string,
+	dhtCacheDir string,
+	torrentCfg store.TorrentConfig,
+	rootFn func() string,
+	baseTrackersFn func() []string,
+) (*rqbit.Backend, *transfer.Manager, mobileTorrentDownloads, error, error) {
+	instance := strings.TrimSpace(deps.V2Instance)
+	v2Client := rqbit.NewV2Client(instance, deps.V2Token)
+	if err := v2Client.BindPort(deps.V2Port); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", deps.V2Port)
+
+	streamRT, err := rqbit.NewV2StreamLoopback(rqbit.Options{
+		Options: torrentstream.Options{
+			CacheDir:    torrentCacheDir,
+			DHTCacheDir: dhtCacheDir,
+			Version:     deps.Version,
+			StreamBase:  deps.StreamBase,
+			Config: torrentstream.Config{
+				Seeding:            torrentCfg.Seeding,
+				Trackers:           torrentstream.EffectiveTrackers(!torrentCfg.DisableDefaultTrackers, torrentCfg.Trackers),
+				AutoUpdateTrackers: false, // tracker sync is owned by the single dual-mode TrackerSyncer below
+				PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+				PortForwarding:     torrentCfg.PortForwarding,
+				ListenPort:         torrentCfg.ListenPort,
+			},
+		},
+	}, baseURL, v2Client)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	st, stErr := transfer.OpenStore(deps.DataDir, false)
+	if stErr != nil {
+		_ = streamRT.Close()
+		return nil, nil, nil, stErr, stErr
+	}
+
+	tsCtx, tsCancel := context.WithCancel(context.Background())
+	trackerSync := torrentstream.NewTrackerSyncer(tsCtx, filepath.Join(deps.CacheDir, "torrent-trackers"))
+	if !torrentCfg.DisableAutoUpdateTrackers {
+		trackerSync.EnsureFresh()
+	}
+	closeTrackers := func() {
+		tsCancel()
+		trackerSync.Wait()
+	}
+	trackersFn := func() []string {
+		c := deps.Store.TorrentConfig()
+		base := baseTrackersFn()
+		if c.DisableAutoUpdateTrackers {
+			return base
+		}
+		trackerSync.EnsureFresh()
+		synced := trackerSync.Trackers()
+		merged := make([]string, 0, len(base)+len(synced))
+		merged = append(merged, base...)
+		merged = append(merged, synced...)
+		kept, _ := torrentstream.NormalizeTrackers(merged)
+		return kept
+	}
+
+	var legacyAPI transfer.LegacyDownloader
+	if deps.Store != nil && len(deps.Store.Downloads()) > 0 {
+		legacyAPI = newManagedDownloads(torrentstream.DownloaderOptions{
+			Store:              deps.Store,
+			Root:               rootFn,
+			Trackers:           trackersFn,
+			PortForwarding:     func() bool { return deps.Store.TorrentConfig().PortForwarding },
+			OnComplete:         func(root string) { includeDownloads(deps, root) },
+			Version:            deps.Version,
+			PeerFilterRuleURL:  torrentCfg.PeerFilterRuleURL,
+			CacheDir:           deps.CacheDir,
+			AutoUpdateTrackers: func() bool { return false },
+		})
+	}
+
+	adapter := transfer.NewV2DownloadAdapter(func(context.Context) (string, *rqbit.V2Client, error) {
+		return baseURL, v2Client, nil
+	})
+	arbiter := transfer.NewRateLimitArbiter(func(target transfer.RateLimitTarget) {
+		if target.PauseDownload {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := v2Client.SetDownloadRateLimit(ctx, baseURL, rqbit.V2RateLimitRequest{
+			DownloadBPS: target.DownBps,
+			UploadBPS:   target.UpBps,
+		}); err != nil {
+			log.Printf("androidsources: 下发限速失败：%v", err)
+		}
+	})
+
+	var includeWait func(ctx context.Context, root string) error
+	if deps.Lib != nil {
+		includeWait = deps.Lib.IncludeDownloadsAndWait
+	}
+	mgr, err := transfer.NewManager(transfer.ManagerOptions{
+		Store:                   st,
+		StoreErr:                stErr,
+		Legacy:                  legacyAPI,
+		Engine:                  adapter,
+		Root:                    rootFn,
+		IncludeDownloadsAndWait: includeWait,
+		EnableNewV2Adds:         true,
+		MaxConcurrent:           transfer.DefaultAndroidMaxConcurrent,
+		StagingBaseDir:          filepath.Join(filepath.Clean(deps.DataDir), "rqbit-v2", "jobs"),
+		RateLimitArbiter:        arbiter,
+		Trackers:                trackersFn,
+		OnClose:                 closeTrackers,
+	})
+	if err != nil {
+		arbiter.Close()
+		closeTrackers()
+		if legacyAPI != nil {
+			_ = legacyAPI.Close()
+		}
+		_ = st.Close()
+		_ = streamRT.Close()
+		return nil, nil, nil, nil, err
+	}
+
+	recCtx, recCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	jobs, listErr := st.ListJobs(recCtx)
+	if listErr == nil {
+		legacyHashes := map[string]struct{}{}
+		if legacyAPI != nil {
+			for _, lv := range legacyAPI.List() {
+				legacyHashes[strings.ToLower(strings.TrimSpace(lv.ID))] = struct{}{}
+			}
+		}
+		permits := make([]rqbit.V2ReconcilePermit, 0, len(jobs))
+		for _, j := range jobs {
+			if j.Phase == transfer.PhaseDone || j.Phase == transfer.PhaseRemoving {
+				continue
+			}
+			ih := strings.ToLower(strings.TrimSpace(j.InfoHash))
+			if ih == "" {
+				continue
+			}
+			if _, dup := legacyHashes[ih]; dup {
+				continue
+			}
+			wanted := transfer.WantedPause
+			if j.Wanted == transfer.WantedRun && (j.Phase == transfer.PhaseDownloading || j.Phase == transfer.PhaseChecking) {
+				wanted = transfer.WantedRun
+			}
+			permits = append(permits, rqbit.V2ReconcilePermit{
+				JobID:      j.ID,
+				InfoHash:   ih,
+				Generation: j.Generation,
+				Wanted:     wanted,
+			})
+		}
+		_, listErr = v2Client.Reconcile(recCtx, baseURL, rqbit.V2ReconcileRequest{
+			Instance: instance,
+			Permits:  permits,
+		})
+	}
+	recCancel()
+	if listErr != nil {
+		_ = mgr.Close()
+		_ = streamRT.Close()
+		return nil, nil, nil, nil, listErr
+	}
+
+	streamRT.SetOnPlaybackActive(mgr.OnPlaybackLease)
+	mgr.Resume()
+	mgr.RunStartupReconcile(adapter.ListInfoHashes)
+	return streamRT, mgr, &managerDownloadsLifecycle{mgr: mgr}, nil, nil
+}
+
+type mobileTorrentDownloads interface {
+	ActiveSummary() (active bool, count int, title string)
+	Suspend()
+}
+
+type managerDownloadsLifecycle struct {
+	mgr *transfer.Manager
+}
+
+func (l *managerDownloadsLifecycle) ActiveSummary() (active bool, count int, title string) {
+	if l == nil || l.mgr == nil {
+		return false, 0, ""
+	}
+	return l.mgr.ActiveSummary()
+}
+
+func (l *managerDownloadsLifecycle) Suspend() {
+	if l != nil && l.mgr != nil {
+		l.mgr.Suspend()
+	}
 }
 
 type mobileTorrentActivity struct {
@@ -204,7 +508,7 @@ func registerMobileTorrentLifecycleRoutes(
 	mux *http.ServeMux,
 	player interface{ Stop() },
 	engine mobileTorrentEngine,
-	downloads *managedDownloads,
+	downloads mobileTorrentDownloads,
 ) {
 	mux.HandleFunc("GET /api/mobile/torrent/activity", func(w http.ResponseWriter, _ *http.Request) {
 		var act mobileTorrentActivity

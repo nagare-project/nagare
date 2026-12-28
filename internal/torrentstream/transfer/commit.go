@@ -407,8 +407,8 @@ func planLocalDeliveries(ctx context.Context, st *Store, job Job, allFiles []Job
 			targetRel = filepath.Join(folder, targetRel)
 		}
 		deliveries[i] = Delivery{
-			JobID:     job.ID,
-			FileIdx:   f.FileIdx,
+			JobID:   job.ID,
+			FileIdx: f.FileIdx,
 			// TempRef stays directly under v2-<jobId>/ to keep staging paths short on Windows.
 			TempRef:   filepath.Join(tempBase, resolvedTargets[i]),
 			TargetRef: filepath.Join(filepath.Clean(job.Root), targetRel),

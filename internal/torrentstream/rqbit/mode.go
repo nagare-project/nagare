@@ -19,9 +19,12 @@ const (
 	BTModeDual   BTMode = "dual"
 )
 
-// ParseBTMode normalizes a raw mode string. Empty or unknown values default to legacy.
+// ParseBTMode normalizes a raw mode string. Empty values default to dual;
+// unknown non-empty values fall back to legacy for safety.
 func ParseBTMode(raw string) BTMode {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return BTModeDual
 	case string(BTModeStream):
 		return BTModeStream
 	case string(BTModeDual):

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,8 +21,8 @@ import (
 
 var streamExperiment string
 
-// newTorrentEngine initializes the desktop torrent runtime (legacy rqbit CLI
-// with fallback to anacrolix by default; NAGARE_BT_MODE=stream|dual enables nagare-rqbit).
+// newTorrentEngine initializes the desktop torrent runtime (defaults to nagare-rqbit dual
+// mode when bundled, falling back to legacy rqbit/anacrolix if missing or when NAGARE_BT_MODE=legacy).
 func newTorrentEngine(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, exeDir string, base *streamBaseHolder) (torrentstream.Runtime, error) {
 	eng, host, err := newTorrentEngineWithHost(st, cacheDir, dhtCacheDir, runtimeDir, filepath.Dir(cacheDir), exeDir, base)
 	if err != nil {
@@ -45,6 +46,25 @@ func (r *hostOwnedRuntime) Close() error {
 		err = hErr
 	}
 	return err
+}
+
+func resolveDesktopBTMode(exeDir string) rqbit.BTMode {
+	raw := strings.TrimSpace(os.Getenv(rqbit.EnvBTMode))
+	mode := rqbit.ParseBTMode(raw)
+	if raw == "" && (mode == rqbit.BTModeDual || mode == rqbit.BTModeStream) {
+		if env := strings.TrimSpace(os.Getenv("NAGARE_RQBIT_V2_BIN")); env != "" {
+			if _, err := rqbit.DetectV2Binary("", exeDir); err != nil {
+				log.Printf("磁力引擎：未检测到 nagare-rqbit（%v），自动回退 legacy 模式", err)
+				return rqbit.BTModeLegacy
+			}
+			return mode
+		}
+		if _, err := rqbit.DetectBundledV2Binary(exeDir); err != nil {
+			log.Printf("磁力引擎：未检测到内置 nagare-rqbit（%v），自动回退 legacy 模式", err)
+			return rqbit.BTModeLegacy
+		}
+	}
+	return mode
 }
 
 func newTorrentEngineWithHost(st *store.Store, cacheDir, dhtCacheDir, runtimeDir, dataDir, exeDir string, base *streamBaseHolder) (torrentstream.Runtime, *rqbit.V2RuntimeHost, error) {
@@ -75,7 +95,7 @@ func newTorrentEngineWithHost(st *store.Store, cacheDir, dhtCacheDir, runtimeDir
 		}
 		return engine, nil, nil
 	}
-	mode := rqbit.CurrentBTMode()
+	mode := resolveDesktopBTMode(exeDir)
 	if mode == rqbit.BTModeStream || mode == rqbit.BTModeDual {
 		if dataDir == "" {
 			dataDir = filepath.Dir(cacheDir)

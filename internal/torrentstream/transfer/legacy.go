@@ -106,7 +106,13 @@ func ProjectJobView(j Job, live LiveProgress, quarantined bool) torrentstream.Do
 		completedAt = *j.CompletedMS
 	}
 	totalBytes := live.TotalBytes
+	if totalBytes <= 0 && j.TotalBytes > 0 {
+		totalBytes = j.TotalBytes
+	}
 	bytesDone := live.BytesDone
+	if bytesDone <= 0 && j.BytesDone > 0 {
+		bytesDone = j.BytesDone
+	}
 	if phase == PhaseDone && totalBytes > 0 && bytesDone == 0 {
 		bytesDone = totalBytes
 	}

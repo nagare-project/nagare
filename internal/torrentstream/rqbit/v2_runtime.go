@@ -52,11 +52,11 @@ type V2RuntimeHost struct {
 
 	lifecycleMu sync.Mutex
 
-	mu             sync.Mutex
-	proc           *V2Process
-	activeStream   string
-	wantListenPort int
-	wantPortFwd    bool
+	mu               sync.Mutex
+	proc             *V2Process
+	activeStream     string
+	wantListenPort   int
+	wantPortFwd      bool
 	liveListenPort   int
 	livePortFwd      bool
 	closed           bool
@@ -123,23 +123,6 @@ func (h *V2RuntimeHost) SetListenConfig(listenPort int, portForwarding bool) {
 	h.wantListenPort = listenPort
 	h.wantPortFwd = portForwarding
 	h.mu.Unlock()
-}
-
-func checkNoSymlinkPath(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink directory %q", path)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("expected directory at %q", path)
-	}
-	return nil
 }
 
 func safeRemoveOwnedStreamDir(cacheDir, streamDir string) {

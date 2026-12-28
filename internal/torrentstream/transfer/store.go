@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	sqliteSchemaVersion = 1
+	sqliteSchemaVersion = 2
 	sqliteBusyTimeoutMS = 5000
 	transferLockFile    = ".transfer.lock"
 
@@ -96,6 +96,8 @@ type Job struct {
 	UpdatedMS       int64
 	CompletedMS     *int64
 	ScanPending     bool
+	BytesDone       int64
+	TotalBytes      int64
 }
 
 // JobFile mirrors a row in `job_files`.
@@ -122,9 +124,10 @@ type Delivery struct {
 
 // Store owns the single-connection SQLite database for v2 downloads.
 type Store struct {
-	dbPath   string
-	lockPath string
-	readOnly bool
+	dbPath          string
+	lockPath        string
+	readOnly        bool
+	hasProgressCols bool
 
 	mu       sync.Mutex
 	db       *sql.DB
@@ -205,11 +208,12 @@ func OpenStore(dataDir string, readOnly bool) (*Store, error) {
 		}
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
-		if err := verifyReadOnlyPragmas(db); err != nil {
+		ver, err := verifyReadOnlyPragmas(db)
+		if err != nil {
 			_ = db.Close()
 			return nil, err
 		}
-		return &Store{dbPath: dbPath, lockPath: lockPath, readOnly: true, db: db}, nil
+		return &Store{dbPath: dbPath, lockPath: lockPath, readOnly: true, hasProgressCols: ver >= 2, db: db}, nil
 	}
 
 	if err := os.MkdirAll(v2Dir, 0o700); err != nil {
@@ -262,11 +266,12 @@ func OpenStore(dataDir string, readOnly bool) (*Store, error) {
 	}
 
 	return &Store{
-		dbPath:   dbPath,
-		lockPath: lockPath,
-		readOnly: false,
-		db:       db,
-		lockFile: lockFile,
+		dbPath:          dbPath,
+		lockPath:        lockPath,
+		readOnly:        false,
+		hasProgressCols: true,
+		db:              db,
+		lockFile:        lockFile,
 	}, nil
 }
 
@@ -304,19 +309,19 @@ func checkNoSymlinkFile(path string) error {
 	return nil
 }
 
-func verifyReadOnlyPragmas(db *sql.DB) error {
+func verifyReadOnlyPragmas(db *sql.DB) (int, error) {
 	var qo int
 	if err := db.QueryRow("PRAGMA query_only").Scan(&qo); err != nil || qo != 1 {
-		return fmt.Errorf("verify query_only=1 failed: got %d err=%v", qo, err)
+		return 0, fmt.Errorf("verify query_only=1 failed: got %d err=%v", qo, err)
 	}
 	var ver int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
-		return fmt.Errorf("read user_version: %w", err)
+		return 0, fmt.Errorf("read user_version: %w", err)
 	}
 	if ver > sqliteSchemaVersion {
-		return fmt.Errorf("unsupported transfer schema version %d (max %d)", ver, sqliteSchemaVersion)
+		return 0, fmt.Errorf("unsupported transfer schema version %d (max %d)", ver, sqliteSchemaVersion)
 	}
-	return nil
+	return ver, nil
 }
 
 func configureAndVerifyPragmas(db *sql.DB) error {
@@ -363,7 +368,9 @@ func migrateSchema(db *sql.DB, v2Dir string) error {
 	// If upgrading an existing non-zero schema in the future, take a consistent VACUUM INTO backup first.
 	if ver > 0 {
 		var rnd [6]byte
-		_, _ = rand.Read(rnd[:])
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return fmt.Errorf("generate backup suffix: %w", err)
+		}
 		backupPath := filepath.Join(v2Dir, fmt.Sprintf("tasks.sqlite.bak-v%d-%d-%s", ver, time.Now().Unix(), hex.EncodeToString(rnd[:])))
 		if err := checkNoSymlinkFile(backupPath); err != nil {
 			return fmt.Errorf("backup path rejected: %w", err)
@@ -371,7 +378,10 @@ func migrateSchema(db *sql.DB, v2Dir string) error {
 		if _, err := db.Exec("VACUUM INTO ?", backupPath); err != nil {
 			return fmt.Errorf("backup transfer sqlite before migration: %w", err)
 		}
-		_ = os.Chmod(backupPath, 0o600)
+		if err := os.Chmod(backupPath, 0o600); err != nil {
+			_ = os.Remove(backupPath)
+			return fmt.Errorf("restrict backup file permissions: %w", err)
+		}
 	}
 
 	tx, err := db.Begin()
@@ -380,53 +390,65 @@ func migrateSchema(db *sql.DB, v2Dir string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS jobs (
-			id TEXT PRIMARY KEY,
-			infohash TEXT NOT NULL UNIQUE,
-			generation INTEGER NOT NULL DEFAULT 1,
-			wanted TEXT NOT NULL CHECK(wanted IN ('run','pause','remove')),
-			phase TEXT NOT NULL CHECK(phase IN
-				('metadata','queued','checking','downloading','paused','verified',
-				 'committing','done','failed','removing')),
-			source_kind TEXT NOT NULL,
-			source_ref TEXT NOT NULL,
-			title TEXT NOT NULL,
-			root TEXT NOT NULL,
-			staging TEXT NOT NULL UNIQUE,
-			destination_kind TEXT NOT NULL CHECK(destination_kind IN ('local','saf')),
-			selection_rev INTEGER NOT NULL DEFAULT 0,
-			error_code TEXT,
-			added_ms INTEGER NOT NULL,
-			updated_ms INTEGER NOT NULL,
-			completed_ms INTEGER,
-			scan_pending INTEGER NOT NULL DEFAULT 0
-		)`,
-		`CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(wanted, phase, added_ms)`,
-		`CREATE TABLE IF NOT EXISTS job_files (
-			job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-			file_idx INTEGER NOT NULL,
-			relative_path TEXT NOT NULL,
-			byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
-			selected INTEGER NOT NULL CHECK(selected IN (0,1)),
-			work_id TEXT,
-			episode_key TEXT,
-			sha256 TEXT,
-			PRIMARY KEY(job_id, file_idx),
-			UNIQUE(job_id, relative_path)
-		)`,
-		`CREATE TABLE IF NOT EXISTS deliveries (
-			job_id TEXT NOT NULL,
-			file_idx INTEGER NOT NULL,
-			temp_ref TEXT,
-			target_ref TEXT NOT NULL,
-			published_ref TEXT,
-			step TEXT NOT NULL CHECK(step IN ('planned','copying','checked','published')),
-			PRIMARY KEY(job_id, file_idx),
-			UNIQUE(target_ref),
-			FOREIGN KEY(job_id, file_idx) REFERENCES job_files(job_id, file_idx) ON DELETE CASCADE
-		)`,
-		fmt.Sprintf("PRAGMA user_version = %d", sqliteSchemaVersion),
+	var stmts []string
+	if ver == 0 {
+		stmts = []string{
+			`CREATE TABLE IF NOT EXISTS jobs (
+				id TEXT PRIMARY KEY,
+				infohash TEXT NOT NULL UNIQUE,
+				generation INTEGER NOT NULL DEFAULT 1,
+				wanted TEXT NOT NULL CHECK(wanted IN ('run','pause','remove')),
+				phase TEXT NOT NULL CHECK(phase IN
+					('metadata','queued','checking','downloading','paused','verified',
+					 'committing','done','failed','removing')),
+				source_kind TEXT NOT NULL,
+				source_ref TEXT NOT NULL,
+				title TEXT NOT NULL,
+				root TEXT NOT NULL,
+				staging TEXT NOT NULL UNIQUE,
+				destination_kind TEXT NOT NULL CHECK(destination_kind IN ('local','saf')),
+				selection_rev INTEGER NOT NULL DEFAULT 0,
+				error_code TEXT,
+				added_ms INTEGER NOT NULL,
+				updated_ms INTEGER NOT NULL,
+				completed_ms INTEGER,
+				scan_pending INTEGER NOT NULL DEFAULT 0,
+				bytes_done INTEGER NOT NULL DEFAULT 0,
+				total_bytes INTEGER NOT NULL DEFAULT 0
+			)`,
+			`CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(wanted, phase, added_ms)`,
+			`CREATE TABLE IF NOT EXISTS job_files (
+				job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+				file_idx INTEGER NOT NULL,
+				relative_path TEXT NOT NULL,
+				byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
+				selected INTEGER NOT NULL CHECK(selected IN (0,1)),
+				work_id TEXT,
+				episode_key TEXT,
+				sha256 TEXT,
+				PRIMARY KEY(job_id, file_idx),
+				UNIQUE(job_id, relative_path)
+			)`,
+			`CREATE TABLE IF NOT EXISTS deliveries (
+				job_id TEXT NOT NULL,
+				file_idx INTEGER NOT NULL,
+				temp_ref TEXT,
+				target_ref TEXT NOT NULL,
+				published_ref TEXT,
+				step TEXT NOT NULL CHECK(step IN ('planned','copying','checked','published')),
+				PRIMARY KEY(job_id, file_idx),
+				UNIQUE(target_ref),
+				FOREIGN KEY(job_id, file_idx) REFERENCES job_files(job_id, file_idx) ON DELETE CASCADE
+			)`,
+			fmt.Sprintf("PRAGMA user_version = %d", sqliteSchemaVersion),
+		}
+	} else {
+		// ver == 1 -> 2: persist last observed transfer progress bytes for paused/queued restart display.
+		stmts = []string{
+			`ALTER TABLE jobs ADD COLUMN bytes_done INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE jobs ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0`,
+			fmt.Sprintf("PRAGMA user_version = %d", sqliteSchemaVersion),
+		}
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt); err != nil {
@@ -521,15 +543,21 @@ func (s *Store) CreateJob(ctx context.Context, j Job, files []JobFile) (Job, err
 	if j.CompletedMS != nil {
 		compMS = sql.NullInt64{Int64: *j.CompletedMS, Valid: true}
 	}
+	if j.BytesDone < 0 {
+		j.BytesDone = 0
+	}
+	if j.TotalBytes < 0 {
+		j.TotalBytes = 0
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO jobs (
 			id, infohash, generation, wanted, phase, source_kind, source_ref,
 			title, root, staging, destination_kind, selection_rev, error_code,
-			added_ms, updated_ms, completed_ms, scan_pending
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			added_ms, updated_ms, completed_ms, scan_pending, bytes_done, total_bytes
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		j.ID, j.InfoHash, j.Generation, j.Wanted, j.Phase, j.SourceKind, j.SourceRef,
 		j.Title, j.Root, j.Staging, j.DestinationKind, j.SelectionRev, errCode,
-		j.AddedMS, j.UpdatedMS, compMS, boolToInt(j.ScanPending),
+		j.AddedMS, j.UpdatedMS, compMS, boolToInt(j.ScanPending), j.BytesDone, j.TotalBytes,
 	)
 	if err != nil {
 		return Job{}, err
@@ -555,6 +583,47 @@ func insertJobFileTx(ctx context.Context, tx *sql.Tx, jobID string, f JobFile) e
 	return err
 }
 
+func (s *Store) jobSelectColumns() string {
+	if s.hasProgressCols {
+		return `id, infohash, generation, wanted, phase, source_kind, source_ref,
+		       title, root, staging, destination_kind, selection_rev, error_code,
+		       added_ms, updated_ms, completed_ms, scan_pending, bytes_done, total_bytes`
+	}
+	return `id, infohash, generation, wanted, phase, source_kind, source_ref,
+		       title, root, staging, destination_kind, selection_rev, error_code,
+		       added_ms, updated_ms, completed_ms, scan_pending, 0 AS bytes_done, 0 AS total_bytes`
+}
+
+// UpdateJobProgress persists the latest observed downloaded/total byte counts
+// without bumping generation or mutating phase/wanted.
+func (s *Store) UpdateJobProgress(ctx context.Context, id string, bytesDone, totalBytes int64) error {
+	if err := s.ensureWritable(); err != nil {
+		return err
+	}
+	if bytesDone < 0 {
+		bytesDone = 0
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
+	}
+	if totalBytes > 0 && bytesDone > totalBytes {
+		bytesDone = totalBytes
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `
+		UPDATE jobs
+		SET bytes_done = ?, total_bytes = CASE WHEN ? > 0 THEN ? ELSE total_bytes END
+		WHERE id = ? AND phase != 'done'`,
+		bytesDone, totalBytes, totalBytes, id,
+	)
+	return err
+}
+
 func (s *Store) GetJobByInfoHash(ctx context.Context, infohash string) (Job, bool, error) {
 	h := strings.ToLower(strings.TrimSpace(infohash))
 	s.mu.Lock()
@@ -563,11 +632,7 @@ func (s *Store) GetJobByInfoHash(ctx context.Context, infohash string) (Job, boo
 	if err != nil {
 		return Job{}, false, err
 	}
-	row := db.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE infohash = ?`, h)
+	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE infohash = ?`, h)
 	j, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
@@ -585,11 +650,7 @@ func (s *Store) GetJob(ctx context.Context, id string) (Job, bool, error) {
 	if err != nil {
 		return Job{}, false, err
 	}
-	row := db.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, id)
+	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, id)
 	j, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
@@ -608,11 +669,7 @@ func (s *Store) ListJobs(ctx context.Context) ([]Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs ORDER BY added_ms DESC, id ASC`)
+	rows, err := db.QueryContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs ORDER BY added_ms DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -636,12 +693,7 @@ func (s *Store) ListQueuedFIFO(ctx context.Context) ([]Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE wanted = 'run' AND phase = 'queued'
-		ORDER BY added_ms ASC, id ASC`)
+	rows, err := db.QueryContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE wanted = 'run' AND phase = 'queued' ORDER BY added_ms ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -723,11 +775,7 @@ func (s *Store) TransitionJob(ctx context.Context, id string, expectedGen uint64
 		}
 		return Job{}, conflictErr("transfer.store.transition", "任务状态已变化，请刷新后重试", "")
 	}
-	row := db.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, id)
+	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, id)
 	return scanJob(row)
 }
 
@@ -865,11 +913,7 @@ func (s *Store) UpdateSelection(ctx context.Context, jobID string, expectedRev i
 	if n, _ := res.RowsAffected(); n == 0 {
 		return Job{}, conflictErr("transfer.selection", "选集更新冲突，请刷新后重试", "")
 	}
-	row := tx.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, jobID)
+	row := tx.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, jobID)
 	updated, err := scanJob(row)
 	if err != nil {
 		return Job{}, err
@@ -930,11 +974,7 @@ func (s *Store) BeginCommit(ctx context.Context, jobID string, expectedGen uint6
 			return Job{}, err
 		}
 	}
-	row := tx.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, jobID)
+	row := tx.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, jobID)
 	j, err := scanJob(row)
 	if err != nil {
 		return Job{}, err
@@ -1017,11 +1057,7 @@ func (s *Store) MarkDone(ctx context.Context, jobID string, expectedGen uint64) 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return Job{}, conflictErr("transfer.done", "任务代次或阶段已变化", "")
 	}
-	row := db.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, jobID)
+	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, jobID)
 	return scanJob(row)
 }
 
@@ -1047,11 +1083,7 @@ func (s *Store) SetJobError(ctx context.Context, jobID string, expectedGen uint6
 	if n, _ := res.RowsAffected(); n == 0 {
 		return Job{}, conflictErr("transfer.error", "任务状态已变化", "")
 	}
-	row := db.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, jobID)
+	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, jobID)
 	return scanJob(row)
 }
 
@@ -1085,11 +1117,7 @@ func (s *Store) SetScanPendingError(ctx context.Context, jobID string) (Job, err
 	if _, err := db.ExecContext(ctx, `UPDATE jobs SET error_code = ?, updated_ms = ? WHERE id = ? AND phase = 'done' AND scan_pending = 1`, ErrCodeScanPending, time.Now().UnixMilli(), jobID); err != nil {
 		return Job{}, err
 	}
-	row := db.QueryRowContext(ctx, `
-		SELECT id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending
-		FROM jobs WHERE id = ?`, jobID)
+	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, jobID)
 	return scanJob(row)
 }
 
@@ -1156,7 +1184,7 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (Job, error) {
 	err := scanner.Scan(
 		&j.ID, &j.InfoHash, &j.Generation, &j.Wanted, &j.Phase, &j.SourceKind, &j.SourceRef,
 		&j.Title, &j.Root, &j.Staging, &j.DestinationKind, &j.SelectionRev, &errCode,
-		&j.AddedMS, &j.UpdatedMS, &compMS, &scanPending,
+		&j.AddedMS, &j.UpdatedMS, &compMS, &scanPending, &j.BytesDone, &j.TotalBytes,
 	)
 	if err != nil {
 		return Job{}, err
