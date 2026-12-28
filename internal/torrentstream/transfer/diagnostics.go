@@ -12,6 +12,7 @@ const (
 
 	ErrCodeNoPeers            = "ERR_NO_PEERS"
 	ErrCodeTrackerUnreachable = "ERR_TRACKER_UNREACHABLE"
+	ErrCodeEngineError        = "ERR_ENGINE_ERROR"
 )
 
 // StallSample captures one observation of a job for stall diagnostics.

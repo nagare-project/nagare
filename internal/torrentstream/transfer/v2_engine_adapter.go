@@ -248,6 +248,7 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 		return LiveProgress{}, false, err
 	}
 	var st struct {
+		State         string  `json:"state"`
 		ProgressBytes uint64  `json:"progress_bytes"`
 		TotalBytes    uint64  `json:"total_bytes"`
 		Finished      bool    `json:"finished"`
@@ -277,9 +278,10 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 		return int64(v)
 	}
 	lp := LiveProgress{
-		BytesDone:  clampInt64(st.ProgressBytes),
-		TotalBytes: clampInt64(st.TotalBytes),
-		Finished:   st.Finished,
+		EngineState: strings.ToLower(strings.TrimSpace(st.State)),
+		BytesDone:   clampInt64(st.ProgressBytes),
+		TotalBytes:  clampInt64(st.TotalBytes),
+		Finished:    st.Finished,
 	}
 	if st.Error != nil {
 		lp.Error = c.SanitizeText(*st.Error)

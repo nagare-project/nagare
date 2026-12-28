@@ -357,4 +357,93 @@ describe('磁力下载页主列表（DownloadsPanel）', () => {
     expect(text).not.toContain('100%')
     await unmount()
   })
+
+  it('displays labels for ERR_ENGINE_ERROR and ERR_SOURCE_CORRUPT', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Engine Error Show',
+          state: 'failed',
+          errorCode: 'ERR_ENGINE_ERROR',
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Source Corrupt Show',
+          state: 'failed',
+          errorCode: 'ERR_SOURCE_CORRUPT',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    expect(rows[0]?.querySelector('.task-error')?.textContent).toBe('下载引擎遇到异常，请重试或重新添加')
+    expect(rows[1]?.querySelector('.task-error')?.textContent).toBe('任务源数据已损坏，请删除后重新添加')
+    await unmount()
+  })
+
+  it('renders 校验中 pill only when phase is checking (not paused or committing)', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Checking Show',
+          state: 'downloading',
+          phase: 'checking',
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Paused Show',
+          state: 'downloading',
+          phase: 'paused',
+        }),
+        task({
+          id: '3'.repeat(40),
+          title: 'Committing Show',
+          state: 'downloading',
+          phase: 'committing',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    const checkingPill = rows[0]?.querySelector('.task-pill.task-pill--warn')
+    expect(checkingPill?.textContent).toBe('校验中')
+    expect(rows[1]?.textContent).not.toContain('校验中')
+    expect(rows[2]?.textContent).not.toContain('校验中')
+    await unmount()
+  })
+
+  it('shows non-empty task.error when state is not failed and errorCode is empty, but hides it when done', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Downloading With Error',
+          state: 'downloading',
+          errorCode: '',
+          error: '引擎临时异常',
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Done With Stale Error',
+          state: 'done',
+          errorCode: '',
+          error: '不应显示的旧错误',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    expect(rows[0]?.querySelector('.task-error')?.textContent).toBe('引擎临时异常')
+    expect(rows[1]?.querySelector('.task-error')).toBeNull()
+    expect(rows[1]?.textContent).not.toContain('不应显示的旧错误')
+    await unmount()
+  })
 })

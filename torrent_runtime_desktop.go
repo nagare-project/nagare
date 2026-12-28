@@ -116,6 +116,7 @@ func newDesktopDownloadService(
 	rootFn func() string,
 	includeDownloadsAndWait func(ctx context.Context, root string) error,
 	trackersFn func() []string,
+	closeTrackers func(),
 ) downloadService {
 	// Always protect any private rqbit-v2 data/staging directory from library scanning
 	// regardless of active BT mode (covers dual, stream, and legacy rollback).
@@ -168,9 +169,17 @@ func newDesktopDownloadService(
 			StagingBaseDir:          v2Host.DownloadDir(),
 			RateLimitArbiter:        arbiter,
 			Trackers:                trackersFn,
-			OnClose:                 func() { v2Host.SetOnStartReconcile(nil) },
+			OnClose: func() {
+				v2Host.SetOnStartReconcile(nil)
+				if closeTrackers != nil {
+					closeTrackers()
+				}
+			},
 		})
 		if err != nil {
+			if closeTrackers != nil {
+				closeTrackers()
+			}
 			if st != nil {
 				_ = st.Close()
 			}
@@ -260,6 +269,9 @@ func newDesktopDownloadService(
 			AllowReadOnlyV2: true,
 		})
 		if err == nil {
+			if closeTrackers != nil {
+				closeTrackers()
+			}
 			log.Print("磁力下载：检测到既有 v2 任务数据库，已以只读兼容模式挂载")
 			mgr.Resume()
 			return mgr
@@ -275,12 +287,18 @@ func newDesktopDownloadService(
 			Root:            rootFn,
 			EnableNewV2Adds: false,
 		}); err == nil {
+			if closeTrackers != nil {
+				closeTrackers()
+			}
 			mgr.Resume()
 			return mgr
 		}
 	}
 	if legacy != nil {
 		legacy.Resume()
+	}
+	if closeTrackers != nil {
+		closeTrackers()
 	}
 	return legacy
 }

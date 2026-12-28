@@ -1035,3 +1035,368 @@ func TestManagerAddTorrentURLClosedStoreErrCorruptAndPreloadedRollback(t *testin
 	assert.Equal(t, 1, legacy.withMetaCalls)
 	assert.Equal(t, roBytes, legacy.gotBytes)
 }
+
+type statefulFakeEngine struct {
+	fakeEngine
+	mu       sync.Mutex
+	stats    LiveProgress
+	exists   bool
+	statsErr error
+	pauseErr error
+	startErr error
+}
+
+func (e *statefulFakeEngine) setStats(lp LiveProgress) {
+	e.mu.Lock()
+	e.stats = lp
+	e.exists = true
+	e.mu.Unlock()
+}
+
+func (e *statefulFakeEngine) Stats(_ context.Context, _ int) (LiveProgress, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.statsErr != nil {
+		return LiveProgress{}, false, e.statsErr
+	}
+	return e.stats, e.exists, nil
+}
+
+func (e *statefulFakeEngine) Pause(_ context.Context, _ int, _ string, _ uint64) error {
+	e.pauseCalls.Add(1)
+	e.mu.Lock()
+	err := e.pauseErr
+	e.mu.Unlock()
+	return err
+}
+
+func (e *statefulFakeEngine) Start(_ context.Context, _ int, _ string, _ uint64) error {
+	e.startCalls.Add(1)
+	e.mu.Lock()
+	err := e.startErr
+	e.mu.Unlock()
+	return err
+}
+
+func TestManagerPollJobEngineStatesAndEMASmoothing(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("error state transitions to failed with ERR_ENGINE_ERROR and ERR_DISK_FULL preserving BytesDone", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			errMsg   string
+			wantCode string
+			hash     string
+		}{
+			{name: "generic engine error", errMsg: "storage read failure", wantCode: ErrCodeEngineError, hash: "1000000000000000000000000000000000000001"},
+			{name: "disk full error", errMsg: "no space left on device", wantCode: ErrCodeDiskFull, hash: "1000000000000000000000000000000000000002"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				st, err := OpenStore(tmp, false)
+				require.NoError(t, err)
+				defer func() { _ = st.Close() }()
+
+				eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: tc.hash}}
+				mgr, err := NewManager(ManagerOptions{
+					Store:           st,
+					Engine:          eng,
+					Root:            func() string { return filepath.Join(tmp, "downloads") },
+					EnableNewV2Adds: true,
+					MaxConcurrent:   2,
+				})
+				require.NoError(t, err)
+				defer func() { _ = mgr.Close() }()
+
+				_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + tc.hash})
+				require.NoError(t, err)
+				j, ok, err := st.GetJobByInfoHash(ctx, tc.hash)
+				require.NoError(t, err)
+				require.True(t, ok)
+
+				eng.setStats(LiveProgress{EngineState: "live", BytesDone: 4096, TotalBytes: 8192, DownRate: 20480, Peers: 3, Seeders: 2})
+				require.NoError(t, mgr.pollJob(ctx, j))
+
+				eng.setStats(LiveProgress{EngineState: "error", BytesDone: 0, TotalBytes: 8192, DownRate: 9999, Peers: 4, Seeders: 1, Error: tc.errMsg})
+				require.NoError(t, mgr.pollJob(ctx, j))
+
+				got, ok, err := st.GetJob(ctx, j.ID)
+				require.NoError(t, err)
+				require.True(t, ok)
+				assert.Equal(t, WantedPause, got.Wanted)
+				assert.Equal(t, PhaseFailed, got.Phase)
+				assert.Equal(t, tc.wantCode, got.ErrorCode)
+
+				lp := mgr.liveSnapshot(j.ID)
+				assert.Equal(t, int64(4096), lp.BytesDone)
+				assert.Zero(t, lp.DownRate)
+				assert.Zero(t, lp.Peers)
+				assert.Zero(t, lp.Seeders)
+				assert.Zero(t, lp.zeroRateStreak)
+				assert.Empty(t, lp.Error, "raw engine error must never be exposed in live snapshot")
+			})
+		}
+	})
+
+	t.Run("initializing state preserves BytesDone and never triggers ERR_NO_PEERS", func(t *testing.T) {
+		const hash = "2000000000000000000000000000000000000001"
+		tmp := t.TempDir()
+		st, err := OpenStore(tmp, false)
+		require.NoError(t, err)
+		defer func() { _ = st.Close() }()
+
+		eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
+		mgr, err := NewManager(ManagerOptions{
+			Store:           st,
+			Engine:          eng,
+			Root:            func() string { return filepath.Join(tmp, "downloads") },
+			EnableNewV2Adds: true,
+			MaxConcurrent:   2,
+		})
+		require.NoError(t, err)
+		defer func() { _ = mgr.Close() }()
+
+		now := time.Now()
+		mgr.Diagnostics().now = func() time.Time { return now }
+
+		_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+		require.NoError(t, err)
+		j, ok, err := st.GetJobByInfoHash(ctx, hash)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 2048, TotalBytes: 8192, DownRate: 10000})
+		require.NoError(t, mgr.pollJob(ctx, j))
+
+		eng.setStats(LiveProgress{EngineState: "initializing", BytesDone: 0, TotalBytes: 8192, DownRate: 5000, Finished: true})
+		require.NoError(t, mgr.pollJob(ctx, j))
+		now = now.Add(StallNoPeersAfter + 10*time.Second)
+		require.NoError(t, mgr.pollJob(ctx, j))
+
+		lp := mgr.liveSnapshot(j.ID)
+		assert.Equal(t, int64(2048), lp.BytesDone)
+		assert.Zero(t, lp.DownRate)
+		assert.Zero(t, lp.zeroRateStreak)
+		assert.Empty(t, lp.Error)
+
+		got, ok, err := st.GetJob(ctx, j.ID)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, PhaseDownloading, got.Phase)
+		proj := ProjectJobView(got, lp, false)
+		assert.Equal(t, PhaseChecking, proj.Phase, "ProjectJobView must project initializing as checking")
+	})
+
+	t.Run("paused engine while wanted=run auto-starts engine", func(t *testing.T) {
+		const hash = "3000000000000000000000000000000000000001"
+		tmp := t.TempDir()
+		st, err := OpenStore(tmp, false)
+		require.NoError(t, err)
+		defer func() { _ = st.Close() }()
+
+		eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
+		mgr, err := NewManager(ManagerOptions{
+			Store:           st,
+			Engine:          eng,
+			Root:            func() string { return filepath.Join(tmp, "downloads") },
+			EnableNewV2Adds: true,
+			MaxConcurrent:   2,
+		})
+		require.NoError(t, err)
+		defer func() { _ = mgr.Close() }()
+
+		_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+		require.NoError(t, err)
+		j, ok, err := st.GetJobByInfoHash(ctx, hash)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 1024, TotalBytes: 8192, DownRate: 8192})
+		require.NoError(t, mgr.pollJob(ctx, j))
+
+		eng.setStats(LiveProgress{EngineState: "paused", BytesDone: 0, TotalBytes: 8192, DownRate: 4096})
+		require.NoError(t, mgr.pollJob(ctx, j))
+
+		assert.Equal(t, int32(1), eng.startCalls.Load())
+		lp := mgr.liveSnapshot(j.ID)
+		assert.Equal(t, int64(1024), lp.BytesDone)
+		assert.Zero(t, lp.DownRate)
+		assert.Zero(t, lp.zeroRateStreak)
+	})
+
+	t.Run("EMA smoothing dampens drops and zeroes on sustained zero or pause", func(t *testing.T) {
+		const hash = "4000000000000000000000000000000000000001"
+		tmp := t.TempDir()
+		st, err := OpenStore(tmp, false)
+		require.NoError(t, err)
+		defer func() { _ = st.Close() }()
+
+		eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
+		mgr, err := NewManager(ManagerOptions{
+			Store:           st,
+			Engine:          eng,
+			Root:            func() string { return filepath.Join(tmp, "downloads") },
+			EnableNewV2Adds: true,
+			MaxConcurrent:   2,
+		})
+		require.NoError(t, err)
+		defer func() { _ = mgr.Close() }()
+
+		_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+		require.NoError(t, err)
+		j, ok, err := st.GetJobByInfoHash(ctx, hash)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		// Initial sample seeds DownRate.
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 1000, TotalBytes: 100000, DownRate: 10000})
+		require.NoError(t, mgr.pollJob(ctx, j))
+		assert.Equal(t, int64(10000), mgr.liveSnapshot(j.ID).DownRate)
+
+		// Non-zero drop is EMA-smoothed (0.35*2000 + 0.65*10000 = 7200).
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 0, TotalBytes: 100000, DownRate: 2000})
+		require.NoError(t, mgr.pollJob(ctx, j))
+		lp := mgr.liveSnapshot(j.ID)
+		assert.Equal(t, int64(7200), lp.DownRate)
+		assert.Equal(t, int64(1000), lp.BytesDone, "progress high-water mark preserved while not finished")
+
+		// Zero tick 1 -> halved (3600).
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 1200, TotalBytes: 100000, DownRate: 0})
+		require.NoError(t, mgr.pollJob(ctx, j))
+		assert.Equal(t, int64(3600), mgr.liveSnapshot(j.ID).DownRate)
+
+		// Zero tick 2 -> halved (1800).
+		require.NoError(t, mgr.pollJob(ctx, j))
+		assert.Equal(t, int64(1800), mgr.liveSnapshot(j.ID).DownRate)
+
+		// Zero tick 3 (sustained) -> 0.
+		require.NoError(t, mgr.pollJob(ctx, j))
+		assert.Zero(t, mgr.liveSnapshot(j.ID).DownRate)
+
+		// Pause zeroes immediately even from a high live rate.
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 2000, TotalBytes: 100000, DownRate: 16000, Peers: 3, Seeders: 1})
+		require.NoError(t, mgr.pollJob(ctx, j))
+		paused, err := mgr.PauseJob(ctx, hash)
+		require.NoError(t, err)
+		assert.Zero(t, paused.DownRate)
+		assert.Zero(t, paused.Peers)
+		assert.Zero(t, paused.Seeders)
+		assert.Empty(t, paused.Error)
+		assert.Equal(t, int64(2000), paused.BytesDone)
+	})
+}
+
+func TestManagerPauseResumeEngineDivergenceHardening(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PauseJob rolls back SQLite on engine error unless engine is already paused", func(t *testing.T) {
+		const hash = "5000000000000000000000000000000000000001"
+		tmp := t.TempDir()
+		st, err := OpenStore(tmp, false)
+		require.NoError(t, err)
+		defer func() { _ = st.Close() }()
+
+		eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
+		mgr, err := NewManager(ManagerOptions{
+			Store:           st,
+			Engine:          eng,
+			Root:            func() string { return filepath.Join(tmp, "downloads") },
+			EnableNewV2Adds: true,
+			MaxConcurrent:   2,
+		})
+		require.NoError(t, err)
+		defer func() { _ = mgr.Close() }()
+
+		_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+		require.NoError(t, err)
+		j, ok, err := st.GetJobByInfoHash(ctx, hash)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 4096, TotalBytes: 16384, DownRate: 8192, Peers: 2, Seeders: 1})
+		require.NoError(t, mgr.pollJob(ctx, j))
+
+		// Engine still live when Pause fails -> rollback SQLite to downloading/run.
+		eng.mu.Lock()
+		eng.pauseErr = assert.AnError
+		eng.mu.Unlock()
+		_, err = mgr.PauseJob(ctx, hash)
+		require.Error(t, err)
+
+		got, ok, err := st.GetJob(ctx, j.ID)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, WantedRun, got.Wanted)
+		assert.Equal(t, PhaseDownloading, got.Phase)
+
+		// Engine already paused when Pause returns error -> idempotent success.
+		eng.setStats(LiveProgress{EngineState: "paused", BytesDone: 4096, TotalBytes: 16384})
+		paused, err := mgr.PauseJob(ctx, hash)
+		require.NoError(t, err)
+		assert.Equal(t, PhasePaused, paused.Phase)
+		assert.Equal(t, int64(4096), paused.BytesDone)
+		assert.Equal(t, int64(16384), paused.Size)
+		assert.Zero(t, paused.DownRate)
+		assert.Zero(t, paused.Peers)
+		assert.Zero(t, paused.Seeders)
+	})
+
+	t.Run("ResumeJob treats already-live engine as idempotent success and preserves BytesDone", func(t *testing.T) {
+		const hash = "6000000000000000000000000000000000000001"
+		tmp := t.TempDir()
+		st, err := OpenStore(tmp, false)
+		require.NoError(t, err)
+		defer func() { _ = st.Close() }()
+
+		eng := &statefulFakeEngine{fakeEngine: fakeEngine{infohash: hash}}
+		mgr, err := NewManager(ManagerOptions{
+			Store:           st,
+			Engine:          eng,
+			Root:            func() string { return filepath.Join(tmp, "downloads") },
+			EnableNewV2Adds: true,
+			MaxConcurrent:   2,
+		})
+		require.NoError(t, err)
+		defer func() { _ = mgr.Close() }()
+
+		_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+		require.NoError(t, err)
+		j, ok, err := st.GetJobByInfoHash(ctx, hash)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 5120, TotalBytes: 20480, DownRate: 12000, Error: "stale err"})
+		require.NoError(t, mgr.pollJob(ctx, j))
+		assert.Empty(t, mgr.liveSnapshot(j.ID).Error, "raw engine error must be cleared after classification")
+		_, err = mgr.PauseJob(ctx, hash)
+		require.NoError(t, err)
+
+		// Put a stale error back in live snapshot to verify ResumeJob clears it.
+		mgr.mu.Lock()
+		lp := mgr.live[j.ID]
+		lp.DownRate = 999
+		lp.zeroRateStreak = 2
+		lp.Error = "old error"
+		mgr.live[j.ID] = lp
+		mgr.mu.Unlock()
+
+		eng.mu.Lock()
+		eng.startErr = assert.AnError
+		eng.mu.Unlock()
+		eng.setStats(LiveProgress{EngineState: "live", BytesDone: 5120, TotalBytes: 20480})
+
+		resumed, err := mgr.ResumeJob(ctx, hash)
+		require.NoError(t, err)
+		assert.Equal(t, PhaseDownloading, resumed.Phase)
+		assert.Equal(t, int64(5120), resumed.BytesDone)
+		assert.Equal(t, int64(20480), resumed.Size)
+		assert.Zero(t, resumed.DownRate)
+		assert.Empty(t, resumed.Error)
+
+		got, ok, err := st.GetJob(ctx, j.ID)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, WantedRun, got.Wanted)
+		assert.Equal(t, PhaseDownloading, got.Phase)
+	})
+}

@@ -62,6 +62,10 @@ function errorCodeLabel(code: string): string {
       return '等待引擎释放任务句柄，请重试入库'
     case 'ERR_SCAN_PENDING':
       return '文件已发布，等待媒体库重新扫描确认'
+    case 'ERR_ENGINE_ERROR':
+      return '下载引擎遇到异常，请重试或重新添加'
+    case 'ERR_SOURCE_CORRUPT':
+      return '任务源数据已损坏，请删除后重新添加'
     default:
       return code
   }
@@ -740,6 +744,9 @@ function DownloadRow({
           {isPaused && (
             <span className="task-pill task-pill--warn">已暂停</span>
           )}
+          {task.phase === 'checking' && !isPaused && !isCommitting && (
+            <span className="task-pill task-pill--warn">校验中</span>
+          )}
           {isCommitting && !task.errorCode && (
             <span className="task-pill task-pill--warn">校验入库中</span>
           )}
@@ -806,7 +813,9 @@ function DownloadRow({
           </div>
         )}
 
-        {(task.state === 'failed' || (task.errorCode !== undefined && task.errorCode !== '')) && (
+        {(task.state === 'failed' ||
+          (task.errorCode !== undefined && task.errorCode !== '') ||
+          (task.error !== undefined && task.error !== '' && task.state !== 'done')) && (
           <p className="task-error">
             {task.errorCode ? errorCodeLabel(task.errorCode) : (task.error ?? '下载失败')}
           </p>

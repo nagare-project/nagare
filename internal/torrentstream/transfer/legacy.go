@@ -82,6 +82,8 @@ type LiveProgress struct {
 	Finished        bool
 	PendingAction   string
 	Error           string
+	EngineState     string
+	zeroRateStreak  int
 }
 
 // ProjectJobView converts a persisted v2 Job and optional transient metrics into
@@ -89,6 +91,9 @@ type LiveProgress struct {
 func ProjectJobView(j Job, live LiveProgress, quarantined bool) torrentstream.DownloadView {
 	errorCode := j.ErrorCode
 	phase := j.Phase
+	if phase == PhaseDownloading && live.EngineState == "initializing" {
+		phase = PhaseChecking
+	}
 	if quarantined && errorCode == "" {
 		errorCode = "ERR_OWNERSHIP_CONFLICT"
 	}

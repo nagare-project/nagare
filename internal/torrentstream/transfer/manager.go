@@ -854,22 +854,41 @@ func (m *Manager) PauseJob(ctx context.Context, id string) (torrentstream.Downlo
 		return torrentstream.DownloadView{}, conflictErr("transfer.pause", "当前阶段不支持暂停", "")
 	}
 
+	prevPhase := j.Phase
+	prevWanted := j.Wanted
+	prevErrCode := j.ErrorCode
+
 	j, err = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedPause, PhasePaused, j.ErrorCode, true)
 	if err != nil {
 		return torrentstream.DownloadView{}, err
 	}
 	engID, has, err := m.resolveEngineID(ctx, j)
 	if err != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, prevWanted, prevPhase, prevErrCode, true)
+		cancel()
 		return torrentstream.DownloadView{}, err
 	}
 	if has && m.opts.Engine != nil {
 		if err := m.opts.Engine.Pause(ctx, engID, j.InfoHash, j.Generation); err != nil {
-			return torrentstream.DownloadView{}, err
+			sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			st, exists, sErr := m.opts.Engine.Stats(sCtx, engID)
+			sCancel()
+			if sErr != nil || !exists || st.EngineState != "paused" {
+				rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, prevWanted, prevPhase, prevErrCode, true)
+				cancel()
+				return torrentstream.DownloadView{}, err
+			}
 		}
 	}
 	m.mu.Lock()
 	lp := m.live[j.ID]
 	lp.DownRate = 0
+	lp.Peers = 0
+	lp.Seeders = 0
+	lp.zeroRateStreak = 0
+	lp.Error = ""
 	m.live[j.ID] = lp
 	m.mu.Unlock()
 	return ProjectJobView(j, lp, false), nil
@@ -1027,6 +1046,14 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 		var startErr error
 		if has {
 			startErr = m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation)
+			if startErr != nil {
+				sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				st, exists, sErr := m.opts.Engine.Stats(sCtx, engID)
+				sCancel()
+				if sErr == nil && exists && st.EngineState == "live" {
+					startErr = nil
+				}
+			}
 		} else {
 			engID, startErr = m.registerJobInEngine(ctx, j)
 		}
@@ -1046,7 +1073,14 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 			cancel()
 		}
 	}
-	return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
+	m.mu.Lock()
+	lp := m.live[j.ID]
+	lp.DownRate = 0
+	lp.zeroRateStreak = 0
+	lp.Error = ""
+	m.live[j.ID] = lp
+	m.mu.Unlock()
+	return ProjectJobView(j, lp, false), nil
 }
 
 func decodeJobSource(j Job) (body []byte, isMagnet bool, err error) {
@@ -1652,7 +1686,114 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		unlock()
 		return nil
 	}
-	if lp.Error != "" && ClassifyEngineError(lp.Error) == ErrCodeDiskFull {
+	prev := m.liveSnapshot(cur.ID)
+
+	if lp.EngineState == "error" {
+		rawErr := lp.Error
+		code := ClassifyEngineError(rawErr)
+		if code == "" {
+			code = ErrCodeEngineError
+		}
+		if lp.BytesDone == 0 && prev.BytesDone > 0 {
+			lp.BytesDone = prev.BytesDone
+		}
+		lp.DownRate = 0
+		lp.Peers = 0
+		lp.Seeders = 0
+		lp.ConnectingPeers = 0
+		lp.QueuedPeers = 0
+		lp.zeroRateStreak = 0
+		lp.Error = ""
+		if _, tErr := m.opts.Store.TransitionJob(ctx, cur.ID, cur.Generation, WantedPause, PhaseFailed, code, true); tErr != nil {
+			log.Printf("transfer: persist engine error failed for %s (code=%s, category=%s)", cur.ID, code, safeErrCategory(tErr))
+		} else {
+			log.Printf("transfer: engine error for %s (code=%s)", cur.ID, code)
+		}
+		m.mu.Lock()
+		m.live[cur.ID] = lp
+		m.mu.Unlock()
+		unlock()
+		return nil
+	}
+
+	if lp.EngineState == "initializing" {
+		rawErr := lp.Error
+		if lp.BytesDone == 0 && prev.BytesDone > 0 {
+			lp.BytesDone = prev.BytesDone
+		}
+		lp.DownRate = 0
+		lp.zeroRateStreak = 0
+		lp.Error = ""
+		m.diagnostics.Observe(StallSample{
+			JobID:           cur.ID,
+			Phase:           PhaseChecking,
+			BytesDone:       lp.BytesDone,
+			LivePeers:       lp.Peers,
+			ConnectingPeers: lp.ConnectingPeers,
+			QueuedPeers:     lp.QueuedPeers,
+			Suspended:       m.isSuspended(),
+			TrackerFailed:   ClassifyEngineError(rawErr) == ErrCodeTrackerUnreachable,
+			DiskFull:        ClassifyEngineError(rawErr) == ErrCodeDiskFull,
+		})
+		m.mu.Lock()
+		m.live[cur.ID] = lp
+		m.mu.Unlock()
+		unlock()
+		return nil
+	}
+
+	if lp.EngineState == "paused" && cur.Wanted == WantedRun && (cur.Phase == PhaseDownloading || cur.Phase == PhaseChecking) {
+		if lp.BytesDone == 0 && prev.BytesDone > 0 {
+			lp.BytesDone = prev.BytesDone
+		}
+		lp.DownRate = 0
+		lp.zeroRateStreak = 0
+		lp.Error = ""
+		m.mu.Lock()
+		m.live[cur.ID] = lp
+		m.mu.Unlock()
+		// Keep lockHash held across Engine.Start so a concurrent PauseJob cannot
+		// race ahead and have a stale generation re-start a user-paused job.
+		if !m.isSuspended() {
+			if sErr := m.opts.Engine.Start(ctx, engID, cur.InfoHash, cur.Generation); sErr != nil {
+				log.Printf("transfer: self-heal start failed for %s (category=%s)", cur.ID, safeErrCategory(sErr))
+			} else if m.isSuspended() {
+				pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				_ = m.opts.Engine.Pause(pCtx, engID, cur.InfoHash, cur.Generation)
+				cancel()
+			}
+		}
+		unlock()
+		return nil
+	}
+
+	if lp.BytesDone == 0 && prev.BytesDone > 0 && !lp.Finished {
+		lp.BytesDone = prev.BytesDone
+	}
+	if lp.EngineState == "live" || lp.EngineState == "" {
+		if lp.DownRate > 0 {
+			if prev.DownRate > 0 {
+				lp.DownRate = int64(0.35*float64(lp.DownRate) + 0.65*float64(prev.DownRate))
+			}
+			lp.zeroRateStreak = 0
+		} else if prev.DownRate > 0 {
+			if prev.zeroRateStreak < 2 {
+				lp.zeroRateStreak = prev.zeroRateStreak + 1
+				lp.DownRate = prev.DownRate / 2
+				if lp.DownRate < 1024 {
+					lp.DownRate = 0
+					lp.zeroRateStreak = 0
+				}
+			} else {
+				lp.DownRate = 0
+				lp.zeroRateStreak = 0
+			}
+		}
+	}
+
+	rawErr := lp.Error
+	lp.Error = ""
+	if rawErr != "" && ClassifyEngineError(rawErr) == ErrCodeDiskFull {
 		_, _ = m.opts.Store.SetJobError(ctx, cur.ID, cur.Generation, ErrCodeDiskFull)
 	}
 	diag := m.diagnostics.Observe(StallSample{
@@ -1663,10 +1804,10 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 		ConnectingPeers: lp.ConnectingPeers,
 		QueuedPeers:     lp.QueuedPeers,
 		Suspended:       m.isSuspended(),
-		TrackerFailed:   ClassifyEngineError(lp.Error) == ErrCodeTrackerUnreachable,
-		DiskFull:        ClassifyEngineError(lp.Error) == ErrCodeDiskFull,
+		TrackerFailed:   ClassifyEngineError(rawErr) == ErrCodeTrackerUnreachable,
+		DiskFull:        ClassifyEngineError(rawErr) == ErrCodeDiskFull,
 	})
-	if diag.ErrorCode != "" && lp.Error == "" {
+	if diag.ErrorCode != "" {
 		lp.Error = diag.Hint
 	}
 	m.mu.Lock()

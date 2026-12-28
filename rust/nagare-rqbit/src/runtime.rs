@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use librqbit::api::Api;
@@ -12,8 +13,8 @@ use librqbit::limits::LimitsConfig;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::storage::filesystem::{BoundedFdPool, FilesystemStorageFactory};
 use librqbit::{
-    DhtSessionConfig, ListenerMode, ListenerOptions, Session, SessionOptions,
-    SessionPersistenceConfig,
+    ConnectionOptions, DhtSessionConfig, ListenerMode, ListenerOptions, PeerConnectionOptions,
+    Session, SessionOptions, SessionPersistenceConfig,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -779,6 +780,16 @@ impl NagareRuntime {
                     ..Default::default()
                 })
             },
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                proxy_url: None,
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(6)),
+                    read_write_timeout: Some(Duration::from_secs(15)),
+                    keep_alive_interval: Some(Duration::from_secs(60)),
+                    max_request_window: None,
+                }),
+            }),
             cancellation_token: Some(self.cancel.child_token()),
             ..Default::default()
         };
@@ -860,6 +871,16 @@ impl NagareRuntime {
                     ..Default::default()
                 })
             },
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                proxy_url: None,
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(6)),
+                    read_write_timeout: Some(Duration::from_secs(30)),
+                    keep_alive_interval: Some(Duration::from_secs(60)),
+                    max_request_window: None,
+                }),
+            }),
             ratelimits: LimitsConfig {
                 download_bps: limits.download_bps.and_then(std::num::NonZeroU32::new),
                 upload_bps: limits.upload_bps.and_then(std::num::NonZeroU32::new),

@@ -446,23 +446,51 @@ func buildServices(configDir string, window bool) (*services, error) {
 		log.Print("（测试构建）不起磁力下载：NAGARE_TEST_NO_TORRENT=1")
 	} else {
 		rootFn := func() string { return sources.DownloadDir(st.TorrentConfig(), defaultDownloadDir) }
-		trackersFn := func() []string {
+		baseTrackersFn := func() []string {
 			c := st.TorrentConfig()
 			return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
+		}
+		v2Host, _ := sharedV2Host.(*rqbit.V2RuntimeHost)
+		isDual := rqbit.CurrentBTMode() == rqbit.BTModeDual && v2Host != nil
+		v2TrackersFn := baseTrackersFn
+		var closeV2Trackers func()
+		if isDual {
+			tsCtx, tsCancel := context.WithCancel(context.Background())
+			v2TrackerSync := torrentstream.NewTrackerSyncer(tsCtx, filepath.Join(configDir, "cache", "torrent-trackers"))
+			if !st.TorrentConfig().DisableAutoUpdateTrackers {
+				v2TrackerSync.EnsureFresh()
+			}
+			closeV2Trackers = func() {
+				tsCancel()
+				v2TrackerSync.Wait()
+			}
+			v2TrackersFn = func() []string {
+				c := st.TorrentConfig()
+				base := torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
+				if c.DisableAutoUpdateTrackers || v2TrackerSync == nil {
+					return base
+				}
+				v2TrackerSync.EnsureFresh()
+				synced := v2TrackerSync.Trackers()
+				merged := make([]string, 0, len(base)+len(synced))
+				merged = append(merged, base...)
+				merged = append(merged, synced...)
+				kept, _ := torrentstream.NormalizeTrackers(merged)
+				return kept
+			}
 		}
 		legacyDownloads := torrentstream.NewDownloader(torrentstream.DownloaderOptions{
 			Store:              st,
 			Root:               rootFn,
-			Trackers:           trackersFn,
+			Trackers:           v2TrackersFn,
 			PortForwarding:     func() bool { return st.TorrentConfig().PortForwarding },
 			OnComplete:         lib.IncludeDownloads,
 			Version:            version,
 			PeerFilterRuleURL:  st.TorrentConfig().PeerFilterRuleURL,
 			CacheDir:           filepath.Join(configDir, "cache"),
-			AutoUpdateTrackers: func() bool { return !st.TorrentConfig().DisableAutoUpdateTrackers },
+			AutoUpdateTrackers: func() bool { return !isDual && !st.TorrentConfig().DisableAutoUpdateTrackers },
 		})
-		v2Host, _ := sharedV2Host.(*rqbit.V2RuntimeHost)
-		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait, trackersFn)
+		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait, v2TrackersFn, closeV2Trackers)
 	}
 
 	// 磁力源规则：零内置，规则目录空就是空；来源由用户在设置里指定（A3 / 红线 1）。

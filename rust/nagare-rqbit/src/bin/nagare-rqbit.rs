@@ -1,12 +1,12 @@
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use nagare_rqbit::routes::build_router;
 use nagare_rqbit::runtime::{NagareRuntime, StartupConfig};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 const MAX_STARTUP_LINE_BYTES: usize = 64 * 1024;
@@ -30,25 +30,40 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
-
     let mut line = Vec::new();
-    let mut limited = (&mut reader).take((MAX_STARTUP_LINE_BYTES + 1) as u64);
-    let read = limited
-        .read_until(b'\n', &mut line)
-        .await
-        .context("read startup config from stdin")?;
-    if read == 0 {
-        bail!("stdin closed before startup config");
-    }
-    if line.len() > MAX_STARTUP_LINE_BYTES {
-        bail!("startup config line exceeded maximum size");
+    {
+        let stdin = std::io::stdin();
+        let reader = stdin.lock();
+        let mut limited = reader.take((MAX_STARTUP_LINE_BYTES + 1) as u64);
+        let read = limited
+            .read_until(b'\n', &mut line)
+            .context("read startup config from stdin")?;
+        if read == 0 {
+            bail!("stdin closed before startup config");
+        }
+        if line.len() > MAX_STARTUP_LINE_BYTES {
+            bail!("startup config line exceeded maximum size");
+        }
     }
 
     let config: StartupConfig = serde_json::from_slice(&line)
         .map_err(|_| anyhow::anyhow!("invalid startup config JSON"))?;
     let runtime = NagareRuntime::new(config).context("initialize runtime")?;
+
+    let (stdin_eof_tx, stdin_eof_rx) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 256];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+        let _ = stdin_eof_tx.send(());
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -66,18 +81,8 @@ async fn run() -> anyhow::Result<()> {
     info!("nagare-rqbit listening on 127.0.0.1:{bound_port}");
 
     let shutdown_signal = async move {
-        let eof_fut = async {
-            let mut buf = [0u8; 256];
-            loop {
-                match reader.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-        };
         tokio::select! {
-            _ = eof_fut => {
+            _ = stdin_eof_rx => {
                 info!("stdin EOF received, shutting down");
             }
             _ = wait_termination_signal() => {
