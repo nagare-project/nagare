@@ -188,10 +188,19 @@ func StartV2Process(ctx context.Context, opts V2ProcessOptions) (*V2Process, err
 
 	done := make(chan struct{})
 	stderrDone := make(chan struct{})
+	stdoutDone := make(chan struct{})
+	handshakeCh := make(chan handshakeReadResult, 1)
 	stderrTail := newBoundedTail(maxV2StderrTailBytes, token)
 	go func() {
 		defer close(stderrDone)
 		drainStderr(stderr, stderrTail, token)
+	}()
+	go func() {
+		defer close(stdoutDone)
+		br := bufio.NewReaderSize(io.LimitReader(stdout, maxV2HandshakeBytes+1), 4096)
+		line, err := br.ReadBytes('\n')
+		handshakeCh <- handshakeReadResult{line: line, err: err}
+		_, _ = io.Copy(io.Discard, stdout)
 	}()
 
 	proc := &V2Process{
@@ -204,6 +213,8 @@ func StartV2Process(ctx context.Context, opts V2ProcessOptions) (*V2Process, err
 		client:      NewV2Client(instance, token),
 	}
 	go func() {
+		<-stdoutDone
+		<-stderrDone
 		proc.waitErr = cmd.Wait()
 		close(done)
 	}()
@@ -228,12 +239,10 @@ func StartV2Process(ctx context.Context, opts V2ProcessOptions) (*V2Process, err
 	startCtx, cancel := context.WithTimeout(ctx, opts.StartupTimeout)
 	defer cancel()
 
-	handshake, err := readV2Handshake(startCtx, stdout, done)
+	handshake, err := readV2Handshake(startCtx, handshakeCh, done)
 	if err != nil {
 		return fail(err)
 	}
-	// Continuously discard any unexpected post-handshake stdout so the child never blocks on a full pipe.
-	go func() { _, _ = io.Copy(io.Discard, stdout) }()
 	if handshake.Protocol != V2ProtocolVersion {
 		return fail(fmt.Errorf("unexpected nagare-rqbit protocol %d (want %d)", handshake.Protocol, V2ProtocolVersion))
 	}
@@ -270,18 +279,12 @@ func StartV2Process(ctx context.Context, opts V2ProcessOptions) (*V2Process, err
 	return proc, nil
 }
 
-func readV2Handshake(ctx context.Context, r io.Reader, done <-chan struct{}) (*V2Handshake, error) {
-	type result struct {
-		line []byte
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		br := bufio.NewReaderSize(io.LimitReader(r, maxV2HandshakeBytes+1), 4096)
-		line, err := br.ReadBytes('\n')
-		ch <- result{line: line, err: err}
-	}()
+type handshakeReadResult struct {
+	line []byte
+	err  error
+}
 
+func readV2Handshake(ctx context.Context, ch <-chan handshakeReadResult, done <-chan struct{}) (*V2Handshake, error) {
 	select {
 	case res := <-ch:
 		if res.err != nil && !errors.Is(res.err, io.EOF) {
