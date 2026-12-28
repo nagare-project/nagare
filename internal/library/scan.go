@@ -8,8 +8,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -35,6 +37,126 @@ const IncompleteDirName = ".nagare-incomplete"
 
 var noiseNames = map[string]struct{}{
 	".DS_Store": {}, "Thumbs.db": {}, "desktop.ini": {}, IncompleteDirName: {},
+}
+
+var (
+	excludedDirsMu sync.RWMutex
+	excludedDirs   = map[string]struct{}{}
+)
+
+// normalizeExcludedPath converts dir to an absolute, cleaned, NFC-normalized path
+// with the longest existing ancestor resolved through symlinks. On case-insensitive
+// default filesystems (darwin, windows) it also folds ASCII/Unicode case.
+func normalizeExcludedPath(dir string) (string, bool) {
+	clean := strings.TrimSpace(dir)
+	if clean == "" || strings.ContainsRune(clean, '\x00') {
+		return "", false
+	}
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return "", false
+	}
+	abs = filepath.Clean(abs)
+	resolved := resolveLongestExisting(abs)
+	out := norm.NFC.String(filepath.Clean(resolved))
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		out = strings.ToLower(out)
+	}
+	return out, true
+}
+
+func resolveLongestExisting(abs string) string {
+	cur := abs
+	var tail []string
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{r}, tail...)
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
+func isWithinNormalized(path, base string) bool {
+	rel, err := filepath.Rel(base, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// RegisterExcludedDir registers a private absolute directory (such as Nagare's
+// rqbit-v2 data/staging/stream root) so ScanDir never ingests it or any subdirectory
+// beneath it, even if a user adds a parent or subdirectory as a library root.
+func RegisterExcludedDir(dir string) {
+	clean := strings.TrimSpace(dir)
+	if clean == "" || !filepath.IsAbs(clean) {
+		return
+	}
+	normed, ok := normalizeExcludedPath(clean)
+	if !ok {
+		return
+	}
+	rawNorm := norm.NFC.String(filepath.Clean(clean))
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		rawNorm = strings.ToLower(rawNorm)
+	}
+	excludedDirsMu.Lock()
+	excludedDirs[normed] = struct{}{}
+	excludedDirs[rawNorm] = struct{}{}
+	excludedDirsMu.Unlock()
+}
+
+// UnregisterExcludedDir removes a previously registered excluded directory.
+func UnregisterExcludedDir(dir string) {
+	clean := strings.TrimSpace(dir)
+	if clean == "" {
+		return
+	}
+	excludedDirsMu.Lock()
+	if normed, ok := normalizeExcludedPath(clean); ok {
+		delete(excludedDirs, normed)
+	}
+	rawNorm := norm.NFC.String(filepath.Clean(clean))
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		rawNorm = strings.ToLower(rawNorm)
+	}
+	delete(excludedDirs, rawNorm)
+	excludedDirsMu.Unlock()
+}
+
+// IsExcludedDir reports whether dir equals or lies beneath a registered excluded directory.
+func IsExcludedDir(dir string) bool {
+	return isExcludedDir(dir)
+}
+
+func isExcludedDir(path string) bool {
+	excludedDirsMu.RLock()
+	if len(excludedDirs) == 0 {
+		excludedDirsMu.RUnlock()
+		return false
+	}
+	list := make([]string, 0, len(excludedDirs))
+	for k := range excludedDirs {
+		list = append(list, k)
+	}
+	excludedDirsMu.RUnlock()
+
+	normed, ok := normalizeExcludedPath(path)
+	if !ok {
+		return false
+	}
+	for _, excl := range list {
+		if isWithinNormalized(normed, excl) {
+			return true
+		}
+	}
+	return false
 }
 
 // ScannedFile 是扫描产物：视频或字幕文件的元信息（不含内容读取）。
@@ -91,6 +213,9 @@ func ScanDir(root string) (ScanResult, error) {
 	if !info.IsDir() {
 		return ScanResult{}, fmt.Errorf("%s 不是目录", root)
 	}
+	if isExcludedDir(root) {
+		return ScanResult{}, nil
+	}
 	var out []ScannedFile
 	// 根目录读失败是硬错误（整个库目录没了/没权限）；子目录读失败只跳过该子树。
 	entries, err := os.ReadDir(root)
@@ -139,6 +264,9 @@ func walkEntries(dir, prefix string, depth int, entries []os.DirEntry, out *[]Sc
 		}
 		entryRel = norm.NFC.String(entryRel)
 		entryAbs := filepath.Join(dir, name)
+		if isExcludedDir(entryAbs) {
+			continue
+		}
 
 		// 跳过符号链接：恶意压缩包可放一个指向 ~/.ssh/id_rsa 的 .ass 软链，
 		// 播放时 mpv 会顺着链接打开目标当字幕渲染。字幕没有 1MB 下限兜底，

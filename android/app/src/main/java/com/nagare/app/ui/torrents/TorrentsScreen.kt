@@ -312,6 +312,8 @@ fun TorrentsScreen(
                                     onOpenDetail(match.anilistId, match.clusterKey)
                                 }
                             },
+                            onPause = { vm.pauseDownload(task.id) },
+                            onResume = { vm.resumeDownload(task.id) },
                             onRequestRemove = { taskPendingRemove = task },
                             modifier = Modifier.padding(horizontal = NagareSpacing.md),
                         )
@@ -725,6 +727,8 @@ private fun DownloadTaskCard(
     apiClient: NagareApiClient,
     removing: Boolean,
     onOpenDetail: () -> Unit,
+    onPause: () -> Unit = {},
+    onResume: () -> Unit = {},
     onRequestRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -774,8 +778,55 @@ private fun DownloadTaskCard(
                     )
                 }
 
-                when (task.state) {
-                    "downloading" -> {
+                val phase = task.phase
+                if (phase == "paused" || phase == "committing" || task.canPause || task.canResume || !task.errorCode.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (phase == "paused") {
+                            NagareStatusBadge(text = "已暂停", tone = BadgeTone.WARNING)
+                        } else if (phase == "committing") {
+                            NagareStatusBadge(
+                                text = if (task.errorCode.isNullOrBlank()) "校验入库中" else "入库受阻",
+                                tone = if (task.errorCode.isNullOrBlank()) BadgeTone.WARNING else BadgeTone.ERROR,
+                            )
+                        }
+                        if (task.canPause) {
+                            NagareGhostButton(text = "暂停", onClick = onPause)
+                        }
+                        if (task.canResume) {
+                            NagareGhostButton(
+                                text = if (phase == "committing") "重试入库" else "继续",
+                                onClick = onResume,
+                            )
+                        }
+                    }
+                    val errCode = task.errorCode
+                    if (!errCode.isNullOrBlank()) {
+                        Text(
+                            text = downloadErrorCodeLabel(errCode),
+                            style = NagareTextStyles.caption,
+                            color = NagareColor.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                when {
+                    phase == "paused" -> {
+                        if (totalSize != null) {
+                            Text(
+                                text = "${Formatters.formatBytes(task.bytesDone)} / ${Formatters.formatBytes(totalSize)}",
+                                style = NagareTextStyles.monoCaption,
+                                color = NagareColor.textSecondary,
+                            )
+                        }
+                    }
+                    phase == "committing" -> Unit
+                    task.state == "downloading" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -822,7 +873,7 @@ private fun DownloadTaskCard(
                         )
                     }
 
-                    "metadata" -> {
+                    task.state == "metadata" -> {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -838,7 +889,7 @@ private fun DownloadTaskCard(
                         }
                     }
 
-                    "done" -> {
+                    task.state == "done" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -898,6 +949,19 @@ private fun DownloadTaskCard(
             }
         }
     }
+}
+
+private fun downloadErrorCodeLabel(code: String): String = when (code) {
+    "ERR_DISK_FULL" -> "磁盘空间不足，清理空间后可手动继续"
+    "ERR_NO_PEERS" -> "长时间未连接到可用节点，建议更换其他资源"
+    "ERR_TRACKER_UNREACHABLE" -> "Tracker 连接失败，可稍后重试"
+    "ERR_TARGET_CONFLICT" -> "目标位置已存在同名文件，未覆盖；处理冲突后可重试入库"
+    "ERR_RECOVERY_REQUIRED" -> "文件不完整或缺失，请修复或重新下载"
+    "ERR_OWNERSHIP_CONFLICT" -> "任务与旧版记录冲突，已隔离保护"
+    "ERR_FORGET_PENDING" -> "等待引擎释放任务句柄，请重试入库"
+    "ERR_SCAN_PENDING" -> "文件已发布，等待媒体库重新扫描确认"
+    "ERR_EXPORT_AUTH_REVOKED" -> "目录授权已失效，请重新授权后再重试导出"
+    else -> code
 }
 
 @Composable

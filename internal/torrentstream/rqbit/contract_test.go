@@ -414,8 +414,9 @@ func newTestBackendWithTwin(t *testing.T, tw *rqbitTwin, cfg torrentstream.Confi
 	port, err := strconv.Atoi(parsed.Port())
 	require.NoError(t, err)
 
-	b.proc.allocPort = func() (int, error) { return port, nil }
-	b.proc.startProc = func(context.Context, string, []string) (*managedProc, error) {
+	pm := b.proc.(*processManager)
+	pm.allocPort = func() (int, error) { return port, nil }
+	pm.startProc = func(context.Context, string, []string) (*managedProc, error) {
 		return &managedProc{
 			pid:  999999,
 			name: "rqbit",

@@ -3,14 +3,18 @@ import type { ReactNode } from 'react'
 import { ApiError } from '../../lib/api'
 import { inFlight } from '../../lib/busy'
 import {
+  fetchDownloadFiles,
   fetchDownloads,
   fetchLibrary,
   fetchSettings,
+  pauseDownload,
   pickDir,
   removeDownload,
+  resumeDownload,
+  updateDownloadSelection,
   updateTorrentConfig,
 } from '../../lib/endpoints'
-import type { DownloadsData, DownloadState, DownloadTask, LibraryCluster } from '../../lib/endpoints'
+import type { DownloadFileItem, DownloadsData, DownloadState, DownloadTask, LibraryCluster } from '../../lib/endpoints'
 import { handOffFocus } from '../../lib/focus'
 import { errorText, formatBytes, formatClock, formatRate } from '../../lib/format'
 import { mono } from '../../theme'
@@ -34,7 +38,37 @@ export interface DownloadsPanelProps {
 }
 
 function isTaskActive(task: DownloadTask): boolean {
+  if (task.phase !== undefined) {
+    return task.phase !== 'paused' && task.phase !== 'done' && task.phase !== 'failed'
+  }
   return task.state === 'metadata' || task.state === 'downloading'
+}
+
+function errorCodeLabel(code: string): string {
+  switch (code) {
+    case 'ERR_DISK_FULL':
+      return '磁盘空间不足，清理空间后可手动继续'
+    case 'ERR_NO_PEERS':
+      return '长时间未连接到可用节点，建议更换其他资源'
+    case 'ERR_TRACKER_UNREACHABLE':
+      return 'Tracker 连接失败，可稍后重试'
+    case 'ERR_TARGET_CONFLICT':
+      return '目标位置已存在同名文件，未覆盖；处理冲突后可重试入库'
+    case 'ERR_RECOVERY_REQUIRED':
+      return '文件不完整或缺失，请修复或重新下载'
+    case 'ERR_OWNERSHIP_CONFLICT':
+      return '任务与旧版记录冲突，已隔离保护'
+    case 'ERR_FORGET_PENDING':
+      return '等待引擎释放任务句柄，请重试入库'
+    case 'ERR_SCAN_PENDING':
+      return '文件已发布，等待媒体库重新扫描确认'
+    case 'ERR_ENGINE_ERROR':
+      return '下载引擎遇到异常，请重试或重新添加'
+    case 'ERR_SOURCE_CORRUPT':
+      return '任务源数据已损坏，请删除后重新添加'
+    default:
+      return code
+  }
 }
 
 /** 剩余下载时间格式化（纯函数，无效输入返回空串） */
@@ -126,6 +160,13 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
   const [localError, setLocalError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [selectingTask, setSelectingTask] = useState<DownloadTask | null>(null)
+  const [selectingRev, setSelectingRev] = useState<number>(0)
+  const [selectingFiles, setSelectingFiles] = useState<DownloadFileItem[]>([])
+  const [selectedSet, setSelectedSet] = useState<Set<number>>(new Set())
+  const [loadingFiles, setLoadingFiles] = useState(false)
+  const [selectionError, setSelectionError] = useState<string | null>(null)
+  const selectingTaskIdRef = useRef<string | null>(null)
   const [clearingDone, setClearingDone] = useState(false)
   const [filter, setFilter] = useState<FilterTab>('all')
   const [browsingDir, setBrowsingDir] = useState(false)
@@ -302,6 +343,85 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
     } finally {
       pickingRef.current = false
       if (mountedRef.current) setPickingDir(false)
+    }
+  }
+
+  async function handlePause(task: DownloadTask): Promise<void> {
+    setBusyId(task.id)
+    setActionError(null)
+    try {
+      await pauseDownload(task.id)
+      await refresh()
+    } catch (err) {
+      if (mountedRef.current) setActionError(errorText(err, '暂停下载失败'))
+    } finally {
+      if (mountedRef.current) setBusyId(null)
+    }
+  }
+
+  async function handleResume(task: DownloadTask): Promise<void> {
+    setBusyId(task.id)
+    setActionError(null)
+    try {
+      await resumeDownload(task.id)
+      await refresh()
+    } catch (err) {
+      if (mountedRef.current) setActionError(errorText(err, '恢复下载失败'))
+    } finally {
+      if (mountedRef.current) setBusyId(null)
+    }
+  }
+
+  async function openSelection(task: DownloadTask): Promise<void> {
+    selectingTaskIdRef.current = task.id
+    setSelectingTask(task)
+    setSelectingRev(0)
+    setSelectingFiles([])
+    setSelectedSet(new Set())
+    setSelectionError(null)
+    setLoadingFiles(true)
+    setActionError(null)
+    try {
+      const res = await fetchDownloadFiles(task.id)
+      if (!mountedRef.current || selectingTaskIdRef.current !== task.id) return
+      setSelectingRev(res.selectionRev)
+      setSelectingFiles(res.files)
+      setSelectedSet(new Set(res.files.filter((f) => f.selected).map((f) => f.fileIdx)))
+    } catch (err) {
+      if (mountedRef.current && selectingTaskIdRef.current === task.id) {
+        setSelectionError(errorText(err, '读取文件列表失败'))
+      }
+    } finally {
+      if (mountedRef.current && selectingTaskIdRef.current === task.id) {
+        setLoadingFiles(false)
+      }
+    }
+  }
+
+  function closeSelection(): void {
+    selectingTaskIdRef.current = null
+    setSelectingTask(null)
+    setSelectingFiles([])
+    setSelectedSet(new Set())
+    setSelectionError(null)
+  }
+
+  async function saveSelection(): Promise<void> {
+    if (!selectingTask || loadingFiles || selectedSet.size === 0) return
+    const targetId = selectingTask.id
+    setBusyId(targetId)
+    setSelectionError(null)
+    setActionError(null)
+    try {
+      await updateDownloadSelection(targetId, selectingRev, Array.from(selectedSet).sort((a, b) => a - b))
+      if (mountedRef.current && selectingTaskIdRef.current === targetId) closeSelection()
+      await refresh()
+    } catch (err) {
+      if (mountedRef.current && selectingTaskIdRef.current === targetId) {
+        setSelectionError(errorText(err, '更新选集失败'))
+      }
+    } finally {
+      if (mountedRef.current) setBusyId(null)
     }
   }
 
@@ -483,11 +603,74 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
                   cover={matchClusterCover(task, clusters)}
                   isRecentDone={recentDoneIds.has(task.id)}
                   busy={busyId === task.id}
+                  onPause={() => void handlePause(task)}
+                  onResume={() => void handleResume(task)}
+                  onSelect={() => void openSelection(task)}
                   onRemove={() => void handleRemove(task)}
                 />
               ))}
             </ul>
           )}
+        </div>
+      )}
+
+      {selectingTask !== null && (
+        <div
+          className="task-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`选择文件：${selectingTask.name ?? selectingTask.title}`}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') closeSelection()
+          }}
+        >
+          <div className="task-empty">
+            <p className="task-empty-title">选择要下载的文件</p>
+            {selectionError !== null && (
+              <p className="result result--err" role="alert">
+                {selectionError}
+              </p>
+            )}
+            {loadingFiles ? (
+              <p className="task-empty-body">正在加载文件列表…</p>
+            ) : (
+              <ul>
+                {selectingFiles.map((f) => (
+                  <li key={f.fileIdx}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={selectedSet.has(f.fileIdx)}
+                        onChange={(e) => {
+                          setSelectedSet((prev) => {
+                            const next = new Set(prev)
+                            if (e.target.checked) next.add(f.fileIdx)
+                            else next.delete(f.fileIdx)
+                            return next
+                          })
+                        }}
+                      />{' '}
+                      <span>{f.name}</span>{' '}
+                      <span style={mono}>({formatBytes(f.length)})</span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="torrents-head-actions">
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={loadingFiles || selectedSet.size === 0 || busyId === selectingTask.id}
+                onClick={() => void saveSelection()}
+              >
+                保存选集
+              </button>
+              <button type="button" className="btn btn--sm" onClick={closeSelection}>
+                取消
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -499,12 +682,18 @@ function DownloadRow({
   cover,
   isRecentDone,
   busy,
+  onPause,
+  onResume,
+  onSelect,
   onRemove,
 }: {
   task: DownloadTask
   cover?: string
   isRecentDone: boolean
   busy: boolean
+  onPause: () => void
+  onResume: () => void
+  onSelect: () => void
   onRemove: () => void
 }) {
   const [imgFailed, setImgFailed] = useState(false)
@@ -513,11 +702,14 @@ function DownloadRow({
   }, [cover])
 
   const active = isTaskActive(task)
+  const isPaused = task.phase === 'paused'
+  const isQueued = task.phase === 'queued'
+  const isCommitting = task.phase === 'committing'
   const pct = task.size ? Math.min(100, Math.floor((task.bytesDone / task.size) * 100)) : 0
   const name = task.name ?? task.title
   const removeLabel = active ? '取消并删除已下载部分' : task.state === 'done' ? '从列表移除' : '删除'
   const eta =
-    task.state === 'downloading' && task.downRate > 0 && task.size !== undefined && task.size > task.bytesDone
+    !isPaused && !isQueued && !isCommitting && task.state === 'downloading' && task.downRate > 0 && task.size !== undefined && task.size > task.bytesDone
       ? formatEta((task.size - task.bytesDone) / task.downRate)
       : ''
   const firstPath = task.paths && task.paths.length > 0 ? task.paths[0] : undefined
@@ -550,7 +742,22 @@ function DownloadRow({
           {task.state === 'done' && isRecentDone && (
             <span className="task-pill task-pill--recent">刚完成</span>
           )}
-          {task.state === 'metadata' && (
+          {isPaused && (
+            <span className="task-pill task-pill--warn">已暂停</span>
+          )}
+          {isQueued && !isPaused && !isCommitting && (
+            <span className="task-pill task-pill--warn">排队中</span>
+          )}
+          {task.phase === 'checking' && !isPaused && !isCommitting && (
+            <span className="task-pill task-pill--warn">校验中</span>
+          )}
+          {isCommitting && !task.errorCode && (
+            <span className="task-pill task-pill--warn">校验入库中</span>
+          )}
+          {isCommitting && task.errorCode && (
+            <span className="task-pill task-pill--err">入库受阻</span>
+          )}
+          {task.state === 'metadata' && !isPaused && (
             <span className="task-pill task-pill--warn">正在找分享者</span>
           )}
           {task.state === 'failed' && (
@@ -558,7 +765,7 @@ function DownloadRow({
           )}
         </div>
 
-        {active && (
+        {(active || isPaused) && !isCommitting && (
           <div
             className="torrent-bar"
             role="progressbar"
@@ -571,13 +778,24 @@ function DownloadRow({
           </div>
         )}
 
-        {active && (
+        {active && !isCommitting && !isQueued && (
           <p className="task-meta" style={mono}>
             {[
               task.size ? `${formatBytes(task.bytesDone)} / ${formatBytes(task.size)}` : null,
               task.state === 'downloading' ? formatRate(task.downRate) : null,
               eta || null,
               `分享者 ${task.peers}`,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        )}
+
+        {isQueued && (
+          <p className="task-meta" style={mono}>
+            {[
+              task.size ? `${formatBytes(task.bytesDone)} / ${formatBytes(task.size)}` : null,
+              '等待其他任务完成后自动开始',
             ]
               .filter(Boolean)
               .join(' · ')}
@@ -610,16 +828,50 @@ function DownloadRow({
           </div>
         )}
 
-        {task.state === 'failed' && (
-          <p className="task-error">{task.error ?? '下载失败'}</p>
+        {(task.state === 'failed' ||
+          (task.errorCode !== undefined && task.errorCode !== '') ||
+          (task.error !== undefined && task.error !== '' && task.state !== 'done')) && (
+          <p className="task-error">
+            {task.errorCode ? errorCodeLabel(task.errorCode) : (task.error ?? '下载失败')}
+          </p>
         )}
       </div>
 
       <div className="task-right">
-        {task.state === 'downloading' && (
+        {task.state === 'downloading' && !isPaused && !isCommitting && !isQueued && (
           <span className="task-pct" style={mono}>
             {pct}%
           </span>
+        )}
+        {task.canPause && (
+          <button
+            type="button"
+            className="btn btn--sm"
+            aria-label={`暂停下载：${name}`}
+            {...inFlight(busy, onPause)}
+          >
+            暂停
+          </button>
+        )}
+        {task.canResume && (
+          <button
+            type="button"
+            className="btn btn--sm"
+            aria-label={`${isCommitting ? '重试入库' : '恢复下载'}：${name}`}
+            {...inFlight(busy, onResume)}
+          >
+            {isCommitting ? '重试入库' : '继续'}
+          </button>
+        )}
+        {task.canSelect && (
+          <button
+            type="button"
+            className="btn btn--sm"
+            aria-label={`选择文件：${name}`}
+            {...inFlight(busy, onSelect)}
+          >
+            选集
+          </button>
         )}
         {task.state === 'done' && (
           <RouteLink to="/library" className="btn btn--sm">

@@ -34,22 +34,7 @@ const (
 	pidFileName           = "rqbit.pid"
 )
 
-// Options configures the rqbit sidecar torrent runtime.
-type Options struct {
-	torrentstream.Options
-
-	// BinaryPath overrides automatic rqbit executable discovery when non-empty.
-	BinaryPath string
-	// ExeDir is the directory containing the Nagare executable (used for bundled lookup).
-	ExeDir string
-	// RuntimeDir stores the sidecar PID file; defaults to filepath.Dir(CacheDir) when empty.
-	RuntimeDir string
-	// ExtraArgs appends additional CLI arguments before "server start".
-	ExtraArgs []string
-
-	HealthTimeout  time.Duration
-	StartupTimeout time.Duration
-}
+func (pm *processManager) isShared() bool { return false }
 
 // fallbackRuntime wraps an anacrolix Runtime to expose why rqbit fell back.
 type fallbackRuntime struct {

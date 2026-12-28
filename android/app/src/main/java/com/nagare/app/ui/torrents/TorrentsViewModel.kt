@@ -56,7 +56,7 @@ data class TorrentsUiState(
     val allCount: Int get() = downloads.size
 
     val activeCount: Int
-        get() = downloads.count { it.state == "metadata" || it.state == "downloading" }
+        get() = downloads.count { it.isActive }
 
     val doneCount: Int
         get() = downloads.count { it.state == "done" }
@@ -64,7 +64,7 @@ data class TorrentsUiState(
     val filteredDownloads: List<DownloadTask>
         get() = when (filter) {
             DownloadFilter.ALL -> downloads
-            DownloadFilter.ACTIVE -> downloads.filter { it.state == "metadata" || it.state == "downloading" }
+            DownloadFilter.ACTIVE -> downloads.filter { it.isActive }
             DownloadFilter.DONE -> downloads.filter { it.state == "done" }
         }
 }
@@ -208,6 +208,40 @@ class TorrentsViewModel(
                         toastMessage = err.message ?: "停止边下边播失败",
                     )
                 }
+            }
+        }
+    }
+
+    fun pauseDownload(taskId: String) {
+        if (taskId.isBlank() || taskId in _uiState.value.removingIds) return
+        _uiState.update { it.copy(removingIds = it.removingIds + taskId) }
+        viewModelScope.launch {
+            try {
+                apiClient.pauseDownload(taskId)
+                pollDownloadsOnce()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                _uiState.update { it.copy(toastMessage = err.message ?: "暂停下载失败") }
+            } finally {
+                _uiState.update { it.copy(removingIds = it.removingIds - taskId) }
+            }
+        }
+    }
+
+    fun resumeDownload(taskId: String) {
+        if (taskId.isBlank() || taskId in _uiState.value.removingIds) return
+        _uiState.update { it.copy(removingIds = it.removingIds + taskId) }
+        viewModelScope.launch {
+            try {
+                apiClient.resumeDownload(taskId)
+                pollDownloadsOnce()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                _uiState.update { it.copy(toastMessage = err.message ?: "恢复下载失败") }
+            } finally {
+                _uiState.update { it.copy(removingIds = it.removingIds - taskId) }
             }
         }
     }
@@ -433,8 +467,7 @@ class TorrentsViewModel(
         private val BRACKET_TAG_REGEX = Regex("""(?:\[[^\]]*]|【[^】]*】|\([^)]*\)|（[^）]*）)""")
         private val SEPARATOR_REGEX = Regex("""[\s._-]+""")
 
-        fun isTaskActive(task: DownloadTask): Boolean =
-            task.state == "metadata" || task.state == "downloading"
+        fun isTaskActive(task: DownloadTask): Boolean = task.isActive
 
         fun formatEta(seconds: Double): String {
             if (!seconds.isFinite() || seconds <= 0.0) return ""

@@ -224,7 +224,23 @@ const downloadTask = exact<DownloadTask>()(obj(
     id: str, title: str, root: str, state: lit('metadata', 'downloading', 'done', 'failed'), addedAt: int,
     bytesDone: int, peers: int, seeders: int, downRate: int,
   },
-  { magnet: str, torrentUrl: str, name: str, error: str, size: int, paths: arr(str), completedAt: int },
+  {
+    magnet: str,
+    torrentUrl: str,
+    name: str,
+    error: str,
+    size: int,
+    paths: arr(str),
+    completedAt: int,
+    phase: lit('metadata', 'queued', 'checking', 'downloading', 'paused', 'verified', 'committing', 'done', 'failed', 'removing'),
+    errorCode: str,
+    pendingAction: str,
+    canPause: bool,
+    canResume: bool,
+    canSelect: bool,
+    selectionRev: int,
+    exported: bool,
+  },
 ))
 export const downloadsData = exact<DownloadsData>()(obj({ downloads: arr(downloadTask), dir: str }))
 const pluginConfig = exact<SourcePluginConfigView>()(obj({ enabled: bool }, { executable: str, root: str }))

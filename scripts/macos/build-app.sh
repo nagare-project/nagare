@@ -166,6 +166,20 @@ elif [ -n "$rqbit_version" ] && [ "${NAGARE_ALLOW_MISSING_RQBIT:-0}" != "1" ]; t
   exit 1
 fi
 
+# 可选捆绑新版双会话运行时 nagare-rqbit（与旧 rqbit 分离路径和校验清单）
+v2_bin_default="$root/rust/nagare-rqbit/target/universal/nagare-rqbit"
+v2_bin="${NAGARE_RQBIT_V2_UNIVERSAL_BIN:-$v2_bin_default}"
+if [ -n "${NAGARE_RQBIT_V2_UNIVERSAL_BIN:-}" ]; then
+  if [ -L "$v2_bin" ] || [ ! -f "$v2_bin" ]; then
+    echo "NAGARE_RQBIT_V2_UNIVERSAL_BIN 无效或缺失：${v2_bin}" >&2
+    exit 1
+  fi
+fi
+if [ ! -L "$v2_bin" ] && [ -f "$v2_bin" ]; then
+  cp -- "$v2_bin" "$app/Contents/MacOS/nagare-rqbit"
+  chmod 755 "$app/Contents/MacOS/nagare-rqbit"
+fi
+
 # 签名由里到外：每个 dylib、每个嵌套的可执行文件先各自 ad-hoc 签名，最后签 app（连同主程序）。
 # 嵌套的不签，外层 --deep 校验不过；Gatekeeper 放行了 .app，子进程启动时仍会被拦。
 echo "==> ad-hoc 签名"

@@ -72,6 +72,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/downloads", h.downloadsList)
 	mux.HandleFunc("POST /api/downloads", h.downloadsAdd)
 	mux.HandleFunc("DELETE /api/downloads/{id}", h.downloadsRemove)
+	mux.HandleFunc("GET /api/downloads/{id}/files", h.downloadsFiles)
+	mux.HandleFunc("POST /api/downloads/{id}/pause", h.downloadsPause)
+	mux.HandleFunc("POST /api/downloads/{id}/resume", h.downloadsResume)
+	mux.HandleFunc("PUT /api/downloads/{id}/selection", h.downloadsSelection)
 }
 
 // TorrentSettings 是 GET /api/settings 里的 torrent 一项（接到 api.Deps.TorrentSettings 上）。

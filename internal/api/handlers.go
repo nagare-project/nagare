@@ -198,6 +198,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		switch ce.Category {
 		case errs.CategoryInput:
 			status = http.StatusBadRequest
+		case errs.CategoryConflict:
+			status = http.StatusConflict
 		case errs.CategoryFS:
 			status = http.StatusNotFound
 		case errs.CategoryAuth:

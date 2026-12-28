@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -10,7 +11,6 @@ import (
 	"github.com/nagare-project/nagare/internal/api/sources"
 	"github.com/nagare-project/nagare/internal/httpserver"
 	"github.com/nagare-project/nagare/internal/player"
-	"github.com/nagare-project/nagare/internal/torrentstream"
 )
 
 // 退出路径：三个入口（信号 / 托盘「退出」/ POST /api/shutdown）都收敛到同一个 cancel，收尾只有这一条。
@@ -26,9 +26,10 @@ func teardownOnCancel(
 	srv *httpserver.Server,
 	artSrv *httpserver.ArtServer,
 	p *player.Manager,
-	engine *torrentstream.Engine,
-	downloads *torrentstream.Downloader,
+	engine io.Closer,
+	downloads io.Closer,
 	plugin *sources.SourcePluginService,
+	sharedClosers ...io.Closer,
 ) <-chan struct{} {
 	stopped := make(chan struct{})
 	go func() {
@@ -68,6 +69,14 @@ func teardownOnCancel(
 		if downloads != nil {
 			if err := downloads.Close(); err != nil {
 				log.Printf("关闭磁力下载：%v", err)
+			}
+		}
+		// 共享宿主（例如 dual 模式下的 nagare-rqbit）在播放与下载都关闭后再收尾。
+		for _, c := range sharedClosers {
+			if c != nil {
+				if err := c.Close(); err != nil {
+					log.Printf("关闭共享磁力宿主：%v", err)
+				}
 			}
 		}
 	}()

@@ -258,3 +258,13 @@ nagare 静态或动态链接。
 | --- | --- |
 | 来源 | [ikatson/rqbit](https://github.com/ikatson/rqbit)（钉死版本见 [`scripts/release/rqbit.lock`](scripts/release/rqbit.lock)） |
 | 许可证 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+
+## 内置双会话下载运行时 nagare-rqbit
+
+桌面端（`nagare-rqbit` / `nagare-rqbit.exe`）与 Android（`libnagare_rqbit.so`）可选构建基于 `librqbit` 的独立运行时包 `rust/nagare-rqbit`，源码修订与补丁摘要钉在 [`scripts/release/nagare-rqbit.lock`](scripts/release/nagare-rqbit.lock) 与 [`scripts/release/patches/rqbit/`](scripts/release/patches/rqbit/)。
+
+| | |
+| --- | --- |
+| 上游核心库 | [ikatson/rqbit](https://github.com/ikatson/rqbit) `v9.1.0`（commit `4309d38769ef93f6ee4f01a1ab147009a197fa8f`） |
+| 上游许可证 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| Nagare 封装层 | `rust/nagare-rqbit`（GPL-3.0-or-later，与主程序保持独立进程 / JNI 边界） |

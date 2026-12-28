@@ -1,4 +1,4 @@
-//go:build !android && !ios
+//go:build !ios
 
 package rqbit
 
@@ -85,6 +85,8 @@ type session struct {
 	retired     *retiredFile
 	cands       []torrentstream.Candidate
 	fileGen     uint64
+	leaseGen    uint64
+	leaseActive bool
 	phase       string
 	awaiting    bool
 	awaitTimer  *time.Timer
@@ -278,15 +280,15 @@ func (s *session) setPhase(phase string) {
 	}
 }
 
-func (s *session) close() (baseURL string, tid int, hasTorrent bool) {
+func (s *session) close() (baseURL string, tid int, infohash string, leaseGen uint64, hasTorrent bool) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return "", 0, false
+		return "", 0, "", 0, false
 	}
 	s.closed = true
 	s.stopAwaitTimerLocked()
-	baseURL, tid, hasTorrent = s.baseURL, s.torrentID, s.hasTorrent
+	baseURL, tid, infohash, leaseGen, hasTorrent = s.baseURL, s.torrentID, s.infohash, s.leaseGen, s.hasTorrent
 	s.retired = nil
 	s.phase = torrentstream.PhaseIdle
 	prev := s.prefetch
@@ -297,7 +299,7 @@ func (s *session) close() (baseURL string, tid int, hasTorrent bool) {
 		prev.cancel()
 	}
 	s.cancel()
-	return baseURL, tid, hasTorrent
+	return baseURL, tid, infohash, leaseGen, hasTorrent
 }
 
 type headPrefetch struct {
@@ -909,7 +911,7 @@ func (b *Backend) switchFile(ctx context.Context, from *torrentstream.Source, di
 		item := target.Item
 		item.FileID = torrentstream.TorrentFileID(infohash, target.Index)
 
-		if err := b.api.UpdateOnlyFiles(ctx, baseURL, tid, []int{target.Index}); err != nil {
+		if err := updateOnlyFilesWithHash(ctx, b.api, baseURL, tid, []int{target.Index}, infohash); err != nil {
 			if s.isClosed() {
 				return nil, errSwitchStopped(dir, err)
 			}
@@ -1027,8 +1029,11 @@ func (s *session) restore(before fileSnapshot) {
 	}
 
 	if baseURL != "" {
+		s.mu.Lock()
+		infohash := s.infohash
+		s.mu.Unlock()
 		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
-		_ = s.backend.api.UpdateOnlyFiles(ctx, baseURL, tid, []int{before.index})
+		_ = updateOnlyFilesWithHash(ctx, s.backend.api, baseURL, tid, []int{before.index}, infohash)
 		cancel()
 	}
 }

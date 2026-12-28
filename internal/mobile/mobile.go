@@ -68,6 +68,12 @@ type Config struct {
 	// app-bundled Nagare Source engine binary and BT-only rules repository.
 	BundledSourceExecutable string `json:"bundledSourceExecutable,omitempty"`
 	BundledSourceRoot       string `json:"bundledSourceRoot,omitempty"`
+	// Optional in-memory loopback configuration for nagare-rqbit on Android.
+	// Never exposed over HTTP config endpoints or dumped to logs.
+	BTMode     string `json:"btMode,omitempty"`
+	V2Port     int    `json:"v2Port,omitempty"`
+	V2Instance string `json:"v2Instance,omitempty"`
+	V2Token    string `json:"v2Token,omitempty"`
 }
 
 // Endpoint describes the active loopback HTTP endpoint exposed to the mobile host.
@@ -244,6 +250,10 @@ func (c *Core) Start(cfg Config) (Endpoint, error) {
 		Version:                 norm.Version,
 		BundledSourceExecutable: norm.BundledSourceExecutable,
 		BundledSourceRoot:       norm.BundledSourceRoot,
+		BTMode:                  norm.BTMode,
+		V2Port:                  norm.V2Port,
+		V2Instance:              norm.V2Instance,
+		V2Token:                 norm.V2Token,
 		StreamBase:              c.streamBase,
 		RegisterRoutes: func(fn func(*http.ServeMux)) {
 			if fn != nil {

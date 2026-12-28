@@ -97,12 +97,43 @@ type DownloadRequest struct {
 }
 
 // DownloadView 是界面看的一条任务：持久化的记录，加上正在下的那几条的实时进度。
+// DownloadFileView exposes a safe, non-private view of one file inside a download job.
+type DownloadFileView struct {
+	FileIdx  int    `json:"fileIdx"`
+	Name     string `json:"name"`
+	Length   int64  `json:"length"`
+	Selected bool   `json:"selected"`
+}
+
 type DownloadView struct {
 	store.Download
-	BytesDone int64 `json:"bytesDone"`
-	Peers     int   `json:"peers"`
-	Seeders   int   `json:"seeders"`
-	DownRate  int64 `json:"downRate"`
+	BytesDone     int64  `json:"bytesDone"`
+	Peers         int    `json:"peers"`
+	Seeders       int    `json:"seeders"`
+	DownRate      int64  `json:"downRate"`
+	Phase         string `json:"phase,omitempty"`
+	ErrorCode     string `json:"errorCode,omitempty"`
+	PendingAction string `json:"pendingAction,omitempty"`
+	CanPause      bool   `json:"canPause,omitempty"`
+	CanResume     bool   `json:"canResume,omitempty"`
+	CanSelect     bool   `json:"canSelect,omitempty"`
+	SelectionRev  int    `json:"selectionRev,omitempty"`
+	Exported      bool   `json:"exported,omitempty"`
+}
+
+// Active reports whether this download should keep background services alive.
+// Paused v2 jobs map legacy State to "downloading" for older clients, so Phase
+// takes precedence when present.
+func (v DownloadView) Active() bool {
+	if v.Phase != "" {
+		switch v.Phase {
+		case "paused", "done", "failed":
+			return false
+		case "metadata", "queued", "checking", "downloading", "verified", "committing", "removing":
+			return true
+		}
+	}
+	return v.Download.Active()
 }
 
 type downloadTask struct {
@@ -251,9 +282,17 @@ func NewDownloader(opts DownloaderOptions) *Downloader {
 }
 
 // Resume 接着下上次没下完的任务（启动时调一次）。单条失败只记在那条任务上。
+// 已经在运行或已关闭的任务会被幂等跳过，避免重复打开 bbolt 导致锁冲突。
 func (d *Downloader) Resume() {
 	for _, rec := range d.opts.Store.Downloads() {
 		if !rec.Active() {
+			continue
+		}
+		d.mu.Lock()
+		_, already := d.tasks[rec.ID]
+		closed := d.closed
+		d.mu.Unlock()
+		if closed || already {
 			continue
 		}
 		if err := d.start(rec, nil); err != nil {
@@ -306,7 +345,40 @@ func (d *Downloader) Add(ctx context.Context, req DownloadRequest) (DownloadView
 		id = fetched.HashInfoBytes().HexString()
 	}
 	id = strings.ToLower(id)
+	return d.addResolved(ctx, req, id, meta)
+}
 
+// AddWithMeta starts a download using already-fetched, validated public .torrent bytes
+// so callers that already inspected the infohash avoid a second network fetch.
+func (d *Downloader) AddWithMeta(ctx context.Context, req DownloadRequest, infoHash string, rawTorrent []byte) (DownloadView, error) {
+	if len(rawTorrent) == 0 || len(rawTorrent) > maximumTorrentBytes {
+		return DownloadView{}, errs.New(errs.CategoryInput, "torrentstream.metainfo",
+			"种子文件内容无效", "换一条资源后重试")
+	}
+	fetched, priv, err := ParseTorrentBytes(rawTorrent)
+	if err != nil {
+		return DownloadView{}, err
+	}
+	if priv {
+		return DownloadView{}, errPrivateDownload()
+	}
+	id := strings.ToLower(fetched.HashInfoBytes().HexString())
+	if want := strings.ToLower(strings.TrimSpace(infoHash)); want != "" && id != want {
+		return DownloadView{}, errs.New(errs.CategoryInput, "torrentstream.metainfo",
+			"种子哈希与请求不匹配", "请检查链接后重试")
+	}
+	return d.addResolved(ctx, req, id, fetched)
+}
+
+func (d *Downloader) addResolved(ctx context.Context, req DownloadRequest, id string, meta *metainfo.MetaInfo) (DownloadView, error) {
+	_ = ctx
+	magnet := strings.TrimSpace(req.Magnet)
+	torrentURL := strings.TrimSpace(req.TorrentURL)
+	root := d.opts.Root()
+	if root == "" || !filepath.IsAbs(root) {
+		return DownloadView{}, errs.New(errs.CategoryInput, "torrentstream.download",
+			"下载目录无效", "到设置页的「磁力」里设置一个下载目录")
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,4 +107,108 @@ func TestTorrentConfigDownloadDir(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Empty(t, env.store.TorrentConfig().DownloadDir)
 	assert.Contains(t, rec.Body.String(), `"downloadDir":"/home/you/Downloads/nagare"`)
+}
+
+type fakeDownloadsControl struct {
+	fakeDownloads
+	rev   int
+	files []torrentstream.DownloadFileView
+	err   error
+	view  torrentstream.DownloadView
+}
+
+func (f *fakeDownloadsControl) DownloadFiles(_ context.Context, _ string) (int, []torrentstream.DownloadFileView, error) {
+	if f.err != nil {
+		return 0, nil, f.err
+	}
+	return f.rev, f.files, nil
+}
+func (f *fakeDownloadsControl) PauseJob(_ context.Context, _ string) (torrentstream.DownloadView, error) {
+	if f.err != nil {
+		return torrentstream.DownloadView{}, f.err
+	}
+	return f.view, nil
+}
+func (f *fakeDownloadsControl) ResumeJob(_ context.Context, _ string) (torrentstream.DownloadView, error) {
+	if f.err != nil {
+		return torrentstream.DownloadView{}, f.err
+	}
+	return f.view, nil
+}
+func (f *fakeDownloadsControl) UpdateSelection(_ context.Context, _ string, rev int, onlyFiles []int) (torrentstream.DownloadView, error) {
+	if f.err != nil {
+		return torrentstream.DownloadView{}, f.err
+	}
+	f.rev = rev + 1
+	v := f.view
+	v.SelectionRev = f.rev
+	_ = onlyFiles
+	return v, nil
+}
+
+func TestDownloadsControlEndpointsAndLegacyCompatibility(t *testing.T) {
+	// Legacy fakeDownloads (without DownloadsControlAPI) must return 409 Conflict cleanly.
+	env := newEnv(t)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/downloads/abc/files", ""},
+		{http.MethodPost, "/api/downloads/abc/pause", ""},
+		{http.MethodPost, "/api/downloads/abc/resume", ""},
+		{http.MethodPut, "/api/downloads/abc/selection", `{"selectionRev":0,"onlyFiles":[0]}`},
+	} {
+		rec := env.do(t, tc.method, tc.path, tc.body)
+		assert.Equal(t, http.StatusConflict, rec.Code, "%s %s", tc.method, tc.path)
+	}
+
+	// Control-capable downloader serves 200, 400 (empty selection), 404, and 409.
+	const validID = "0123456789abcdef0123456789abcdef01234567"
+	const missingID = "fedcba9876543210fedcba9876543210fedcba98"
+	ctrl := &fakeDownloadsControl{
+		rev:   2,
+		files: []torrentstream.DownloadFileView{{FileIdx: 0, Name: "ep01.mkv", Length: 1024, Selected: true}},
+		view:  torrentstream.DownloadView{Download: store.Download{ID: validID, State: store.DownloadDownloading}, Phase: "paused", CanResume: true, SelectionRev: 2},
+	}
+	ctrlMux := http.NewServeMux()
+	New(Deps{Downloads: ctrl}).Register(ctrlMux)
+	doCtrl := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		ctrlMux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Invalid infohash ID must return 400.
+	rec := doCtrl(http.MethodGet, "/api/downloads/not-a-hash/files", "")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doCtrl(http.MethodGet, "/api/downloads/"+validID+"/files", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"selectionRev":2`)
+	assert.Contains(t, rec.Body.String(), `"ep01.mkv"`)
+
+	rec = doCtrl(http.MethodPost, "/api/downloads/"+validID+"/pause", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"phase":"paused"`)
+
+	rec = doCtrl(http.MethodPost, "/api/downloads/"+validID+"/resume", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Missing selectionRev or negative selectionRev or empty onlyFiles -> 400.
+	rec = doCtrl(http.MethodPut, "/api/downloads/"+validID+"/selection", `{"onlyFiles":[0]}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = doCtrl(http.MethodPut, "/api/downloads/"+validID+"/selection", `{"selectionRev":-1,"onlyFiles":[0]}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = doCtrl(http.MethodPut, "/api/downloads/"+validID+"/selection", `{"selectionRev":2,"onlyFiles":[]}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doCtrl(http.MethodPut, "/api/downloads/"+validID+"/selection", `{"selectionRev":2,"onlyFiles":[0]}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"selectionRev":3`)
+
+	ctrl.err = errs.New(errs.CategoryConflict, "transfer.selection", "选集版本已过期", "")
+	rec = doCtrl(http.MethodPut, "/api/downloads/"+validID+"/selection", `{"selectionRev":1,"onlyFiles":[0]}`)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+
+	ctrl.err = errs.New(errs.CategoryFS, "transfer.files", "找不到这条下载", "")
+	rec = doCtrl(http.MethodGet, "/api/downloads/"+missingID+"/files", "")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }

@@ -313,4 +313,179 @@ describe('磁力下载页主列表（DownloadsPanel）', () => {
     expect(window.localStorage.getItem(SEEN_COMPLETED_AT_KEY)).toBe('5000')
     await unmount()
   })
+
+  it('renders v2 paused and blocked committing controls from capability flags', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          title: 'Paused Show',
+          state: 'downloading',
+          phase: 'paused',
+          canPause: false,
+          canResume: true,
+          canSelect: true,
+          selectionRev: 1,
+          size: 1000,
+          bytesDone: 500,
+        }),
+        task({
+          id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          title: 'Blocked Commit Show',
+          state: 'downloading',
+          phase: 'committing',
+          errorCode: 'ERR_TARGET_CONFLICT',
+          canPause: false,
+          canResume: true,
+          canSelect: false,
+          size: 1000,
+          bytesDone: 1000,
+        }),
+      ],
+    })
+    vi.mocked(fetchLibrary).mockResolvedValue({ folders: [], clusters: [], continueWatching: [], scannedAt: 0 } as LibraryData)
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    await act(async () => { await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain('已暂停')
+    expect(text).toContain('继续')
+    expect(text).toContain('选集')
+    expect(text).toContain('入库受阻')
+    expect(text).toContain('重试入库')
+    expect(text).not.toContain('100%')
+    await unmount()
+  })
+
+  it('displays labels for ERR_ENGINE_ERROR and ERR_SOURCE_CORRUPT', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Engine Error Show',
+          state: 'failed',
+          errorCode: 'ERR_ENGINE_ERROR',
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Source Corrupt Show',
+          state: 'failed',
+          errorCode: 'ERR_SOURCE_CORRUPT',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    expect(rows[0]?.querySelector('.task-error')?.textContent).toBe('下载引擎遇到异常，请重试或重新添加')
+    expect(rows[1]?.querySelector('.task-error')?.textContent).toBe('任务源数据已损坏，请删除后重新添加')
+    await unmount()
+  })
+
+  it('renders 校验中 pill only when phase is checking (not paused or committing)', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Checking Show',
+          state: 'downloading',
+          phase: 'checking',
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Paused Show',
+          state: 'downloading',
+          phase: 'paused',
+        }),
+        task({
+          id: '3'.repeat(40),
+          title: 'Committing Show',
+          state: 'downloading',
+          phase: 'committing',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    const checkingPill = rows[0]?.querySelector('.task-pill.task-pill--warn')
+    expect(checkingPill?.textContent).toBe('校验中')
+    expect(rows[1]?.textContent).not.toContain('校验中')
+    expect(rows[2]?.textContent).not.toContain('校验中')
+    await unmount()
+  })
+
+  it('renders 排队中 pill and waiting hint only when phase is queued', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Queued Show',
+          state: 'downloading',
+          phase: 'queued',
+          bytesDone: 0,
+          downRate: 0,
+          peers: 0,
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Downloading Show',
+          state: 'downloading',
+          phase: 'downloading',
+        }),
+        task({
+          id: '3'.repeat(40),
+          title: 'Paused Show',
+          state: 'downloading',
+          phase: 'paused',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    const queuedPill = rows[0]?.querySelector('.task-pill.task-pill--warn')
+    expect(queuedPill?.textContent).toBe('排队中')
+    const queuedMeta = rows[0]?.querySelector('.task-meta')?.textContent ?? ''
+    expect(queuedMeta).toContain('等待其他任务完成后自动开始')
+    expect(queuedMeta).not.toContain('0 B/s')
+    expect(queuedMeta).not.toContain('分享者 0')
+    expect(rows[0]?.querySelector('.task-pct')).toBeNull()
+    expect(rows[1]?.textContent).not.toContain('排队中')
+    expect(rows[2]?.textContent).not.toContain('排队中')
+    await unmount()
+  })
+
+  it('shows non-empty task.error when state is not failed and errorCode is empty, but hides it when done', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: '1'.repeat(40),
+          title: 'Downloading With Error',
+          state: 'downloading',
+          errorCode: '',
+          error: '引擎临时异常',
+        }),
+        task({
+          id: '2'.repeat(40),
+          title: 'Done With Stale Error',
+          state: 'done',
+          errorCode: '',
+          error: '不应显示的旧错误',
+        }),
+      ],
+    })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    expect(rows[0]?.querySelector('.task-error')?.textContent).toBe('引擎临时异常')
+    expect(rows[1]?.querySelector('.task-error')).toBeNull()
+    expect(rows[1]?.textContent).not.toContain('不应显示的旧错误')
+    await unmount()
+  })
 })

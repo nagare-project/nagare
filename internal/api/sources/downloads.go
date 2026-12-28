@@ -19,6 +19,15 @@ type DownloadsAPI interface {
 	Remove(id string) (bool, error)
 }
 
+// DownloadsControlAPI is an optional extension implemented by the v2 transfer manager.
+// Legacy downloaders and test fakes continue to satisfy DownloadsAPI alone.
+type DownloadsControlAPI interface {
+	DownloadFiles(ctx context.Context, id string) (selectionRev int, files []torrentstream.DownloadFileView, err error)
+	PauseJob(ctx context.Context, id string) (torrentstream.DownloadView, error)
+	ResumeJob(ctx context.Context, id string) (torrentstream.DownloadView, error)
+	UpdateSelection(ctx context.Context, id string, expectedRev int, onlyFiles []int) (torrentstream.DownloadView, error)
+}
+
 // DownloadDir 是实际生效的下载目录：设置里填了就用它，否则用默认目录。
 func DownloadDir(c store.TorrentConfig, fallback string) string {
 	if dir := strings.TrimSpace(c.DownloadDir); dir != "" {
@@ -89,4 +98,122 @@ func (h *Handler) downloadsRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpserver.WriteJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (h *Handler) downloadsControl(w http.ResponseWriter) (DownloadsControlAPI, bool) {
+	if h.downloadsUnavailable(w) {
+		return nil, false
+	}
+	ctrl, ok := h.deps.Downloads.(DownloadsControlAPI)
+	if !ok {
+		httpserver.WriteError(w, http.StatusConflict, "当前下载引擎不支持此操作")
+		return nil, false
+	}
+	return ctrl, true
+}
+
+const maxSelectionFiles = 10000
+
+func isValidInfoHashHex(id string) bool {
+	n := len(id)
+	if n != 40 && n != 64 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Handler) downloadsControlID(w http.ResponseWriter, r *http.Request) (DownloadsControlAPI, string, bool) {
+	ctrl, ok := h.downloadsControl(w)
+	if !ok {
+		return nil, "", false
+	}
+	id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+	if !isValidInfoHashHex(id) {
+		httpserver.WriteError(w, http.StatusBadRequest, "下载任务 ID 格式无效")
+		return nil, "", false
+	}
+	return ctrl, id, true
+}
+
+func (h *Handler) downloadsFiles(w http.ResponseWriter, r *http.Request) {
+	ctrl, id, ok := h.downloadsControlID(w, r)
+	if !ok {
+		return
+	}
+	rev, files, err := ctrl.DownloadFiles(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if files == nil {
+		files = []torrentstream.DownloadFileView{}
+	}
+	httpserver.WriteJSON(w, http.StatusOK, map[string]any{
+		"selectionRev": rev,
+		"files":        files,
+	})
+}
+
+func (h *Handler) downloadsPause(w http.ResponseWriter, r *http.Request) {
+	ctrl, id, ok := h.downloadsControlID(w, r)
+	if !ok {
+		return
+	}
+	view, err := ctrl.PauseJob(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"download": view})
+}
+
+func (h *Handler) downloadsResume(w http.ResponseWriter, r *http.Request) {
+	ctrl, id, ok := h.downloadsControlID(w, r)
+	if !ok {
+		return
+	}
+	view, err := ctrl.ResumeJob(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"download": view})
+}
+
+func (h *Handler) downloadsSelection(w http.ResponseWriter, r *http.Request) {
+	ctrl, id, ok := h.downloadsControlID(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		SelectionRev *int  `json:"selectionRev"`
+		OnlyFiles    []int `json:"onlyFiles"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.SelectionRev == nil || *req.SelectionRev < 0 {
+		httpserver.WriteError(w, http.StatusBadRequest, "缺少有效的 selectionRev")
+		return
+	}
+	if len(req.OnlyFiles) == 0 {
+		httpserver.WriteError(w, http.StatusBadRequest, "至少需要选择一个有效视频文件")
+		return
+	}
+	if len(req.OnlyFiles) > maxSelectionFiles {
+		httpserver.WriteError(w, http.StatusBadRequest, "选中的文件数量超出上限")
+		return
+	}
+	view, err := ctrl.UpdateSelection(r.Context(), id, *req.SelectionRev, req.OnlyFiles)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"download": view})
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -38,6 +39,7 @@ import (
 	"github.com/nagare-project/nagare/internal/sourceplugin"
 	"github.com/nagare-project/nagare/internal/store"
 	"github.com/nagare-project/nagare/internal/torrentstream"
+	"github.com/nagare-project/nagare/internal/torrentstream/rqbit"
 	"github.com/nagare-project/nagare/internal/tray"
 	"github.com/nagare-project/nagare/internal/update"
 )
@@ -69,6 +71,11 @@ type flags struct {
 const cliUpdateTimeout = 15 * time.Minute
 
 // services 是主进程持有的全部业务对象。
+type downloadService interface {
+	sources.DownloadsAPI
+	Close() error
+}
+
 type services struct {
 	lists *animego.Client
 	store *store.Store
@@ -91,9 +98,10 @@ type services struct {
 	// torrent 为 nil 表示磁力引擎启动失败：其余功能照常，磁力端点整体返回 503，
 	// 设置页据此显示降级原因（决议 CQ3：降级必须可见）。
 	torrent         torrentstream.Runtime
+	sharedV2Host    io.Closer
 	torrentCacheDir string
 	// downloads 是「下载」按钮：完整下到下载目录、下完进媒体库，与边下边播互不相干。
-	downloads          *torrentstream.Downloader
+	downloads          downloadService
 	defaultDownloadDir string
 	// streamBase 是流地址前缀的延迟绑定，见 streamBaseHolder。
 	streamBase *streamBaseHolder
@@ -334,12 +342,19 @@ func buildServices(configDir string, window bool) (*services, error) {
 	cacheDir := filepath.Join(configDir, "cache", "torrent")
 	dhtCacheDir := filepath.Join(configDir, "cache", "torrent-dht")
 	exeDir, _ := nagareExecutableDir()
-	var engine torrentstream.Runtime
+	var (
+		engine       torrentstream.Runtime
+		sharedV2Host io.Closer
+	)
 	if torrentDisabledForTest() {
 		log.Print("（测试构建）不起磁力引擎：NAGARE_TEST_NO_TORRENT=1")
-	} else if engine, err = newTorrentEngine(st, cacheDir, dhtCacheDir, runtimeDir, exeDir, streamBase); err != nil {
-		log.Printf("磁力播放不可用（不影响本地文件播放）：%v", err)
+	} else if eng, host, engErr := newTorrentEngineWithHost(st, cacheDir, dhtCacheDir, runtimeDir, configDir, exeDir, streamBase); engErr != nil {
+		log.Printf("磁力播放不可用（不影响本地文件播放）：%v", engErr)
 	} else {
+		engine = eng
+		if host != nil {
+			sharedV2Host = host
+		}
 		bi := engine.BackendInfo()
 		if bi.FallbackReason != "" {
 			log.Printf("磁力引擎：%s（从 rqbit 回落：%s）", bi.Engine, bi.FallbackReason)
@@ -426,25 +441,56 @@ func buildServices(configDir string, window bool) (*services, error) {
 	// 测试构建的 NAGARE_TEST_NO_TORRENT 同样不建它：手动检查里点「下载」也不能在用户的电脑上开 BT 监听、要 UPnP
 	// （下载端点照常答 503「磁力下载未启用」，日志写明原因）。
 	defaultDownloadDir := sources.DefaultDownloadDir(configDir)
-	var downloads *torrentstream.Downloader
+	var downloads downloadService
 	if torrentDisabledForTest() {
 		log.Print("（测试构建）不起磁力下载：NAGARE_TEST_NO_TORRENT=1")
 	} else {
-		downloads = torrentstream.NewDownloader(torrentstream.DownloaderOptions{
-			Store: st,
-			Root:  func() string { return sources.DownloadDir(st.TorrentConfig(), defaultDownloadDir) },
-			Trackers: func() []string {
+		rootFn := func() string { return sources.DownloadDir(st.TorrentConfig(), defaultDownloadDir) }
+		baseTrackersFn := func() []string {
+			c := st.TorrentConfig()
+			return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
+		}
+		v2Host, _ := sharedV2Host.(*rqbit.V2RuntimeHost)
+		isDual := rqbit.CurrentBTMode() == rqbit.BTModeDual && v2Host != nil
+		v2TrackersFn := baseTrackersFn
+		var closeV2Trackers func()
+		if isDual {
+			tsCtx, tsCancel := context.WithCancel(context.Background())
+			v2TrackerSync := torrentstream.NewTrackerSyncer(tsCtx, filepath.Join(configDir, "cache", "torrent-trackers"))
+			if !st.TorrentConfig().DisableAutoUpdateTrackers {
+				v2TrackerSync.EnsureFresh()
+			}
+			closeV2Trackers = func() {
+				tsCancel()
+				v2TrackerSync.Wait()
+			}
+			v2TrackersFn = func() []string {
 				c := st.TorrentConfig()
-				return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
-			},
+				base := torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
+				if c.DisableAutoUpdateTrackers || v2TrackerSync == nil {
+					return base
+				}
+				v2TrackerSync.EnsureFresh()
+				synced := v2TrackerSync.Trackers()
+				merged := make([]string, 0, len(base)+len(synced))
+				merged = append(merged, base...)
+				merged = append(merged, synced...)
+				kept, _ := torrentstream.NormalizeTrackers(merged)
+				return kept
+			}
+		}
+		legacyDownloads := torrentstream.NewDownloader(torrentstream.DownloaderOptions{
+			Store:              st,
+			Root:               rootFn,
+			Trackers:           v2TrackersFn,
 			PortForwarding:     func() bool { return st.TorrentConfig().PortForwarding },
 			OnComplete:         lib.IncludeDownloads,
 			Version:            version,
 			PeerFilterRuleURL:  st.TorrentConfig().PeerFilterRuleURL,
 			CacheDir:           filepath.Join(configDir, "cache"),
-			AutoUpdateTrackers: func() bool { return !st.TorrentConfig().DisableAutoUpdateTrackers },
+			AutoUpdateTrackers: func() bool { return !isDual && !st.TorrentConfig().DisableAutoUpdateTrackers },
 		})
-		downloads.Resume()
+		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait, v2TrackersFn, closeV2Trackers)
 	}
 
 	// 磁力源规则：零内置，规则目录空就是空；来源由用户在设置里指定（A3 / 红线 1）。
@@ -477,7 +523,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 
 	return &services{
 		store: st, mpv: mpvRT, uiPreparer: uiPreparer, auth: client, lists: client, player: mgr, lib: lib, identify: identify, sources: ruleSources, sourcePlugin: pluginService,
-		torrent: engine, torrentCacheDir: cacheDir, streamBase: streamBase,
+		torrent: engine, sharedV2Host: sharedV2Host, torrentCacheDir: cacheDir, streamBase: streamBase,
 		downloads: downloads, defaultDownloadDir: defaultDownloadDir,
 		selfUpdate: su, episodeSpaces: spaces, embeddedMPV: inProcess, window: window,
 	}, nil
@@ -511,17 +557,26 @@ func nagareExecutableDir() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
-// closeTorrentAfterTeardown 在主收尾完成后关闭磁力引擎（覆盖 rqbit 边车清理与缓存回收）。
-func closeTorrentAfterTeardown(teardownDone <-chan struct{}, engine torrentstream.Runtime) <-chan struct{} {
-	if engine == nil {
+// closeTorrentAfterTeardown 在主收尾完成后关闭磁力引擎，最后关闭共享的 v2 宿主。
+func closeTorrentAfterTeardown(teardownDone <-chan struct{}, engine torrentstream.Runtime, sharedClosers ...io.Closer) <-chan struct{} {
+	if engine == nil && len(sharedClosers) == 0 {
 		return teardownDone
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		<-teardownDone
-		if err := engine.Close(); err != nil {
-			log.Printf("关闭磁力引擎：%v", err)
+		if engine != nil {
+			if err := engine.Close(); err != nil {
+				log.Printf("关闭磁力引擎：%v", err)
+			}
+		}
+		for _, c := range sharedClosers {
+			if c != nil {
+				if err := c.Close(); err != nil {
+					log.Printf("关闭共享磁力宿主：%v", err)
+				}
+			}
 		}
 	}()
 	return done
@@ -611,7 +666,7 @@ func run(cfg *config.Config, configDir string, svc *services, webFS fs.FS, f fla
 	// 收尾完成 = 播放、磁力等停好之后，封面缓存的索引也刷完（最多等 artCacheFlushWait）。
 	// macOS ⌘Q 走 NSTerminateLater 时 tray.Run 不返回，进程在 Done 关闭后由系统结束，所以要并进同一个信号
 	teardownDone := teardownOnCancel(ctx, srv, artSrv, svc.player, nil, svc.downloads, svc.sourcePlugin)
-	stopped := afterArtCache(closeTorrentAfterTeardown(teardownDone, svc.torrent), artStopped)
+	stopped := afterArtCache(closeTorrentAfterTeardown(teardownDone, svc.torrent, svc.sharedV2Host), artStopped)
 
 	configPath, _ := config.Path()
 	log.Printf("nagare %s 已启动：http://127.0.0.1:%d/（token 见 %s）", version, port, configPath)

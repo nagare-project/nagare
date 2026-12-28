@@ -425,7 +425,7 @@ export interface ApplyUpdateData {
  */
 function requestJson<T>(
   path: string,
-  method: 'POST' | 'DELETE',
+  method: 'POST' | 'PUT' | 'DELETE',
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -1233,6 +1233,18 @@ export function updateTorrentConfig(patch: TorrentConfigPatch): Promise<TorrentC
 /** metadata 找分享者 / 等种子信息 · downloading 下载中 · done 下完并挪进下载目录 · failed 不会自己恢复 */
 export type DownloadState = 'metadata' | 'downloading' | 'done' | 'failed'
 
+export type DownloadPhase =
+  | 'metadata'
+  | 'queued'
+  | 'checking'
+  | 'downloading'
+  | 'paused'
+  | 'verified'
+  | 'committing'
+  | 'done'
+  | 'failed'
+  | 'removing'
+
 /** GET /api/downloads 里的一条任务：持久化的记录加上正在下的实时进度 */
 export interface DownloadTask {
   /** infohash（小写十六进制），同一个种子只有一条 */
@@ -1259,6 +1271,27 @@ export interface DownloadTask {
   peers: number
   seeders: number
   downRate: number
+  /** v2 下载器扩展字段（旧任务缺席） */
+  phase?: DownloadPhase
+  errorCode?: string
+  pendingAction?: string
+  canPause?: boolean
+  canResume?: boolean
+  canSelect?: boolean
+  selectionRev?: number
+  exported?: boolean
+}
+
+export interface DownloadFileItem {
+  fileIdx: number
+  name: string
+  length: number
+  selected: boolean
+}
+
+export interface DownloadFilesData {
+  selectionRev: number
+  files: DownloadFileItem[]
 }
 
 export interface DownloadsData {
@@ -1279,6 +1312,33 @@ export function addDownload(locator: { magnet: string } | { torrentUrl: string }
 /** 删掉一条下载：没下完的停下并删掉暂存数据；下完的只删记录，文件留在媒体库里 */
 export function removeDownload(id: string): Promise<void> {
   return requestJson<Record<string, never>>(`/api/downloads/${encodeURIComponent(id)}`, 'DELETE').then(() => undefined)
+}
+
+function downloadIdSegment(id: string): string {
+  const clean = id.trim()
+  if (!clean || clean === '.' || clean === '..') {
+    throw new Error('无效的下载任务 ID')
+  }
+  return encodeURIComponent(clean)
+}
+
+export function fetchDownloadFiles(id: string): Promise<DownloadFilesData> {
+  return apiFetch<DownloadFilesData>(`/api/downloads/${downloadIdSegment(id)}/files`)
+}
+
+export function pauseDownload(id: string): Promise<DownloadTask> {
+  return requestJson<{ download: DownloadTask }>(`/api/downloads/${downloadIdSegment(id)}/pause`, 'POST').then(data => data.download)
+}
+
+export function resumeDownload(id: string): Promise<DownloadTask> {
+  return requestJson<{ download: DownloadTask }>(`/api/downloads/${downloadIdSegment(id)}/resume`, 'POST').then(data => data.download)
+}
+
+export function updateDownloadSelection(id: string, selectionRev: number, onlyFiles: number[]): Promise<DownloadTask> {
+  return requestJson<{ download: DownloadTask }>(`/api/downloads/${downloadIdSegment(id)}/selection`, 'PUT', {
+    selectionRev,
+    onlyFiles,
+  }).then(data => data.download)
 }
 
 // ---------- 目录 · 收藏 · 放送（M6） ----------

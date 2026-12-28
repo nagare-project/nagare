@@ -56,6 +56,13 @@ func TestReleaseAppZip(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotZero(t, st.Mode().Perm()&0o111, "Contents/MacOS/%s 解出来没有可执行位", exe)
 	}
+	// If bundled alongside legacy rqbit, nagare-rqbit must be a regular executable file.
+	if st, err := os.Lstat(filepath.Join(contents, "MacOS", "nagare-rqbit")); err == nil {
+		assert.True(t, st.Mode().IsRegular(), "Contents/MacOS/nagare-rqbit 不是普通文件")
+		assert.NotZero(t, st.Mode().Perm()&0o111, "Contents/MacOS/nagare-rqbit 解出来没有可执行位")
+	} else if !os.IsNotExist(err) {
+		require.NoError(t, err)
+	}
 
 	// 在这台机器的架构上真的起一次：dyld 加载不了哪个库，进程当场就退出、stderr 里写着是哪一个
 	mpvOut, err := bundled(t, filepath.Join(contents, "MacOS", "mpv"), "--no-config", "--version").CombinedOutput()
