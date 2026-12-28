@@ -1,10 +1,13 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -732,4 +737,301 @@ func TestManagerRequeueIfMissingSkipsRegisteredOrInFlightStart(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, PhaseDownloading, cur.Phase)
+}
+
+type captureAddEngine struct {
+	mu           sync.Mutex
+	infohash     string
+	files        []EngineFile
+	listIsMagnet []bool
+	listBodies   [][]byte
+	addIsMagnet  []bool
+	addBodies    [][]byte
+}
+
+func (e *captureAddEngine) ListOnly(_ context.Context, body []byte, isMagnet bool) (*EngineAddResult, error) {
+	e.mu.Lock()
+	e.listIsMagnet = append(e.listIsMagnet, isMagnet)
+	e.listBodies = append(e.listBodies, append([]byte(nil), body...))
+	e.mu.Unlock()
+	return &EngineAddResult{InfoHash: e.infohash, Name: "BinaryTorrent", Files: e.files}, nil
+}
+
+func (e *captureAddEngine) Add(_ context.Context, body []byte, isMagnet bool, _ []int, paused bool, _ string) (*EngineAddResult, error) {
+	e.mu.Lock()
+	e.addIsMagnet = append(e.addIsMagnet, isMagnet)
+	e.addBodies = append(e.addBodies, append([]byte(nil), body...))
+	id := len(e.addBodies)
+	e.mu.Unlock()
+	return &EngineAddResult{EngineID: id, InfoHash: e.infohash, Name: "BinaryTorrent", Files: e.files, Paused: paused}, nil
+}
+
+func (e *captureAddEngine) Pause(context.Context, int, string, uint64) error { return nil }
+func (e *captureAddEngine) Start(context.Context, int, string, uint64) error { return nil }
+func (e *captureAddEngine) UpdateOnlyFiles(context.Context, int, []int, string, uint64) error {
+	return nil
+}
+func (e *captureAddEngine) Forget(context.Context, int, string, uint64) error { return nil }
+func (e *captureAddEngine) Exists(context.Context, string) (int, bool, error) { return 0, false, nil }
+func (e *captureAddEngine) Stats(context.Context, int) (LiveProgress, bool, error) {
+	return LiveProgress{}, false, nil
+}
+
+func TestManagerAddTorrentURLPersistsBase64AndRestoresExactBytes(t *testing.T) {
+	info := metainfo.Info{
+		Name:        "BinaryPack",
+		PieceLength: 16384,
+		Length:      2048,
+		Pieces:      []byte{0x00, 0xff, 0xfe, 0x80, 0x00, 0xc0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e},
+	}
+	infoBytes, err := bencode.Marshal(info)
+	require.NoError(t, err)
+	mi := metainfo.MetaInfo{
+		Announce:  "http://tracker.example.test/announce",
+		InfoBytes: infoBytes,
+	}
+	var buf bytes.Buffer
+	require.NoError(t, mi.Write(&buf))
+	rawTorrent := buf.Bytes()
+	wantHash := strings.ToLower(mi.HashInfoBytes().HexString())
+
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	eng := &captureAddEngine{
+		infohash: wantHash,
+		files:    []EngineFile{{Index: 0, Path: "ep1.mkv", Length: 2048}},
+	}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+		FetchTorrent: func(_ context.Context, rawURL string) (string, []byte, string, error) {
+			assert.Equal(t, "https://example.com/test.torrent", rawURL)
+			return wantHash, rawTorrent, "BinaryPack", nil
+		},
+	})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	view, err := mgr.Add(ctx, torrentstream.DownloadRequest{
+		TorrentURL: "https://example.com/test.torrent",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, wantHash, view.ID)
+	assert.Equal(t, "BinaryPack", view.Title)
+
+	eng.mu.Lock()
+	require.Len(t, eng.listIsMagnet, 1)
+	assert.False(t, eng.listIsMagnet[0])
+	assert.Equal(t, rawTorrent, eng.listBodies[0])
+	require.Len(t, eng.addIsMagnet, 1)
+	assert.False(t, eng.addIsMagnet[0])
+	assert.Equal(t, rawTorrent, eng.addBodies[0])
+	eng.mu.Unlock()
+
+	stored, ok, err := st.GetJobByInfoHash(ctx, wantHash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "torrent_b64", stored.SourceKind)
+	assert.Equal(t, base64.StdEncoding.EncodeToString(rawTorrent), stored.SourceRef)
+	require.True(t, mgr.hasValidSourceRef(stored))
+
+	_, err = mgr.PauseJob(ctx, wantHash)
+	require.NoError(t, err)
+	require.NoError(t, mgr.Close())
+
+	// Simulate process restart by reopening SQLite from disk with an empty engine.
+	stAfter, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = stAfter.Close() }()
+	engAfter := &captureAddEngine{
+		infohash: wantHash,
+		files:    []EngineFile{{Index: 0, Path: "ep1.mkv", Length: 2048}},
+	}
+	mgrAfter, err := NewManager(ManagerOptions{
+		Store:           stAfter,
+		Engine:          engAfter,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgrAfter.Close() }()
+
+	_, err = mgrAfter.ResumeJob(ctx, wantHash)
+	require.NoError(t, err)
+
+	engAfter.mu.Lock()
+	require.Len(t, engAfter.addIsMagnet, 1)
+	assert.False(t, engAfter.addIsMagnet[0])
+	assert.Equal(t, rawTorrent, engAfter.addBodies[0])
+	engAfter.mu.Unlock()
+}
+
+func TestManagerAddMagnetTrackersAndSourceValidation(t *testing.T) {
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	eng := &captureAddEngine{
+		infohash: hash,
+		files:    []EngineFile{{Index: 0, Path: "ep.mkv", Length: 100}},
+	}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+		Trackers: func() []string {
+			return []string{"udp://extra.example.test:1337/announce", "udp://dup.example.test:6969/announce"}
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{})
+	require.Error(t, err)
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{
+		Magnet:     "magnet:?xt=urn:btih:" + hash,
+		TorrentURL: "https://example.com/a.torrent",
+	})
+	require.Error(t, err)
+
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{
+		Magnet: "magnet:?xt=urn:btih:" + hash + "&tr=udp%3A%2F%2Fdup.example.test%3A6969%2Fannounce",
+	})
+	require.NoError(t, err)
+
+	eng.mu.Lock()
+	require.Len(t, eng.addIsMagnet, 1)
+	assert.True(t, eng.addIsMagnet[0])
+	addedMagnet := string(eng.addBodies[0])
+	eng.mu.Unlock()
+
+	u, err := url.Parse(addedMagnet)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"udp://dup.example.test:6969/announce",
+		"udp://extra.example.test:1337/announce",
+	}, u.Query()["tr"])
+
+	// decodeJobSource edge cases.
+	_, _, err = decodeJobSource(Job{SourceKind: "torrent_b64", SourceRef: "!!!not-base64!!!"})
+	require.ErrorIs(t, err, errCorruptJobSource)
+	_, _, err = decodeJobSource(Job{SourceKind: "torrent_b64", SourceRef: ""})
+	require.ErrorIs(t, err, errCorruptJobSource)
+	oversized := strings.Repeat("A", (maxPersistedTorrentBytes/3+10)*4)
+	_, _, err = decodeJobSource(Job{SourceKind: "torrent_b64", SourceRef: oversized})
+	require.ErrorIs(t, err, errCorruptJobSource)
+	b, isMag, err := decodeJobSource(Job{SourceKind: "torrent", SourceRef: "legacy-raw"})
+	require.NoError(t, err)
+	assert.False(t, isMag)
+	assert.Equal(t, []byte("legacy-raw"), b)
+	_, _, err = decodeJobSource(Job{SourceKind: "unknown", SourceRef: "abc"})
+	require.ErrorIs(t, err, errCorruptJobSource)
+}
+
+type preloadedFakeLegacy struct {
+	fakeLegacy
+	withMetaCalls int
+	gotHash       string
+	gotBytes      []byte
+}
+
+func (f *preloadedFakeLegacy) AddWithMeta(_ context.Context, req torrentstream.DownloadRequest, infoHash string, rawTorrent []byte) (torrentstream.DownloadView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.withMetaCalls++
+	f.gotHash = infoHash
+	f.gotBytes = append([]byte(nil), rawTorrent...)
+	var v torrentstream.DownloadView
+	v.ID = infoHash
+	v.Title = req.Title
+	v.State = "downloading"
+	f.items = append(f.items, v)
+	return v, nil
+}
+
+func TestManagerAddTorrentURLClosedStoreErrCorruptAndPreloadedRollback(t *testing.T) {
+	const hash = "1122334455667788990011223344556677889900"
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	var fetchCalls atomic.Int32
+	mgrErr, err := NewManager(ManagerOptions{
+		StoreErr: assert.AnError,
+		FetchTorrent: func(_ context.Context, _ string) (string, []byte, string, error) {
+			fetchCalls.Add(1)
+			return hash, []byte("x"), "x", nil
+		},
+	})
+	require.NoError(t, err)
+	_, err = mgrErr.Add(context.Background(), torrentstream.DownloadRequest{TorrentURL: "https://example.com/a.torrent"})
+	require.Error(t, err)
+	assert.Zero(t, fetchCalls.Load())
+	require.NoError(t, mgrErr.Close())
+
+	// Corrupt persisted torrent_b64 must transition to PhaseFailed (not spin in queued).
+	ctx := context.Background()
+	_, err = st.CreateJob(ctx, Job{
+		ID:              "corrupt-job-01",
+		InfoHash:        hash,
+		Generation:      1,
+		Wanted:          WantedPause,
+		Phase:           PhasePaused,
+		SourceKind:      "torrent_b64",
+		SourceRef:       "!!!bad!!!",
+		Title:           "Corrupt",
+		Root:            filepath.Join(tmp, "downloads"),
+		Staging:         filepath.Join(tmp, "jobs", "corrupt-job-01", "payload"),
+		DestinationKind: DestLocal,
+	}, nil)
+	require.NoError(t, err)
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          &captureAddEngine{infohash: hash},
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+	_, err = mgr.ResumeJob(ctx, hash)
+	require.Error(t, err)
+	gotCorrupt, ok, err := st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, PhaseFailed, gotCorrupt.Phase)
+	assert.Equal(t, errCodeSourceCorrupt, gotCorrupt.ErrorCode)
+	assert.Equal(t, WantedPause, gotCorrupt.Wanted)
+
+	// Read-only rollback mode delegates via AddWithMeta without double-fetching.
+	legacy := &preloadedFakeLegacy{}
+	roBytes := []byte("preloaded-bytes")
+	const roHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	mgrRO, err := NewManager(ManagerOptions{
+		Legacy:          legacy,
+		EnableNewV2Adds: false,
+		FetchTorrent: func(_ context.Context, _ string) (string, []byte, string, error) {
+			return roHash, roBytes, "Rollback", nil
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgrRO.Close() }()
+	v, err := mgrRO.Add(ctx, torrentstream.DownloadRequest{TorrentURL: "https://example.com/rb.torrent"})
+	require.NoError(t, err)
+	assert.Equal(t, roHash, v.ID)
+	assert.Equal(t, 1, legacy.withMetaCalls)
+	assert.Equal(t, roBytes, legacy.gotBytes)
 }

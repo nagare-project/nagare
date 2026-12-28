@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -64,6 +65,8 @@ type ManagerOptions struct {
 	StagingBaseDir          string
 	AllowReadOnlyV2         bool
 	ResolveInfoHash         func(req torrentstream.DownloadRequest) (infohash string, body []byte, isMagnet bool, title string, err error)
+	FetchTorrent            func(ctx context.Context, rawURL string) (infoHash string, rawBytes []byte, name string, err error)
+	Trackers                func() []string
 	OnCompleteRemove        func(job Job)
 	OnClose                 func()
 	RateLimitArbiter        *RateLimitArbiter
@@ -99,9 +102,6 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = time.Second
 	}
-	if opts.ResolveInfoHash == nil {
-		opts.ResolveInfoHash = defaultResolveInfoHash
-	}
 	arbiter := opts.RateLimitArbiter
 	if arbiter == nil {
 		arbiter = NewRateLimitArbiter(nil)
@@ -121,22 +121,81 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	return m, nil
 }
 
-func defaultResolveInfoHash(req torrentstream.DownloadRequest) (string, []byte, bool, string, error) {
+const (
+	maxPersistedTorrentBytes = 4 << 20
+	maxPersistedMagnetBytes  = 64 << 10
+	errCodeSourceCorrupt     = "ERR_SOURCE_CORRUPT"
+)
+
+var errCorruptJobSource = errors.New("corrupt persisted job source")
+
+type preloadedLegacyAdder interface {
+	AddWithMeta(ctx context.Context, req torrentstream.DownloadRequest, infoHash string, rawTorrent []byte) (torrentstream.DownloadView, error)
+}
+
+func isHexInfoHash(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) resolveRequest(ctx context.Context, req torrentstream.DownloadRequest) (string, []byte, bool, string, error) {
+	if m.opts.ResolveInfoHash != nil {
+		return m.opts.ResolveInfoHash(req)
+	}
 	magnet := strings.TrimSpace(req.Magnet)
+	torrentURL := strings.TrimSpace(req.TorrentURL)
+	if (magnet == "") == (torrentURL == "") {
+		return "", nil, false, "", errs.New(errs.CategoryInput, "transfer.add",
+			"需要提供一条磁力链接或种子文件地址", "换一条资源后重试")
+	}
+	var extraTrackers []string
+	if m.opts.Trackers != nil {
+		extraTrackers = m.opts.Trackers()
+	}
+	title := strings.TrimSpace(req.Title)
 	if magnet != "" {
 		sanitized, ih, dn, _, err := torrentstream.SanitizeMagnetURI(magnet)
 		if err != nil {
 			return "", nil, false, "", errs.Wrap(errs.CategoryInput, "transfer.add",
 				"磁力链接无法解析", "复制完整的 magnet: 链接后重试", err)
 		}
-		title := strings.TrimSpace(req.Title)
 		if title == "" {
 			title = dn
 		}
+		sanitized = torrentstream.AppendTrackersToMagnet(sanitized, extraTrackers)
 		return strings.ToLower(ih), []byte(sanitized), true, title, nil
 	}
-	return "", nil, false, strings.TrimSpace(req.Title), errs.New(errs.CategoryInput, "transfer.add",
-		"当前适配器需要磁力链接或已解析的种子元数据", "请提供有效磁力链接后重试")
+	var (
+		ih       string
+		rawBytes []byte
+		name     string
+		err      error
+	)
+	if m.opts.FetchTorrent != nil {
+		ih, rawBytes, name, err = m.opts.FetchTorrent(ctx, torrentURL)
+	} else {
+		ih, rawBytes, name, err = torrentstream.FetchPublicTorrentBytes(ctx, torrentURL, extraTrackers)
+	}
+	if err != nil {
+		return "", nil, false, "", err
+	}
+	ih = strings.ToLower(strings.TrimSpace(ih))
+	if !isHexInfoHash(ih) || len(rawBytes) == 0 || len(rawBytes) > maxPersistedTorrentBytes {
+		return "", nil, false, "", errs.New(errs.CategoryInput, "transfer.add",
+			"种子文件内容无效", "换一条资源后重试")
+	}
+	if title == "" {
+		title = strings.TrimSpace(name)
+	}
+	return ih, rawBytes, false, title, nil
 }
 
 func (m *Manager) lockHash(infohash string) func() {
@@ -408,7 +467,14 @@ func (m *Manager) activeSlotCountLocked(v2 []Job, legacy []torrentstream.Downloa
 // Add routes a download request under per-infohash serialization so concurrent
 // submissions of the same hash create only one record and one writer.
 func (m *Manager) Add(ctx context.Context, req torrentstream.DownloadRequest) (torrentstream.DownloadView, error) {
-	ih, body, isMagnet, title, err := m.opts.ResolveInfoHash(req)
+	if m.isClosed() {
+		return torrentstream.DownloadView{}, errs.New(errs.CategoryInternal, "transfer.add", "下载器已关闭", "")
+	}
+	if m.opts.StoreErr != nil {
+		return torrentstream.DownloadView{}, errs.Wrap(errs.CategoryStorage, "transfer.add",
+			"下载任务数据库不可用，已暂停新增下载", "保留数据目录并重启或检查磁盘空间后重试", m.opts.StoreErr)
+	}
+	ih, body, isMagnet, title, err := m.resolveRequest(ctx, req)
 	if err != nil {
 		return torrentstream.DownloadView{}, err
 	}
@@ -459,7 +525,19 @@ func (m *Manager) Add(ctx context.Context, req torrentstream.DownloadRequest) (t
 			return torrentstream.DownloadView{}, errs.New(errs.CategoryInternal, "transfer.add",
 				"磁力下载引擎未启用", "")
 		}
-		v, err := m.opts.Legacy.Add(ctx, req)
+		var (
+			v   torrentstream.DownloadView
+			err error
+		)
+		if !isMagnet && len(body) > 0 {
+			if adder, ok := m.opts.Legacy.(preloadedLegacyAdder); ok {
+				v, err = adder.AddWithMeta(ctx, req, ih, body)
+			} else {
+				v, err = m.opts.Legacy.Add(ctx, req)
+			}
+		} else {
+			v, err = m.opts.Legacy.Add(ctx, req)
+		}
 		if err == nil {
 			_ = m.reloadOwnership(ctx)
 		}
@@ -570,9 +648,11 @@ func (m *Manager) Add(ctx context.Context, req torrentstream.DownloadRequest) (t
 		m.mu.Unlock()
 	}
 
-	sourceKind := "torrent"
+	sourceKind := "torrent_b64"
+	sourceRef := base64.StdEncoding.EncodeToString(body)
 	if isMagnet {
 		sourceKind = "magnet"
+		sourceRef = string(body)
 	}
 	job, err := m.opts.Store.CreateJob(ctx, Job{
 		ID:              jobID,
@@ -581,7 +661,7 @@ func (m *Manager) Add(ctx context.Context, req torrentstream.DownloadRequest) (t
 		Wanted:          wanted,
 		Phase:           phase,
 		SourceKind:      sourceKind,
-		SourceRef:       string(body),
+		SourceRef:       sourceRef,
 		Title:           title,
 		Root:            cleanRoot,
 		Staging:         stagingDir,
@@ -911,6 +991,11 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 	if err != nil {
 		return torrentstream.DownloadView{}, err
 	}
+	if !has && !m.hasValidSourceRef(j) {
+		_, _ = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedPause, PhaseFailed, errCodeSourceCorrupt, true)
+		return torrentstream.DownloadView{}, errs.New(errs.CategoryInput, "transfer.resume",
+			"任务源数据已损坏，无法恢复", "请删除该任务后重新添加")
+	}
 	reservedSlot := false
 	if m.opts.Engine != nil {
 		allV2, _ := m.opts.Store.ListJobs(ctx)
@@ -920,7 +1005,7 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 		}
 		m.mu.Lock()
 		canStart := !m.closed && !m.suspended && m.activeSlotCountLocked(allV2, legacy)+m.inFlightAddCnt < m.opts.MaxConcurrent
-		if canStart && (has || m.hasValidSourceRef(j)) {
+		if canStart {
 			m.inFlightAddCnt++
 			reservedSlot = true
 			nextPhase = PhaseDownloading
@@ -947,7 +1032,11 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 		}
 		if startErr != nil {
 			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
+			if errors.Is(startErr, errCorruptJobSource) {
+				_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedPause, PhaseFailed, errCodeSourceCorrupt, true)
+			} else {
+				_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
+			}
 			cancel()
 			return torrentstream.DownloadView{}, startErr
 		}
@@ -960,30 +1049,55 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 	return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
 }
 
-func (m *Manager) hasValidSourceRef(j Job) bool {
-	if j.SourceKind == "magnet" {
-		return strings.TrimSpace(j.SourceRef) != ""
+func decodeJobSource(j Job) (body []byte, isMagnet bool, err error) {
+	switch j.SourceKind {
+	case "magnet":
+		src := strings.TrimSpace(j.SourceRef)
+		if src == "" || len(src) > maxPersistedMagnetBytes {
+			return nil, false, fmt.Errorf("%w: invalid magnet source reference", errCorruptJobSource)
+		}
+		return []byte(src), true, nil
+	case "torrent_b64":
+		ref := strings.TrimSpace(j.SourceRef)
+		if ref == "" {
+			return nil, false, fmt.Errorf("%w: missing base64 torrent source reference", errCorruptJobSource)
+		}
+		if base64.StdEncoding.DecodedLen(len(ref)) > maxPersistedTorrentBytes+2 {
+			return nil, false, fmt.Errorf("%w: base64 torrent source exceeds limit", errCorruptJobSource)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(ref)
+		if err != nil || len(decoded) == 0 || len(decoded) > maxPersistedTorrentBytes {
+			return nil, false, fmt.Errorf("%w: invalid base64 torrent source reference", errCorruptJobSource)
+		}
+		return decoded, false, nil
+	case "torrent":
+		if len(j.SourceRef) == 0 || len(j.SourceRef) > maxPersistedTorrentBytes {
+			return nil, false, fmt.Errorf("%w: invalid torrent source reference", errCorruptJobSource)
+		}
+		return []byte(j.SourceRef), false, nil
+	default:
+		return nil, false, fmt.Errorf("%w: unsupported source kind %q", errCorruptJobSource, j.SourceKind)
 	}
-	return len(j.SourceRef) > 0
+}
+
+func (m *Manager) hasValidSourceRef(j Job) bool {
+	_, _, err := decodeJobSource(j)
+	return err == nil
 }
 
 func (m *Manager) registerJobInEngine(ctx context.Context, j Job) (int, error) {
 	if !isValidJobID(j.ID) {
 		return 0, errors.New("invalid job id")
 	}
-	var body []byte
-	isMagnet := j.SourceKind == "magnet"
-	if isMagnet {
-		src := strings.TrimSpace(j.SourceRef)
-		if src == "" {
-			return 0, errors.New("missing magnet source reference")
+	body, isMagnet, err := decodeJobSource(j)
+	if err != nil {
+		return 0, err
+	}
+	if !isMagnet {
+		mi, priv, pErr := torrentstream.ParseTorrentBytes(body)
+		if pErr != nil || priv || !strings.EqualFold(mi.HashInfoBytes().HexString(), j.InfoHash) {
+			return 0, fmt.Errorf("%w: invalid, private, or mismatched torrent metadata", errCorruptJobSource)
 		}
-		body = []byte(src)
-	} else {
-		if len(j.SourceRef) == 0 {
-			return 0, errors.New("missing torrent source reference")
-		}
-		body = []byte(j.SourceRef)
 	}
 	files, err := m.opts.Store.ListFiles(ctx, j.ID)
 	if err != nil {
@@ -1235,6 +1349,8 @@ func (m *Manager) tryStartCandidate(ctx context.Context, cand Job) error {
 		return err
 	}
 	if !has && !m.hasValidSourceRef(j) {
+		log.Printf("transfer: corrupt source for queued job %s; marking failed", j.ID)
+		_, _ = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedPause, PhaseFailed, errCodeSourceCorrupt, true)
 		return nil
 	}
 
@@ -1254,7 +1370,11 @@ func (m *Manager) tryStartCandidate(ctx context.Context, cand Job) error {
 		engID, startErr = m.registerJobInEngine(ctx, j)
 	}
 	if startErr != nil {
-		if prevPhase == PhaseQueued || prevPhase == PhaseChecking {
+		if errors.Is(startErr, errCorruptJobSource) {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedPause, PhaseFailed, errCodeSourceCorrupt, true)
+			cancel()
+		} else if prevPhase == PhaseQueued || prevPhase == PhaseChecking {
 			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
 			cancel()
@@ -1562,7 +1682,7 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 }
 
 func (m *Manager) requeueIfMissing(ctx context.Context, j Job) {
-	if m.isClosed() || !m.hasValidSourceRef(j) || m.poller.IsInFlight("start:"+j.ID) {
+	if m.isClosed() || m.poller.IsInFlight("start:"+j.ID) {
 		return
 	}
 	unlock := m.lockHash(j.InfoHash)
@@ -1584,7 +1704,11 @@ func (m *Manager) requeueIfMissing(ctx context.Context, j Job) {
 		return
 	}
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	_, _ = m.opts.Store.TransitionJob(rbCtx, cur.ID, cur.Generation, WantedRun, PhaseQueued, "", true)
+	if !m.hasValidSourceRef(cur) {
+		_, _ = m.opts.Store.TransitionJob(rbCtx, cur.ID, cur.Generation, WantedPause, PhaseFailed, errCodeSourceCorrupt, true)
+	} else {
+		_, _ = m.opts.Store.TransitionJob(rbCtx, cur.ID, cur.Generation, WantedRun, PhaseQueued, "", true)
+	}
 	cancel()
 }
 

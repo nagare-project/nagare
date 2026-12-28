@@ -446,13 +446,14 @@ func buildServices(configDir string, window bool) (*services, error) {
 		log.Print("（测试构建）不起磁力下载：NAGARE_TEST_NO_TORRENT=1")
 	} else {
 		rootFn := func() string { return sources.DownloadDir(st.TorrentConfig(), defaultDownloadDir) }
+		trackersFn := func() []string {
+			c := st.TorrentConfig()
+			return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
+		}
 		legacyDownloads := torrentstream.NewDownloader(torrentstream.DownloaderOptions{
-			Store: st,
-			Root:  rootFn,
-			Trackers: func() []string {
-				c := st.TorrentConfig()
-				return torrentstream.EffectiveTrackers(!c.DisableDefaultTrackers, c.Trackers)
-			},
+			Store:              st,
+			Root:               rootFn,
+			Trackers:           trackersFn,
 			PortForwarding:     func() bool { return st.TorrentConfig().PortForwarding },
 			OnComplete:         lib.IncludeDownloads,
 			Version:            version,
@@ -461,7 +462,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 			AutoUpdateTrackers: func() bool { return !st.TorrentConfig().DisableAutoUpdateTrackers },
 		})
 		v2Host, _ := sharedV2Host.(*rqbit.V2RuntimeHost)
-		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait)
+		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait, trackersFn)
 	}
 
 	// 磁力源规则：零内置，规则目录空就是空；来源由用户在设置里指定（A3 / 红线 1）。

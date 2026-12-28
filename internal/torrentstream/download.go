@@ -345,7 +345,40 @@ func (d *Downloader) Add(ctx context.Context, req DownloadRequest) (DownloadView
 		id = fetched.HashInfoBytes().HexString()
 	}
 	id = strings.ToLower(id)
+	return d.addResolved(ctx, req, id, meta)
+}
 
+// AddWithMeta starts a download using already-fetched, validated public .torrent bytes
+// so callers that already inspected the infohash avoid a second network fetch.
+func (d *Downloader) AddWithMeta(ctx context.Context, req DownloadRequest, infoHash string, rawTorrent []byte) (DownloadView, error) {
+	if len(rawTorrent) == 0 || len(rawTorrent) > maximumTorrentBytes {
+		return DownloadView{}, errs.New(errs.CategoryInput, "torrentstream.metainfo",
+			"种子文件内容无效", "换一条资源后重试")
+	}
+	fetched, priv, err := ParseTorrentBytes(rawTorrent)
+	if err != nil {
+		return DownloadView{}, err
+	}
+	if priv {
+		return DownloadView{}, errPrivateDownload()
+	}
+	id := strings.ToLower(fetched.HashInfoBytes().HexString())
+	if want := strings.ToLower(strings.TrimSpace(infoHash)); want != "" && id != want {
+		return DownloadView{}, errs.New(errs.CategoryInput, "torrentstream.metainfo",
+			"种子哈希与请求不匹配", "请检查链接后重试")
+	}
+	return d.addResolved(ctx, req, id, fetched)
+}
+
+func (d *Downloader) addResolved(ctx context.Context, req DownloadRequest, id string, meta *metainfo.MetaInfo) (DownloadView, error) {
+	_ = ctx
+	magnet := strings.TrimSpace(req.Magnet)
+	torrentURL := strings.TrimSpace(req.TorrentURL)
+	root := d.opts.Root()
+	if root == "" || !filepath.IsAbs(root) {
+		return DownloadView{}, errs.New(errs.CategoryInput, "torrentstream.download",
+			"下载目录无效", "到设置页的「磁力」里设置一个下载目录")
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()

@@ -115,6 +115,7 @@ func newDesktopDownloadService(
 	streamRT torrentstream.Runtime,
 	rootFn func() string,
 	includeDownloadsAndWait func(ctx context.Context, root string) error,
+	trackersFn func() []string,
 ) downloadService {
 	// Always protect any private rqbit-v2 data/staging directory from library scanning
 	// regardless of active BT mode (covers dual, stream, and legacy rollback).
@@ -166,6 +167,7 @@ func newDesktopDownloadService(
 			EnableNewV2Adds:         stErr == nil,
 			StagingBaseDir:          v2Host.DownloadDir(),
 			RateLimitArbiter:        arbiter,
+			Trackers:                trackersFn,
 			OnClose:                 func() { v2Host.SetOnStartReconcile(nil) },
 		})
 		if err != nil {
