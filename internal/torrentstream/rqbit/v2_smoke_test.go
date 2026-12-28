@@ -412,7 +412,7 @@ func TestV2SmokeMultiEpisodeSwitchSubtitleAndDownloadIsolation(t *testing.T) {
 	assert.Len(t, sList.Torrents, 1)
 
 	// 4. Add the SAME infohash to /download scope (list_only=false); stopping & clearing playback MUST NOT remove it!
-	_, err = host.Client().AddTorrent(ctx, host.BaseURL(), V2ScopeDownload, rawTorrent, false, false, nil)
+	_, err = host.Client().AddDownloadTorrent(ctx, host.BaseURL(), rawTorrent, false, false, nil, "job-smoke-iso")
 	require.NoError(t, err)
 
 	b.Stop()

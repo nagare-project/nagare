@@ -27,7 +27,7 @@ type commitFakeEngine struct {
 func (e *commitFakeEngine) ListOnly(_ context.Context, _ []byte, _ bool) (*EngineAddResult, error) {
 	return nil, errors.New("unused")
 }
-func (e *commitFakeEngine) Add(_ context.Context, _ []byte, _ bool, _ []int, _ bool) (*EngineAddResult, error) {
+func (e *commitFakeEngine) Add(_ context.Context, _ []byte, _ bool, _ []int, _ bool, _ string) (*EngineAddResult, error) {
 	return nil, errors.New("unused")
 }
 func (e *commitFakeEngine) Pause(_ context.Context, _ int, _ string, _ uint64) error {

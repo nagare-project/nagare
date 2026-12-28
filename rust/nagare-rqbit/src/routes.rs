@@ -25,6 +25,7 @@ pub const HEADER_INSTANCE: &str = "x-nagare-instance";
 pub const HEADER_EXPECTED_HASH: &str = "x-nagare-expected-hash";
 pub const HEADER_GENERATION: &str = "x-nagare-generation";
 pub const HEADER_OP_ID: &str = "x-nagare-op-id";
+pub const HEADER_JOB_ID: &str = "x-nagare-job-id";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -410,6 +411,38 @@ async fn h_download_add(State(state): State<AppState>, req: Request) -> Response
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let req = if !is_list_only_query(&req) {
+        let Some(jid) = (match validate_job_id_header(req.headers()) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }) else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "ERR_BAD_REQUEST",
+                "missing job id header",
+            );
+        };
+        let rt = Arc::clone(&state.runtime);
+        let jid_check = jid.clone();
+        let dir_res =
+            tokio::task::spawn_blocking(move || rt.ensure_job_payload_dir(&jid_check)).await;
+        match dir_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "ERR_BAD_REQUEST",
+                    "invalid or unsafe staging directory",
+                );
+            }
+        }
+        match append_internal_download_params(req, &format!("{jid}/payload")) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    } else {
+        req
+    };
     let api = match state.runtime.ensure_download_api().await {
         Ok(a) => a,
         Err(_) => {
@@ -421,6 +454,69 @@ async fn h_download_add(State(state): State<AppState>, req: Request) -> Response
         }
     };
     forward_to_librqbit(api, RestrictedApiScope::Download, "/torrents", req, true).await
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_job_id_header(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let val = match single_header_str(headers, HEADER_JOB_ID) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(None),
+        Err(()) => {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "ERR_BAD_REQUEST",
+                "invalid job id header",
+            ));
+        }
+    };
+    if !crate::recovery::is_valid_job_id(val) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "ERR_BAD_REQUEST",
+            "invalid job id header",
+        ));
+    }
+    Ok(Some(val.to_string()))
+}
+
+fn is_list_only_query(req: &Request) -> bool {
+    let Some(raw_q) = req.uri().query() else {
+        return false;
+    };
+    for pair in raw_q.split('&') {
+        if let Some((raw_k, raw_v)) = pair.split_once('=') {
+            let k = String::from_utf8_lossy(&percent_decode(raw_k)).into_owned();
+            if k == "list_only" {
+                let v = String::from_utf8_lossy(&percent_decode(raw_v)).into_owned();
+                return v == "true";
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::result_large_err)]
+fn append_internal_download_params(
+    mut req: Request,
+    sub_folder: &str,
+) -> Result<Request, Response> {
+    let path = req.uri().path().to_string();
+    let new_pq = match req.uri().query() {
+        Some(q) if !q.is_empty() => format!("{path}?{q}&sub_folder={sub_folder}&overwrite=true"),
+        _ => format!("{path}?sub_folder={sub_folder}&overwrite=true"),
+    };
+    let uri = http::Uri::builder()
+        .path_and_query(new_pq)
+        .build()
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_INTERNAL",
+                "failed to build torrent add uri",
+            )
+        })?;
+    *req.uri_mut() = uri;
+    Ok(req)
 }
 
 fn parse_allowlisted_subpath(
@@ -1475,6 +1571,7 @@ mod tests {
         let d_add: serde_json::Value = client
             .post(format!("{base}/download/torrents?is_url=false"))
             .header(HEADER_TOKEN, &tok)
+            .header(HEADER_JOB_ID, "job-scope-test")
             .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
             .body(t_dl)
             .send()
@@ -1619,5 +1716,178 @@ mod tests {
 
         task.abort();
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn download_job_id_sub_folder_symlink_guard_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tok = "t".repeat(64);
+        let inst = "inst-routes-test";
+        let (rt, base, task) = spawn_server(tmp.path()).await;
+        let client = reqwest::Client::new();
+
+        // Empty reconcile leaves download session idle.
+        let r_empty = client
+            .post(format!("{base}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok)
+            .json(&serde_json::json!({ "instance": inst, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), StatusCode::OK);
+        let h_idle: serde_json::Value = client
+            .get(format!("{base}/admin/health"))
+            .header(HEADER_TOKEN, &tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_idle["download"]["state"], "idle");
+
+        let torrent_bytes = make_torrent_bytes("job-sub.bin", 7);
+
+        // Client-supplied sub_folder and overwrite are rejected.
+        for qs in ["sub_folder=evil", "overwrite=true"] {
+            let r_sub = client
+                .post(format!("{base}/download/torrents?{qs}"))
+                .header(HEADER_TOKEN, &tok)
+                .header(HEADER_JOB_ID, "job-valid-1")
+                .body(torrent_bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_sub.status(), StatusCode::BAD_REQUEST, "qs={qs}");
+        }
+
+        // Missing X-Nagare-Job-Id on non-list_only download add is rejected.
+        let r_missing = client
+            .post(format!("{base}/download/torrents"))
+            .header(HEADER_TOKEN, &tok)
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid X-Nagare-Job-Id values (including leading dash & Windows reserved names) are rejected.
+        for bad in [
+            "../escape",
+            "UPPER",
+            "has space",
+            "a/b",
+            "-lead",
+            "_lead",
+            "con",
+            "com1",
+            "nul",
+            "",
+        ] {
+            let r_bad = client
+                .post(format!("{base}/download/torrents"))
+                .header(HEADER_TOKEN, &tok)
+                .header(HEADER_JOB_ID, bad)
+                .body(torrent_bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_bad.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for bad job id {bad:?}"
+            );
+        }
+
+        // Intermediate symlink at <download_dir>/<job_id> must be rejected with zero outside writes.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let jobs_dir = tmp.path().join("data/rqbit-v2/jobs");
+            std::fs::create_dir_all(&jobs_dir).unwrap();
+            std::os::unix::fs::symlink(outside.path(), jobs_dir.join("job-symlink-1")).unwrap();
+            let r_sym = client
+                .post(format!("{base}/download/torrents"))
+                .header(HEADER_TOKEN, &tok)
+                .header(HEADER_JOB_ID, "job-symlink-1")
+                .body(torrent_bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_sym.status(), StatusCode::BAD_REQUEST);
+            assert!(!outside.path().join("payload").exists());
+        }
+
+        // Valid X-Nagare-Job-Id stages into <download_dir>/<jobId>/payload.
+        let job_id = "job_0123abcd";
+        let r_add = client
+            .post(format!("{base}/download/torrents"))
+            .header(HEADER_TOKEN, &tok)
+            .header(HEADER_JOB_ID, job_id)
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_add.status(), StatusCode::OK);
+        let added: serde_json::Value = r_add.json().await.unwrap();
+        let infohash = added["details"]["info_hash"].as_str().unwrap().to_string();
+
+        let expected_dir = tmp
+            .path()
+            .join("data/rqbit-v2/jobs")
+            .join(job_id)
+            .join("payload");
+        assert!(
+            expected_dir.is_dir(),
+            "expected staging dir {}",
+            expected_dir.display()
+        );
+
+        task.abort();
+        rt.shutdown().await;
+
+        // Restart keeps skip_persistence_auto_restore=true (download stays idle until Go re-adds),
+        // and re-adding the same job_id succeeds with internal overwrite=true.
+        let (rt2, base2, task2) = spawn_server(tmp.path()).await;
+        let r_rec = client
+            .post(format!("{base2}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok)
+            .json(&serde_json::json!({
+                "instance": inst,
+                "permits": [{
+                    "jobId": job_id,
+                    "infohash": infohash,
+                    "generation": 1,
+                    "wanted": "pause"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec.status(), StatusCode::OK);
+
+        let h_after_rec: serde_json::Value = client
+            .get(format!("{base2}/admin/health"))
+            .header(HEADER_TOKEN, &tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_after_rec["download"]["state"], "idle");
+
+        let r_readd = client
+            .post(format!("{base2}/download/torrents"))
+            .header(HEADER_TOKEN, &tok)
+            .header(HEADER_JOB_ID, job_id)
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_readd.status(), StatusCode::OK);
+
+        task2.abort();
+        rt2.shutdown().await;
     }
 }

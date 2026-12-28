@@ -34,12 +34,24 @@ var (
 	errForgetPending  = errors.New(ErrCodeForgetPending)
 	errRecoveryReq    = errors.New(ErrCodeRecoveryRequired)
 
-	validJobIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	validJobIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
-// isValidJobID restricts job IDs to a single safe path segment without separators or dot segments.
+func isWindowsReservedJobID(s string) bool {
+	switch s {
+	case "con", "prn", "aux", "nul",
+		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidJobID restricts job IDs to a single safe lowercase path segment matching
+// nagare-rqbit's validation rules across Unix and Windows.
 func isValidJobID(id string) bool {
-	return validJobIDRe.MatchString(id)
+	return validJobIDRe.MatchString(id) && !isWindowsReservedJobID(id)
 }
 
 // DeliveryExporter abstracts final publication so local filesystem and Android SAF

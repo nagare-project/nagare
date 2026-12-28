@@ -57,9 +57,19 @@ type V2RuntimeHost struct {
 	activeStream   string
 	wantListenPort int
 	wantPortFwd    bool
-	liveListenPort int
-	livePortFwd    bool
-	closed         bool
+	liveListenPort   int
+	livePortFwd      bool
+	closed           bool
+	onStartReconcile func(ctx context.Context, baseURL string, client *V2Client, instance string) error
+}
+
+// SetOnStartReconcile registers a callback invoked right after a new nagare-rqbit
+// process starts and passes handshake validation, before EnsureStarted returns.
+// Dual mode uses this to send SQLite-authorized download permits on every start/restart.
+func (h *V2RuntimeHost) SetOnStartReconcile(fn func(ctx context.Context, baseURL string, client *V2Client, instance string) error) {
+	h.mu.Lock()
+	h.onStartReconcile = fn
+	h.mu.Unlock()
 }
 
 // NewV2RuntimeHost constructs a lazy V2RuntimeHost; the child process is started
@@ -207,6 +217,7 @@ func (h *V2RuntimeHost) EnsureStarted(ctx context.Context) (baseURL string, clie
 	}
 	listenPort := h.wantListenPort
 	portFwd := h.wantPortFwd
+	onReconcile := h.onStartReconcile
 	h.mu.Unlock()
 
 	if deadProc != nil {
@@ -253,7 +264,17 @@ func (h *V2RuntimeHost) EnsureStarted(ctx context.Context) (baseURL string, clie
 			"新版磁力引擎启动失败", "检查系统日志或切换回兼容模式重试", err)
 	}
 
-	if h.opts.AutoReconcileEmpty {
+	if onReconcile != nil {
+		recCtx, recCancel := context.WithTimeout(startCtx, 10*time.Second)
+		recErr := onReconcile(recCtx, proc.BaseURL(), proc.Client(), proc.Instance())
+		recCancel()
+		if recErr != nil {
+			_ = proc.Close()
+			safeRemoveOwnedStreamDir(h.opts.CacheDir, streamDir)
+			return "", nil, "", errs.Wrap(errs.CategoryTorrent, "torrentstream.rqbitv2.reconcile",
+				"新版磁力引擎初始化对账失败", "重启 nagare 后重试", recErr)
+		}
+	} else if h.opts.AutoReconcileEmpty {
 		recCtx, recCancel := context.WithTimeout(startCtx, 5*time.Second)
 		_, recErr := proc.Client().Reconcile(recCtx, proc.BaseURL(), V2ReconcileRequest{
 			Instance: proc.Instance(),

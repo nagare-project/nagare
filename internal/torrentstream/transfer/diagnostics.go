@@ -127,14 +127,23 @@ func ClassifyEngineError(msg string) string {
 type ActivePoller struct {
 	mu       sync.Mutex
 	now      func() time.Time
+	interval time.Duration
 	inFlight map[string]bool
 	nextAt   map[string]time.Time
 	failures map[string]int
 }
 
 func NewActivePoller() *ActivePoller {
+	return NewActivePollerWithInterval(time.Second)
+}
+
+func NewActivePollerWithInterval(interval time.Duration) *ActivePoller {
+	if interval <= 0 {
+		interval = time.Second
+	}
 	return &ActivePoller{
 		now:      time.Now,
+		interval: interval,
 		inFlight: map[string]bool{},
 		nextAt:   map[string]time.Time{},
 		failures: map[string]int{},
@@ -165,7 +174,7 @@ func (p *ActivePoller) Release(jobID string, err error) {
 	delete(p.inFlight, jobID)
 	if err == nil {
 		delete(p.failures, jobID)
-		p.nextAt[jobID] = now.Add(time.Second)
+		p.nextAt[jobID] = now.Add(p.interval)
 		return
 	}
 	f := p.failures[jobID] + 1
@@ -175,6 +184,14 @@ func (p *ActivePoller) Release(jobID string, err error) {
 		delay = 30 * time.Second
 	}
 	p.nextAt[jobID] = now.Add(delay)
+}
+
+// IsInFlight reports whether jobID currently has an active reservation.
+func (p *ActivePoller) IsInFlight(jobID string) bool {
+	p.mu.Lock()
+	v := p.inFlight[jobID]
+	p.mu.Unlock()
+	return v
 }
 
 // Forget removes tracking state for a removed or completed job.

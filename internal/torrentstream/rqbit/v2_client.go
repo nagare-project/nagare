@@ -292,6 +292,19 @@ func (c *V2Client) ListTorrents(ctx context.Context, baseURL, scope string) (jso
 
 // AddTorrent calls POST /{scope}/torrents with a magnet or raw torrent file bytes.
 func (c *V2Client) AddTorrent(ctx context.Context, baseURL, scope string, body []byte, isMagnet bool, listOnly bool, onlyFiles []int) (json.RawMessage, error) {
+	return c.addTorrentWithJob(ctx, baseURL, scope, body, isMagnet, listOnly, onlyFiles, "")
+}
+
+// AddDownloadTorrent calls POST /download/torrents and attaches X-Nagare-Job-Id so the
+// runtime places the payload under <download_dir>/<jobID>/payload.
+func (c *V2Client) AddDownloadTorrent(ctx context.Context, baseURL string, body []byte, isMagnet bool, listOnly bool, onlyFiles []int, jobID string) (json.RawMessage, error) {
+	if !listOnly && strings.TrimSpace(jobID) == "" {
+		return nil, errors.New("jobID is required for non-list_only download add")
+	}
+	return c.addTorrentWithJob(ctx, baseURL, V2ScopeDownload, body, isMagnet, listOnly, onlyFiles, jobID)
+}
+
+func (c *V2Client) addTorrentWithJob(ctx context.Context, baseURL, scope string, body []byte, isMagnet bool, listOnly bool, onlyFiles []int, jobID string) (json.RawMessage, error) {
 	if err := validateV2Scope(scope); err != nil {
 		return nil, err
 	}
@@ -319,6 +332,9 @@ func (c *V2Client) AddTorrent(ctx context.Context, baseURL, scope string, body [
 		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	} else {
 		req.Header.Set("Content-Type", "application/x-bittorrent")
+	}
+	if jid := strings.TrimSpace(jobID); jid != "" && !listOnly {
+		req.Header.Set(V2JobIDHeader, jid)
 	}
 	var out json.RawMessage
 	if err := c.doJSON(req, &out); err != nil {

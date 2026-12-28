@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,7 +65,7 @@ func (e *fakeEngine) ListOnly(_ context.Context, _ []byte, _ bool) (*EngineAddRe
 	e.listCalls.Add(1)
 	return &EngineAddResult{InfoHash: e.infohash, Name: "Pack", Files: e.files}, nil
 }
-func (e *fakeEngine) Add(_ context.Context, _ []byte, _ bool, _ []int, paused bool) (*EngineAddResult, error) {
+func (e *fakeEngine) Add(_ context.Context, _ []byte, _ bool, _ []int, paused bool, _ string) (*EngineAddResult, error) {
 	e.addCalls.Add(1)
 	return &EngineAddResult{EngineID: 1, InfoHash: e.infohash, Name: "Pack", Files: e.files, Paused: paused}, nil
 }
@@ -105,6 +107,7 @@ func TestManagerConcurrentAddSameHashCreatesSingleJob(t *testing.T) {
 		Root:            func() string { return filepath.Join(tmp, "downloads") },
 		EnableNewV2Adds: true,
 		MaxConcurrent:   2,
+		PollInterval:    20 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	defer func() { _ = mgr.Close() }()
@@ -152,6 +155,7 @@ func TestManagerPauseSuspendResumeAndDoneDeletePreservesFiles(t *testing.T) {
 		Root:            func() string { return filepath.Join(tmp, "downloads") },
 		EnableNewV2Adds: true,
 		MaxConcurrent:   2,
+		PollInterval:    20 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	defer func() { _ = mgr.Close() }()
@@ -237,6 +241,7 @@ func TestManagerQuarantineRestartBackfillAndHTTPStatuses(t *testing.T) {
 		Root:            func() string { return filepath.Join(tmp, "downloads") },
 		EnableNewV2Adds: true,
 		MaxConcurrent:   2,
+		PollInterval:    20 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	defer func() { _ = mgr.Close() }()
@@ -271,7 +276,9 @@ func TestManagerQuarantineRestartBackfillAndHTTPStatuses(t *testing.T) {
 	leg.items = nil
 	leg.mu.Unlock()
 	mgr.Resume()
-	assert.Equal(t, int32(1), eng.startCalls.Load())
+	require.Eventually(t, func() bool {
+		return eng.startCalls.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond)
 }
 
 type blockingAddEngine struct {
@@ -280,7 +287,7 @@ type blockingAddEngine struct {
 	release chan struct{}
 }
 
-func (e *blockingAddEngine) Add(_ context.Context, _ []byte, _ bool, _ []int, paused bool) (*EngineAddResult, error) {
+func (e *blockingAddEngine) Add(_ context.Context, _ []byte, _ bool, _ []int, paused bool, _ string) (*EngineAddResult, error) {
 	if e.addCalls.Add(1) == 1 {
 		close(e.entered)
 		<-e.release
@@ -376,4 +383,353 @@ func TestV2DownloadAdapterDecodeRequiresID(t *testing.T) {
 	res, err := a.decodeAddResult(json.RawMessage(`{"details":{"info_hash":"abcd","name":"x","files":[]}}`), false)
 	require.NoError(t, err)
 	assert.Equal(t, "abcd", res.InfoHash)
+}
+
+type pollAutoCommitFakeEngine struct {
+	mu       sync.Mutex
+	nextID   int
+	idByHash map[string]int
+	addedJob map[string]string
+	stats    map[int]LiveProgress
+	files    []EngineFile
+	forgets  int
+	pauses   int
+}
+
+func (e *pollAutoCommitFakeEngine) ListOnly(_ context.Context, body []byte, _ bool) (*EngineAddResult, error) {
+	_, ih, _, _, err := torrentstream.SanitizeMagnetURI(string(body))
+	if err != nil {
+		return nil, err
+	}
+	return &EngineAddResult{InfoHash: strings.ToLower(ih), Name: "Show", Files: e.files}, nil
+}
+
+func (e *pollAutoCommitFakeEngine) Add(_ context.Context, body []byte, _ bool, _ []int, paused bool, jobID string) (*EngineAddResult, error) {
+	_, ih, _, _, err := torrentstream.SanitizeMagnetURI(string(body))
+	if err != nil {
+		return nil, err
+	}
+	ih = strings.ToLower(ih)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextID++
+	id := e.nextID
+	if e.idByHash == nil {
+		e.idByHash = map[string]int{}
+		e.addedJob = map[string]string{}
+	}
+	e.idByHash[ih] = id
+	e.addedJob[jobID] = ih
+	return &EngineAddResult{EngineID: id, InfoHash: ih, Name: "Show", Files: e.files, Paused: paused}, nil
+}
+
+func (e *pollAutoCommitFakeEngine) Pause(_ context.Context, _ int, _ string, _ uint64) error {
+	e.mu.Lock()
+	e.pauses++
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *pollAutoCommitFakeEngine) Start(_ context.Context, _ int, _ string, _ uint64) error {
+	return nil
+}
+
+func (e *pollAutoCommitFakeEngine) UpdateOnlyFiles(_ context.Context, _ int, _ []int, _ string, _ uint64) error {
+	return nil
+}
+
+func (e *pollAutoCommitFakeEngine) Forget(_ context.Context, _ int, expectedHash string, _ uint64) error {
+	e.mu.Lock()
+	e.forgets++
+	delete(e.idByHash, strings.ToLower(expectedHash))
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *pollAutoCommitFakeEngine) Exists(_ context.Context, infohash string) (int, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	id, ok := e.idByHash[strings.ToLower(infohash)]
+	return id, ok, nil
+}
+
+func (e *pollAutoCommitFakeEngine) Stats(_ context.Context, engineID int) (LiveProgress, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	lp, ok := e.stats[engineID]
+	return lp, ok, nil
+}
+
+func TestManagerPollAutoCommitsAndAdvancesQueueWithoutResumingPaused(t *testing.T) {
+	const (
+		hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		hashC = "cccccccccccccccccccccccccccccccccccccccc"
+	)
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "downloads")
+	stagingBase := filepath.Join(tmp, "rqbit-v2", "jobs")
+	require.NoError(t, os.MkdirAll(rootDir, 0o700))
+	require.NoError(t, os.MkdirAll(stagingBase, 0o700))
+
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	payload := []byte("real-episode-bytes")
+	eng := &pollAutoCommitFakeEngine{
+		files: []EngineFile{{Index: 0, Path: "ep1.mkv", Length: int64(len(payload))}},
+		stats: map[int]LiveProgress{},
+	}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return rootDir },
+		StagingBaseDir:  stagingBase,
+		VolumeSpace:     generousSpace,
+		EnableNewV2Adds: true,
+		MaxConcurrent:   1,
+		PollInterval:    20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hashA})
+	require.NoError(t, err)
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hashB})
+	require.NoError(t, err)
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hashC})
+	require.NoError(t, err)
+	_, err = mgr.PauseJob(ctx, hashC)
+	require.NoError(t, err)
+
+	jobA, ok, err := st.GetJobByInfoHash(ctx, hashA)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, os.MkdirAll(jobA.Staging, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(jobA.Staging, "ep1.mkv"), payload, 0o600))
+
+	eng.mu.Lock()
+	engA := eng.idByHash[hashA]
+	eng.stats[engA] = LiveProgress{BytesDone: int64(len(payload)), TotalBytes: int64(len(payload)), Finished: true}
+	eng.mu.Unlock()
+
+	mgr.Resume()
+
+	require.Eventually(t, func() bool {
+		a, okA, _ := st.GetJobByInfoHash(ctx, hashA)
+		b, okB, _ := st.GetJobByInfoHash(ctx, hashB)
+		return okA && a.Phase == PhaseDone && okB && b.Phase == PhaseDownloading
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Paused job C must remain paused and never registered in engine.
+	c, okC, err := st.GetJobByInfoHash(ctx, hashC)
+	require.NoError(t, err)
+	require.True(t, okC)
+	assert.Equal(t, WantedPause, c.Wanted)
+	assert.Equal(t, PhasePaused, c.Phase)
+	eng.mu.Lock()
+	_, cExists := eng.idByHash[hashC]
+	_, bAdded := eng.addedJob[mustGetJobID(t, st, hashB)]
+	eng.mu.Unlock()
+	assert.False(t, cExists, "paused job C must never start")
+	assert.True(t, bAdded, "queued job B must be registered with its own jobID")
+
+	published, err := os.ReadFile(filepath.Join(rootDir, "ep1.mkv"))
+	require.NoError(t, err)
+	assert.Equal(t, payload, published)
+}
+
+func mustGetJobID(t *testing.T, st *Store, hash string) string {
+	t.Helper()
+	j, ok, err := st.GetJobByInfoHash(context.Background(), hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	return j.ID
+}
+
+func TestManagerResumeRecoversCheckingJobAndResetEngineCache(t *testing.T) {
+	const hash = "dddddddddddddddddddddddddddddddddddddddd"
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "downloads")
+	stagingBase := filepath.Join(tmp, "rqbit-v2", "jobs")
+	require.NoError(t, os.MkdirAll(rootDir, 0o700))
+	require.NoError(t, os.MkdirAll(stagingBase, 0o700))
+
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	payload := []byte("checking-resume-bytes")
+	eng := &pollAutoCommitFakeEngine{
+		files: []EngineFile{{Index: 0, Path: "check.mkv", Length: int64(len(payload))}},
+		stats: map[int]LiveProgress{},
+	}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return rootDir },
+		StagingBaseDir:  stagingBase,
+		VolumeSpace:     generousSpace,
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+		PollInterval:    20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+	require.NoError(t, err)
+	job, ok, err := st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, os.MkdirAll(job.Staging, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(job.Staging, "check.mkv"), payload, 0o600))
+
+	// Simulate post-reconcile missing-engine state (PhaseChecking + emptied engine).
+	_, err = st.TransitionJob(ctx, job.ID, job.Generation, WantedRun, PhaseChecking, "", true)
+	require.NoError(t, err)
+	eng.mu.Lock()
+	delete(eng.idByHash, hash)
+	eng.mu.Unlock()
+	mgr.ResetEngineCache()
+	mgr.mu.Lock()
+	assert.Empty(t, mgr.engineIDByJob)
+	mgr.mu.Unlock()
+
+	mgr.Resume()
+	require.Eventually(t, func() bool {
+		cur, okCur, _ := st.GetJobByInfoHash(ctx, hash)
+		return okCur && cur.Phase == PhaseDownloading
+	}, 2*time.Second, 15*time.Millisecond)
+
+	eng.mu.Lock()
+	engID := eng.idByHash[hash]
+	eng.stats[engID] = LiveProgress{BytesDone: int64(len(payload)), TotalBytes: int64(len(payload)), Finished: true}
+	eng.mu.Unlock()
+
+	require.Eventually(t, func() bool {
+		cur, okCur, _ := st.GetJobByInfoHash(ctx, hash)
+		return okCur && cur.Phase == PhaseDone
+	}, 3*time.Second, 20*time.Millisecond)
+	published, err := os.ReadFile(filepath.Join(rootDir, "check.mkv"))
+	require.NoError(t, err)
+	assert.Equal(t, payload, published)
+}
+
+type staleStatsEngine struct {
+	pollAutoCommitFakeEngine
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (e *staleStatsEngine) Stats(_ context.Context, _ int) (LiveProgress, bool, error) {
+	select {
+	case <-e.entered:
+	default:
+		close(e.entered)
+	}
+	<-e.release
+	return LiveProgress{BytesDone: 100, TotalBytes: 200, DownRate: 999999, Peers: 5}, true, nil
+}
+
+func TestManagerPollJobIgnoresStaleStatsAfterPause(t *testing.T) {
+	const hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	eng := &staleStatsEngine{
+		pollAutoCommitFakeEngine: pollAutoCommitFakeEngine{
+			files: []EngineFile{{Index: 0, Path: "ep.mkv", Length: 200}},
+			stats: map[int]LiveProgress{},
+		},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+		PollInterval:    20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+	require.NoError(t, err)
+	j, ok, err := st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.pollJob(ctx, j)
+	}()
+	<-eng.entered
+
+	// Pause while Stats HTTP call is in flight.
+	_, err = mgr.PauseJob(ctx, hash)
+	require.NoError(t, err)
+	close(eng.release)
+	require.NoError(t, <-done)
+
+	lp := mgr.liveSnapshot(j.ID)
+	assert.Zero(t, lp.DownRate, "stale in-flight stats must not overwrite paused zero rate")
+	assert.Zero(t, lp.Peers)
+}
+
+func TestManagerRequeueIfMissingSkipsRegisteredOrInFlightStart(t *testing.T) {
+	const hash = "ffffffffffffffffffffffffffffffffffffffff"
+	tmp := t.TempDir()
+	st, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	eng := &pollAutoCommitFakeEngine{
+		files: []EngineFile{{Index: 0, Path: "ep.mkv", Length: 200}},
+		stats: map[int]LiveProgress{},
+	}
+	mgr, err := NewManager(ManagerOptions{
+		Store:           st,
+		Engine:          eng,
+		Root:            func() string { return filepath.Join(tmp, "downloads") },
+		EnableNewV2Adds: true,
+		MaxConcurrent:   2,
+		PollInterval:    20 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = mgr.Close() }()
+
+	ctx := context.Background()
+	_, err = mgr.Add(ctx, torrentstream.DownloadRequest{Magnet: "magnet:?xt=urn:btih:" + hash})
+	require.NoError(t, err)
+	j, ok, err := st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Already cached engineIDByJob must prevent requeueIfMissing from reverting to queued.
+	mgr.requeueIfMissing(ctx, j)
+	cur, ok, err := st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, PhaseDownloading, cur.Phase)
+
+	// In-flight start reservation must also prevent requeueIfMissing.
+	mgr.mu.Lock()
+	delete(mgr.engineIDByJob, j.ID)
+	mgr.mu.Unlock()
+	require.True(t, mgr.poller.TryAcquire("start:"+j.ID))
+	mgr.requeueIfMissing(ctx, j)
+	mgr.poller.Release("start:"+j.ID, nil)
+	cur, ok, err = st.GetJobByInfoHash(ctx, hash)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, PhaseDownloading, cur.Phase)
 }

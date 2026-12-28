@@ -39,7 +39,7 @@ type EngineAddResult struct {
 // EngineAdapter isolates the download manager from concrete HTTP/JNI bindings.
 type EngineAdapter interface {
 	ListOnly(ctx context.Context, body []byte, isMagnet bool) (*EngineAddResult, error)
-	Add(ctx context.Context, body []byte, isMagnet bool, onlyFiles []int, paused bool) (*EngineAddResult, error)
+	Add(ctx context.Context, body []byte, isMagnet bool, onlyFiles []int, paused bool, jobID string) (*EngineAddResult, error)
 	Pause(ctx context.Context, engineID int, expectedHash string, gen uint64) error
 	Start(ctx context.Context, engineID int, expectedHash string, gen uint64) error
 	UpdateOnlyFiles(ctx context.Context, engineID int, onlyFiles []int, expectedHash string, gen uint64) error
@@ -59,11 +59,13 @@ type ManagerOptions struct {
 	VolumeSpace             func(dir string) (totalBytes, freeBytes int64, err error)
 	Exporter                DeliveryExporter
 	MaxConcurrent           int
+	PollInterval            time.Duration
 	EnableNewV2Adds         bool
 	StagingBaseDir          string
 	AllowReadOnlyV2         bool
 	ResolveInfoHash         func(req torrentstream.DownloadRequest) (infohash string, body []byte, isMagnet bool, title string, err error)
 	OnCompleteRemove        func(job Job)
+	OnClose                 func()
 	RateLimitArbiter        *RateLimitArbiter
 }
 
@@ -72,6 +74,7 @@ type Manager struct {
 	opts        ManagerOptions
 	arbiter     *RateLimitArbiter
 	diagnostics *StallMonitor
+	poller      *ActivePoller
 
 	mu             sync.Mutex
 	owners         map[string]OwnerKind
@@ -81,6 +84,10 @@ type Manager struct {
 	suspended      bool
 	closed         bool
 	inFlightAddCnt int
+	pollStarted    bool
+	pollCtx        context.Context
+	pollCancel     context.CancelFunc
+	pollWG         sync.WaitGroup
 }
 
 // NewManager creates a composite Manager. If Store failed to open (StoreErr != nil),
@@ -88,6 +95,9 @@ type Manager struct {
 func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.MaxConcurrent <= 0 {
 		opts.MaxConcurrent = DefaultMaxConcurrent()
+	}
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = time.Second
 	}
 	if opts.ResolveInfoHash == nil {
 		opts.ResolveInfoHash = defaultResolveInfoHash
@@ -100,6 +110,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		opts:          opts,
 		arbiter:       arbiter,
 		diagnostics:   NewStallMonitor(),
+		poller:        NewActivePollerWithInterval(opts.PollInterval),
 		owners:        map[string]OwnerKind{},
 		live:          map[string]LiveProgress{},
 		engineIDByJob: map[string]int{},
@@ -185,6 +196,72 @@ func (m *Manager) isClosed() bool {
 	c := m.closed
 	m.mu.Unlock()
 	return c
+}
+
+// IsClosed reports whether Close has been called on this manager.
+func (m *Manager) IsClosed() bool {
+	return m.isClosed()
+}
+
+// ResetEngineCache invalidates cached integer engine IDs and transient live rates
+// when the underlying nagare-rqbit process restarts with a new instance ID.
+func (m *Manager) ResetEngineCache() {
+	m.mu.Lock()
+	clear(m.engineIDByJob)
+	for id, lp := range m.live {
+		lp.DownRate = 0
+		lp.Peers = 0
+		lp.Seeders = 0
+		lp.ConnectingPeers = 0
+		lp.QueuedPeers = 0
+		lp.Error = ""
+		m.live[id] = lp
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) forgetJobTracking(jobID string) {
+	m.poller.Forget(jobID)
+	m.poller.Forget("scan:" + jobID)
+	m.poller.Forget("start:" + jobID)
+	m.poller.Forget("commit:" + jobID)
+	m.diagnostics.Reset(jobID)
+}
+
+func (m *Manager) clearLiveActiveMetricsLocked(jobID string) {
+	if lp, ok := m.live[jobID]; ok {
+		lp.DownRate = 0
+		lp.Peers = 0
+		lp.Seeders = 0
+		lp.ConnectingPeers = 0
+		lp.QueuedPeers = 0
+		lp.Error = ""
+		m.live[jobID] = lp
+	}
+}
+
+func safeErrCategory(err error) string {
+	if err == nil {
+		return "none"
+	}
+	var e *errs.E
+	if errors.As(err, &e) && e.Category != "" {
+		return string(e.Category)
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, ErrClosed):
+		return "closed"
+	case errors.Is(err, ErrConflict):
+		return "conflict"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	default:
+		return "error"
+	}
 }
 
 func (m *Manager) isHashInLegacy(infohash string) bool {
@@ -421,6 +498,7 @@ func (m *Manager) Add(ctx context.Context, req torrentstream.DownloadRequest) (t
 	if m.opts.Engine != nil && len(body) > 0 {
 		res, err := m.opts.Engine.ListOnly(ctx, body, isMagnet)
 		if err != nil {
+			log.Printf("transfer: list_only failed for %s (category=%s)", jobID, safeErrCategory(err))
 			return torrentstream.DownloadView{}, errs.Wrap(errs.CategoryTorrent, "transfer.add",
 				"无法解析种子元数据", "稍后重试或更换其他资源", err)
 		}
@@ -480,8 +558,9 @@ func (m *Manager) Add(ctx context.Context, req torrentstream.DownloadRequest) (t
 				onlyFiles = append(onlyFiles, f.FileIdx)
 			}
 		}
-		added, addErr := m.opts.Engine.Add(ctx, body, isMagnet, onlyFiles, false)
+		added, addErr := m.opts.Engine.Add(ctx, body, isMagnet, onlyFiles, false, jobID)
 		if addErr != nil {
+			log.Printf("transfer: engine add failed for %s (category=%s)", jobID, safeErrCategory(addErr))
 			return torrentstream.DownloadView{}, errs.Wrap(errs.CategoryTorrent, "transfer.add",
 				"无法启动新版下载任务", "稍后重试", addErr)
 		}
@@ -639,6 +718,7 @@ func (m *Manager) Remove(id string) (bool, error) {
 			delete(m.live, j.ID)
 			delete(m.owners, h)
 			m.mu.Unlock()
+			m.forgetJobTracking(j.ID)
 			if m.opts.OnCompleteRemove != nil {
 				m.opts.OnCompleteRemove(j)
 			}
@@ -831,34 +911,98 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 	if err != nil {
 		return torrentstream.DownloadView{}, err
 	}
-	m.mu.Lock()
-	suspended := m.suspended
-	m.mu.Unlock()
-
-	if m.opts.Engine != nil && has && !suspended {
+	reservedSlot := false
+	if m.opts.Engine != nil {
 		allV2, _ := m.opts.Store.ListJobs(ctx)
 		var legacy []torrentstream.DownloadView
 		if m.opts.Legacy != nil {
 			legacy = m.opts.Legacy.List()
 		}
 		m.mu.Lock()
-		canStart := m.activeSlotCountLocked(allV2, legacy)+m.inFlightAddCnt < m.opts.MaxConcurrent
-		m.mu.Unlock()
-		if canStart {
+		canStart := !m.closed && !m.suspended && m.activeSlotCountLocked(allV2, legacy)+m.inFlightAddCnt < m.opts.MaxConcurrent
+		if canStart && (has || m.hasValidSourceRef(j)) {
+			m.inFlightAddCnt++
+			reservedSlot = true
 			nextPhase = PhaseDownloading
 		}
+		m.mu.Unlock()
+	}
+	if reservedSlot {
+		defer func() {
+			m.mu.Lock()
+			m.inFlightAddCnt--
+			m.mu.Unlock()
+		}()
 	}
 	j, err = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRun, nextPhase, "", true)
 	if err != nil {
 		return torrentstream.DownloadView{}, err
 	}
-	if nextPhase == PhaseDownloading && m.opts.Engine != nil && has {
-		if err := m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation); err != nil {
-			_, _ = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
-			return torrentstream.DownloadView{}, err
+	if nextPhase == PhaseDownloading && m.opts.Engine != nil {
+		var startErr error
+		if has {
+			startErr = m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation)
+		} else {
+			engID, startErr = m.registerJobInEngine(ctx, j)
+		}
+		if startErr != nil {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
+			cancel()
+			return torrentstream.DownloadView{}, startErr
+		}
+		if m.isSuspended() {
+			pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_ = m.opts.Engine.Pause(pCtx, engID, j.InfoHash, j.Generation)
+			cancel()
 		}
 	}
 	return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
+}
+
+func (m *Manager) hasValidSourceRef(j Job) bool {
+	if j.SourceKind == "magnet" {
+		return strings.TrimSpace(j.SourceRef) != ""
+	}
+	return len(j.SourceRef) > 0
+}
+
+func (m *Manager) registerJobInEngine(ctx context.Context, j Job) (int, error) {
+	if !isValidJobID(j.ID) {
+		return 0, errors.New("invalid job id")
+	}
+	var body []byte
+	isMagnet := j.SourceKind == "magnet"
+	if isMagnet {
+		src := strings.TrimSpace(j.SourceRef)
+		if src == "" {
+			return 0, errors.New("missing magnet source reference")
+		}
+		body = []byte(src)
+	} else {
+		if len(j.SourceRef) == 0 {
+			return 0, errors.New("missing torrent source reference")
+		}
+		body = []byte(j.SourceRef)
+	}
+	files, err := m.opts.Store.ListFiles(ctx, j.ID)
+	if err != nil {
+		return 0, err
+	}
+	onlyFiles := make([]int, 0, len(files))
+	for _, f := range files {
+		if f.Selected {
+			onlyFiles = append(onlyFiles, f.FileIdx)
+		}
+	}
+	added, err := m.opts.Engine.Add(ctx, body, isMagnet, onlyFiles, false, j.ID)
+	if err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	m.engineIDByJob[j.ID] = added.EngineID
+	m.mu.Unlock()
+	return added.EngineID, nil
 }
 
 // UpdateSelection updates selected files for a queued or paused v2 job with optimistic locking.
@@ -996,79 +1140,461 @@ func (m *Manager) Resume() {
 	if m.opts.Store == nil || m.opts.Engine == nil || m.opts.Store.readOnly {
 		return
 	}
-	ctx := context.Background()
-	allJobs, err := m.opts.Store.ListJobs(ctx)
+	m.startPollLoop()
+	pollCtx := m.getPollCtx()
+	if pollCtx == nil {
+		return
+	}
+	allJobs, err := m.opts.Store.ListJobs(pollCtx)
 	if err != nil {
 		return
 	}
-	queuedJobs, err := m.opts.Store.ListQueuedFIFO(ctx)
+	queuedJobs, err := m.opts.Store.ListQueuedFIFO(pollCtx)
 	if err != nil {
 		return
 	}
 
-	// Build candidate order: already-downloading jobs first, then queued FIFO.
+	// Build candidate order: active downloading/checking jobs first, then queued FIFO.
 	candidates := make([]Job, 0, len(allJobs))
 	for _, j := range allJobs {
-		if j.Wanted == WantedRun && j.Phase == PhaseDownloading {
+		if j.Wanted == WantedRun && (j.Phase == PhaseDownloading || j.Phase == PhaseChecking) {
 			candidates = append(candidates, j)
 		}
 	}
 	candidates = append(candidates, queuedJobs...)
 
 	for _, cand := range candidates {
-		unlock := m.lockHash(cand.InfoHash)
-		if m.isClosed() {
-			unlock()
-			return
-		}
-		j, ok, err := m.opts.Store.GetJob(ctx, cand.ID)
-		if err != nil || !ok || j.Wanted != WantedRun || m.isHashInLegacy(j.InfoHash) {
-			unlock()
-			continue
-		}
-		if j.Phase != PhaseDownloading && j.Phase != PhaseQueued {
-			unlock()
-			continue
-		}
-		engID, has, err := m.resolveEngineID(ctx, j)
-		if err != nil || !has {
-			unlock()
-			continue
-		}
-		if j.Phase == PhaseQueued {
-			allV2, err := m.opts.Store.ListJobs(ctx)
-			if err != nil {
-				unlock()
-				continue
-			}
-			var legacy []torrentstream.DownloadView
-			if m.opts.Legacy != nil {
-				legacy = m.opts.Legacy.List()
-			}
-			m.mu.Lock()
-			canStart := !m.suspended && m.activeSlotCountLocked(allV2, legacy)+m.inFlightAddCnt < m.opts.MaxConcurrent
-			m.mu.Unlock()
-			if !canStart {
-				unlock()
-				continue
-			}
-			// Transition queued -> downloading BEFORE calling Engine.Start.
-			j, err = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRun, PhaseDownloading, "", true)
-			if err != nil {
-				unlock()
-				continue
-			}
-			if err := m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation); err != nil {
-				_, _ = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
-			}
+		m.mu.Lock()
+		_, cached := m.engineIDByJob[cand.ID]
+		m.mu.Unlock()
+		if cached {
+			_ = m.tryStartCandidate(pollCtx, cand)
 		} else {
-			_ = m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation)
+			m.dispatchStartCandidate(pollCtx, cand)
 		}
-		unlock()
 	}
 }
 
-// Close closes legacy downloader and SQLite store cleanly.
+func (m *Manager) getPollCtx() context.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pollCtx
+}
+
+func (m *Manager) tryStartCandidate(ctx context.Context, cand Job) error {
+	unlock := m.lockHash(cand.InfoHash)
+	defer unlock()
+	if m.isClosed() {
+		return nil
+	}
+	j, ok, err := m.opts.Store.GetJob(ctx, cand.ID)
+	if err != nil || !ok || j.Wanted != WantedRun || m.isHashInLegacy(j.InfoHash) {
+		return err
+	}
+	if j.Phase != PhaseDownloading && j.Phase != PhaseChecking && j.Phase != PhaseQueued {
+		return nil
+	}
+	reservedSlot := false
+	if j.Phase == PhaseQueued {
+		allV2, err := m.opts.Store.ListJobs(ctx)
+		if err != nil {
+			return err
+		}
+		var legacy []torrentstream.DownloadView
+		if m.opts.Legacy != nil {
+			legacy = m.opts.Legacy.List()
+		}
+		m.mu.Lock()
+		canStart := !m.closed && !m.suspended && m.activeSlotCountLocked(allV2, legacy)+m.inFlightAddCnt < m.opts.MaxConcurrent
+		if canStart {
+			m.inFlightAddCnt++
+			reservedSlot = true
+		}
+		m.mu.Unlock()
+		if !canStart {
+			return nil
+		}
+	}
+	if reservedSlot {
+		defer func() {
+			m.mu.Lock()
+			m.inFlightAddCnt--
+			m.mu.Unlock()
+		}()
+	} else {
+		m.mu.Lock()
+		skip := m.closed || m.suspended
+		m.mu.Unlock()
+		if skip {
+			return nil
+		}
+	}
+
+	engID, has, err := m.resolveEngineID(ctx, j)
+	if err != nil {
+		return err
+	}
+	if !has && !m.hasValidSourceRef(j) {
+		return nil
+	}
+
+	prevPhase := j.Phase
+	if prevPhase == PhaseQueued || prevPhase == PhaseChecking {
+		// Transition queued/checking -> downloading BEFORE calling Engine.Start / Engine.Add.
+		j, err = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRun, PhaseDownloading, "", true)
+		if err != nil {
+			return err
+		}
+	}
+
+	var startErr error
+	if has {
+		startErr = m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation)
+	} else {
+		engID, startErr = m.registerJobInEngine(ctx, j)
+	}
+	if startErr != nil {
+		if prevPhase == PhaseQueued || prevPhase == PhaseChecking {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			_, _ = m.opts.Store.TransitionJob(rbCtx, j.ID, j.Generation, WantedRun, PhaseQueued, "", true)
+			cancel()
+		}
+		log.Printf("transfer: start/register failed for %s (category=%s)", j.ID, safeErrCategory(startErr))
+		return startErr
+	}
+	if m.isSuspended() {
+		pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		_ = m.opts.Engine.Pause(pCtx, engID, j.InfoHash, j.Generation)
+		cancel()
+	}
+	return nil
+}
+
+func (m *Manager) startPollLoop() {
+	m.mu.Lock()
+	if m.closed || m.pollStarted || m.opts.Store == nil || m.opts.Engine == nil || m.opts.Store.readOnly {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.pollCtx = ctx
+	m.pollCancel = cancel
+	m.pollStarted = true
+	interval := m.opts.PollInterval
+	m.pollWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.pollWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.pollOnce(ctx)
+			}
+		}
+	}()
+}
+
+// RunStartupReconcile runs dual-mode boot reconciliation on the manager's background
+// lifecycle context so desktop startup never blocks on sidecar bring-up or large copies.
+func (m *Manager) RunStartupReconcile(listEngineHashes func(ctx context.Context) ([]string, error)) {
+	m.mu.Lock()
+	if m.closed || m.opts.Store == nil || m.opts.Store.readOnly {
+		m.mu.Unlock()
+		return
+	}
+	if !m.pollStarted {
+		m.mu.Unlock()
+		m.startPollLoop()
+		m.mu.Lock()
+	}
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.pollWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.pollWG.Done()
+		parentCtx := m.getPollCtx()
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+		defer cancel()
+		if m.isClosed() {
+			return
+		}
+		jobs, err := m.opts.Store.ListJobs(ctx)
+		if err != nil {
+			return
+		}
+		needsEngineHashes := false
+		needsLocalReconcile := false
+		for _, j := range jobs {
+			if j.Phase == PhaseDone && j.ScanPending {
+				needsLocalReconcile = true
+				continue
+			}
+			if j.Phase == PhaseCommitting || j.Phase == PhaseVerified {
+				needsEngineHashes = true
+				needsLocalReconcile = true
+				continue
+			}
+			if j.Wanted == WantedRun && (j.Phase == PhaseDownloading || j.Phase == PhaseChecking) {
+				needsEngineHashes = true
+				needsLocalReconcile = true
+			}
+		}
+		if !needsLocalReconcile {
+			return
+		}
+		var hashes []string
+		if needsEngineHashes && listEngineHashes != nil {
+			if h, hErr := listEngineHashes(ctx); hErr != nil {
+				log.Printf("transfer: startup engine list failed (category=%s)", safeErrCategory(hErr))
+			} else {
+				hashes = h
+			}
+		}
+		if m.isClosed() {
+			return
+		}
+		if _, rErr := m.Reconcile(ctx, hashes); rErr != nil {
+			log.Printf("transfer: startup reconcile failed (category=%s)", safeErrCategory(rErr))
+		}
+	}()
+}
+
+func (m *Manager) pollOnce(ctx context.Context) {
+	m.mu.Lock()
+	skip := m.closed || m.suspended
+	m.mu.Unlock()
+	if skip || m.opts.Store == nil || m.opts.Engine == nil || m.opts.Store.readOnly {
+		return
+	}
+	jobs, err := m.opts.Store.ListJobs(ctx)
+	if err != nil {
+		return
+	}
+
+	var legacy []torrentstream.DownloadView
+	if m.opts.Legacy != nil {
+		legacy = m.opts.Legacy.List()
+	}
+
+	for _, j := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		if j.Phase == PhaseDone && j.ScanPending {
+			m.dispatchCommit(ctx, j.ID, "scan:"+j.ID)
+			continue
+		}
+		if j.Wanted != WantedRun || (j.Phase != PhaseDownloading && j.Phase != PhaseChecking) {
+			continue
+		}
+		if !m.poller.TryAcquire(j.ID) {
+			continue
+		}
+		pErr := m.pollJob(ctx, j)
+		m.poller.Release(j.ID, pErr)
+	}
+
+	m.mu.Lock()
+	avail := m.opts.MaxConcurrent - (m.activeSlotCountLocked(jobs, legacy) + m.inFlightAddCnt)
+	canDispatch := !m.closed && !m.suspended && avail > 0
+	m.mu.Unlock()
+	if !canDispatch || !hasQueuedRunnable(jobs) {
+		return
+	}
+	queued, qErr := m.opts.Store.ListQueuedFIFO(ctx)
+	if qErr != nil {
+		return
+	}
+	dispatched := 0
+	for _, q := range queued {
+		if ctx.Err() != nil || dispatched >= avail {
+			return
+		}
+		if m.dispatchStartCandidate(ctx, q) {
+			dispatched++
+		}
+	}
+}
+
+func (m *Manager) dispatchCommit(ctx context.Context, jobID string, key string) {
+	if !m.poller.TryAcquire(key) {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		m.poller.Release(key, nil)
+		return
+	}
+	m.pollWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.pollWG.Done()
+		var cErr error
+		defer func() {
+			if cErr == nil {
+				m.poller.Forget(key)
+				m.poller.Forget(jobID)
+				m.diagnostics.Reset(jobID)
+			} else {
+				m.poller.Release(key, cErr)
+			}
+		}()
+		committed, err := m.CommitJob(ctx, jobID)
+		cErr = err
+		if err != nil {
+			log.Printf("transfer: commit task failed for %s (category=%s)", jobID, safeErrCategory(err))
+			return
+		}
+		if committed.Phase == PhaseDone {
+			m.mu.Lock()
+			m.clearLiveActiveMetricsLocked(jobID)
+			m.mu.Unlock()
+		}
+	}()
+}
+
+func (m *Manager) dispatchStartCandidate(ctx context.Context, q Job) bool {
+	key := "start:" + q.ID
+	if !m.poller.TryAcquire(key) {
+		return false
+	}
+	m.mu.Lock()
+	if m.closed || m.suspended {
+		m.mu.Unlock()
+		m.poller.Release(key, nil)
+		return false
+	}
+	m.pollWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.pollWG.Done()
+		err := m.tryStartCandidate(ctx, q)
+		m.poller.Release(key, err)
+	}()
+	return true
+}
+
+func hasQueuedRunnable(jobs []Job) bool {
+	for _, j := range jobs {
+		if j.Wanted == WantedRun && j.Phase == PhaseQueued {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) pollJob(ctx context.Context, j Job) error {
+	if m.poller.IsInFlight("start:" + j.ID) {
+		return nil
+	}
+	engID, has, err := m.resolveEngineID(ctx, j)
+	if err != nil {
+		return err
+	}
+	if !has {
+		m.requeueIfMissing(ctx, j)
+		return nil
+	}
+	lp, exists, err := m.opts.Engine.Stats(ctx, engID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		m.mu.Lock()
+		delete(m.engineIDByJob, j.ID)
+		m.mu.Unlock()
+		m.requeueIfMissing(ctx, j)
+		return nil
+	}
+
+	unlock := m.lockHash(j.InfoHash)
+	cur, ok, err := m.opts.Store.GetJob(ctx, j.ID)
+	if err != nil || !ok || cur.Generation != j.Generation || cur.Wanted != WantedRun {
+		unlock()
+		return err
+	}
+	if cur.Phase != PhaseDownloading && cur.Phase != PhaseChecking {
+		unlock()
+		return nil
+	}
+	if lp.Error != "" && ClassifyEngineError(lp.Error) == ErrCodeDiskFull {
+		_, _ = m.opts.Store.SetJobError(ctx, cur.ID, cur.Generation, ErrCodeDiskFull)
+	}
+	diag := m.diagnostics.Observe(StallSample{
+		JobID:           cur.ID,
+		Phase:           cur.Phase,
+		BytesDone:       lp.BytesDone,
+		LivePeers:       lp.Peers,
+		ConnectingPeers: lp.ConnectingPeers,
+		QueuedPeers:     lp.QueuedPeers,
+		Suspended:       m.isSuspended(),
+		TrackerFailed:   ClassifyEngineError(lp.Error) == ErrCodeTrackerUnreachable,
+		DiskFull:        ClassifyEngineError(lp.Error) == ErrCodeDiskFull,
+	})
+	if diag.ErrorCode != "" && lp.Error == "" {
+		lp.Error = diag.Hint
+	}
+	m.mu.Lock()
+	m.live[cur.ID] = lp
+	m.mu.Unlock()
+	shouldCommit := lp.Finished && lp.TotalBytes > 0
+	unlock()
+
+	if shouldCommit {
+		m.dispatchCommit(ctx, cur.ID, "commit:"+cur.ID)
+	}
+	return nil
+}
+
+func (m *Manager) requeueIfMissing(ctx context.Context, j Job) {
+	if m.isClosed() || !m.hasValidSourceRef(j) || m.poller.IsInFlight("start:"+j.ID) {
+		return
+	}
+	unlock := m.lockHash(j.InfoHash)
+	defer unlock()
+	if m.isClosed() {
+		return
+	}
+	m.mu.Lock()
+	_, registered := m.engineIDByJob[j.ID]
+	m.mu.Unlock()
+	if registered {
+		return
+	}
+	cur, ok, err := m.opts.Store.GetJob(ctx, j.ID)
+	if err != nil || !ok || cur.Generation != j.Generation || cur.Wanted != WantedRun {
+		return
+	}
+	if cur.Phase != PhaseDownloading && cur.Phase != PhaseChecking {
+		return
+	}
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	_, _ = m.opts.Store.TransitionJob(rbCtx, cur.ID, cur.Generation, WantedRun, PhaseQueued, "", true)
+	cancel()
+}
+
+func (m *Manager) isSuspended() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.suspended
+}
+
+// Close stops background polling, closes legacy downloader and SQLite store cleanly.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.closed {
@@ -1076,7 +1602,18 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
+	cancel := m.pollCancel
+	m.pollCancel = nil
+	onClose := m.opts.OnClose
 	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	m.pollWG.Wait()
+	if onClose != nil {
+		onClose()
+	}
 
 	var firstErr error
 	if m.opts.Legacy != nil {

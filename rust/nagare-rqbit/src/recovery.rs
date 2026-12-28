@@ -3,6 +3,55 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 const MAX_SEEN_OPS: usize = 4096;
+const MAX_RECONCILE_PERMITS: usize = 4096;
+const MAX_JOB_ID_BYTES: usize = 64;
+
+/// Validates a job identifier so it is a safe single lowercase path segment
+/// across Unix and Windows (rejecting reserved DOS device names).
+pub fn is_valid_job_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_JOB_ID_BYTES {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return false;
+    }
+    !is_windows_reserved_name(id)
+}
+
+fn is_windows_reserved_name(s: &str) -> bool {
+    matches!(
+        s,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +124,7 @@ pub struct RecoveryState {
     phase: RecoveryPhase,
     permits_by_hash: HashMap<String, ReconcilePermit>,
     historical_job_by_hash: HashMap<String, String>,
+    historical_hash_by_job: HashMap<String, String>,
     highest_generation: HashMap<String, u64>,
     inflight_ops: HashSet<String>,
     seen_ops: HashSet<String>,
@@ -88,6 +138,7 @@ impl RecoveryState {
             phase: RecoveryPhase::AwaitingReconcile,
             permits_by_hash: HashMap::new(),
             historical_job_by_hash: HashMap::new(),
+            historical_hash_by_job: HashMap::new(),
             highest_generation: HashMap::new(),
             inflight_ops: HashSet::new(),
             seen_ops: HashSet::new(),
@@ -110,6 +161,11 @@ impl RecoveryState {
         if req.instance != self.instance {
             return Err(RecoveryError::InstanceMismatch);
         }
+        if req.permits.len() > MAX_RECONCILE_PERMITS {
+            return Err(RecoveryError::InvalidPermit(
+                "too many reconcile permits".to_owned(),
+            ));
+        }
 
         let mut next_by_hash: HashMap<String, ReconcilePermit> =
             HashMap::with_capacity(req.permits.len());
@@ -120,8 +176,8 @@ impl RecoveryState {
             permit.infohash = permit.infohash.trim().to_ascii_lowercase();
             permit.wanted = permit.wanted.trim().to_ascii_lowercase();
 
-            if permit.job_id.is_empty() {
-                return Err(RecoveryError::InvalidPermit("empty jobId".to_owned()));
+            if !is_valid_job_id(&permit.job_id) {
+                return Err(RecoveryError::InvalidPermit("invalid jobId".to_owned()));
             }
             if !is_valid_infohash(&permit.infohash) {
                 return Err(RecoveryError::InvalidPermit("invalid infohash".to_owned()));
@@ -150,6 +206,13 @@ impl RecoveryState {
                     "infohash mapped to different jobId".to_owned(),
                 ));
             }
+            if let Some(prev_hash) = self.historical_hash_by_job.get(&permit.job_id)
+                && prev_hash != &permit.infohash
+            {
+                return Err(RecoveryError::Conflict(
+                    "jobId mapped to different infohash".to_owned(),
+                ));
+            }
             if let Some(prev) = self.permits_by_hash.get(&permit.infohash)
                 && permit.generation < prev.generation
             {
@@ -169,6 +232,8 @@ impl RecoveryState {
         for (hash, permit) in &next_by_hash {
             self.historical_job_by_hash
                 .insert(hash.clone(), permit.job_id.clone());
+            self.historical_hash_by_job
+                .insert(permit.job_id.clone(), hash.clone());
             self.highest_generation
                 .insert(format!("download:{hash}"), permit.generation);
         }

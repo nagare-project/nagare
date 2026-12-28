@@ -101,12 +101,12 @@ func (a *V2DownloadAdapter) ListOnly(ctx context.Context, body []byte, isMagnet 
 	return a.decodeAddResult(raw, false)
 }
 
-func (a *V2DownloadAdapter) Add(ctx context.Context, body []byte, isMagnet bool, onlyFiles []int, paused bool) (*EngineAddResult, error) {
+func (a *V2DownloadAdapter) Add(ctx context.Context, body []byte, isMagnet bool, onlyFiles []int, paused bool, jobID string) (*EngineAddResult, error) {
 	baseURL, c, err := a.ensure(ctx)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := c.AddTorrent(ctx, baseURL, rqbit.V2ScopeDownload, body, isMagnet, false, onlyFiles)
+	raw, err := c.AddDownloadTorrent(ctx, baseURL, body, isMagnet, false, onlyFiles, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -207,6 +207,33 @@ func (a *V2DownloadAdapter) Exists(ctx context.Context, infohash string) (int, b
 	return 0, false, nil
 }
 
+// ListInfoHashes returns lowercase infohashes currently registered in /download.
+func (a *V2DownloadAdapter) ListInfoHashes(ctx context.Context) ([]string, error) {
+	baseURL, c, err := a.ensure(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.ListTorrents(ctx, baseURL, rqbit.V2ScopeDownload)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Torrents []struct {
+			InfoHash string `json:"info_hash"`
+		} `json:"torrents"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("decode v2 download list: %w", err)
+	}
+	hashes := make([]string, 0, len(list.Torrents))
+	for _, t := range list.Torrents {
+		if h := strings.ToLower(strings.TrimSpace(t.InfoHash)); h != "" {
+			hashes = append(hashes, h)
+		}
+	}
+	return hashes, nil
+}
+
 func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgress, bool, error) {
 	baseURL, c, err := a.ensure(ctx)
 	if err != nil {
@@ -223,6 +250,7 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 	var st struct {
 		ProgressBytes uint64  `json:"progress_bytes"`
 		TotalBytes    uint64  `json:"total_bytes"`
+		Finished      bool    `json:"finished"`
 		Error         *string `json:"error"`
 		Live          *struct {
 			DownloadSpeed struct {
@@ -233,6 +261,8 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 				PeerStats struct {
 					Live        uint32 `json:"live"`
 					LiveSeeders uint32 `json:"live_seeders"`
+					Connecting  uint32 `json:"connecting"`
+					Queued      uint32 `json:"queued"`
 				} `json:"peer_stats"`
 			} `json:"snapshot"`
 		} `json:"live"`
@@ -249,6 +279,7 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 	lp := LiveProgress{
 		BytesDone:  clampInt64(st.ProgressBytes),
 		TotalBytes: clampInt64(st.TotalBytes),
+		Finished:   st.Finished,
 	}
 	if st.Error != nil {
 		lp.Error = c.SanitizeText(*st.Error)
@@ -256,6 +287,8 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 	if st.Live != nil {
 		lp.Peers = int(st.Live.Snapshot.PeerStats.Live)
 		lp.Seeders = int(st.Live.Snapshot.PeerStats.LiveSeeders)
+		lp.ConnectingPeers = int(st.Live.Snapshot.PeerStats.Connecting)
+		lp.QueuedPeers = int(st.Live.Snapshot.PeerStats.Queued)
 		mbps := st.Live.DownloadSpeed.Mbps
 		if mbps > 0 && !math.IsNaN(mbps) && !math.IsInf(mbps, 0) {
 			bps := mbps * 1024 * 1024

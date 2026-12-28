@@ -411,6 +411,61 @@ fn ensure_non_symlink_dir(dir: &Path, label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ensure_single_child_dir_nofollow(
+    parent: &Path,
+    name: &str,
+    label: &str,
+) -> anyhow::Result<PathBuf> {
+    let child = parent.join(name);
+    match fs::symlink_metadata(&child) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("{label} must be a real non-symlink directory");
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&child) {
+            Ok(()) => {}
+            Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(create_err) => return Err(create_err).with_context(|| format!("create {label}")),
+        },
+        Err(err) => return Err(err).with_context(|| format!("inspect {label}")),
+    }
+    verify_dir_nofollow(&child, label)?;
+    Ok(child)
+}
+
+fn verify_dir_nofollow(dir: &Path, label: &str) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("stat {label}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("{label} must be a real non-symlink directory");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | unix_o_nofollow() | libc::O_CLOEXEC)
+            .open(dir)
+            .with_context(|| format!("open {label} without following symlinks"))?;
+    }
+    Ok(())
+}
+
+impl NagareRuntime {
+    /// Creates and validates `<download_dir>/<job_id>/payload` step-by-step without
+    /// following any intermediate or leaf symbolic link.
+    pub fn ensure_job_payload_dir(&self, job_id: &str) -> anyhow::Result<PathBuf> {
+        if !crate::recovery::is_valid_job_id(job_id) {
+            bail!("invalid job identifier");
+        }
+        ensure_non_symlink_dir(&self.paths.download_dir, "download_dir")?;
+        verify_dir_nofollow(&self.paths.download_dir, "download_dir")?;
+        let job_dir =
+            ensure_single_child_dir_nofollow(&self.paths.download_dir, job_id, "job_dir")?;
+        ensure_single_child_dir_nofollow(&job_dir, "payload", "payload_dir")
+    }
+}
+
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Option<Vec<u8>>> {
     let mut opts = OpenOptions::new();
     opts.read(true);

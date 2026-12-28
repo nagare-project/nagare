@@ -72,13 +72,16 @@ func LegacyStateForPhase(phase string) string {
 
 // LiveProgress holds transient in-memory transfer metrics for a v2 job.
 type LiveProgress struct {
-	BytesDone     int64
-	TotalBytes    int64
-	Peers         int
-	Seeders       int
-	DownRate      int64
-	PendingAction string
-	Error         string
+	BytesDone       int64
+	TotalBytes      int64
+	Peers           int
+	Seeders         int
+	ConnectingPeers int
+	QueuedPeers     int
+	DownRate        int64
+	Finished        bool
+	PendingAction   string
+	Error           string
 }
 
 // ProjectJobView converts a persisted v2 Job and optional transient metrics into

@@ -166,6 +166,7 @@ func newDesktopDownloadService(
 			EnableNewV2Adds:         stErr == nil,
 			StagingBaseDir:          v2Host.DownloadDir(),
 			RateLimitArbiter:        arbiter,
+			OnClose:                 func() { v2Host.SetOnStartReconcile(nil) },
 		})
 		if err != nil {
 			if st != nil {
@@ -187,12 +188,61 @@ func newDesktopDownloadService(
 			}
 			return legacy
 		}
+		if st != nil {
+			v2Host.SetOnStartReconcile(func(ctx context.Context, baseURL string, client *rqbit.V2Client, instance string) error {
+				if mgr.IsClosed() {
+					return transfer.ErrClosed
+				}
+				mgr.ResetEngineCache()
+				jobs, err := st.ListJobs(ctx)
+				if err != nil {
+					return err
+				}
+				legacyHashes := map[string]struct{}{}
+				if legacyAPI != nil {
+					for _, lv := range legacyAPI.List() {
+						legacyHashes[strings.ToLower(strings.TrimSpace(lv.ID))] = struct{}{}
+					}
+				}
+				permits := make([]rqbit.V2ReconcilePermit, 0, len(jobs))
+				for _, j := range jobs {
+					if j.Phase == transfer.PhaseDone || j.Phase == transfer.PhaseRemoving {
+						continue
+					}
+					ih := strings.ToLower(strings.TrimSpace(j.InfoHash))
+					if ih == "" {
+						continue
+					}
+					if _, dup := legacyHashes[ih]; dup {
+						continue
+					}
+					wanted := transfer.WantedPause
+					if j.Wanted == transfer.WantedRun && (j.Phase == transfer.PhaseDownloading || j.Phase == transfer.PhaseChecking) {
+						wanted = transfer.WantedRun
+					}
+					permits = append(permits, rqbit.V2ReconcilePermit{
+						JobID:      j.ID,
+						InfoHash:   ih,
+						Generation: j.Generation,
+						Wanted:     wanted,
+					})
+				}
+				_, err = client.Reconcile(ctx, baseURL, rqbit.V2ReconcileRequest{
+					Instance: instance,
+					Permits:  permits,
+				})
+				return err
+			})
+		}
 		if hook, ok := streamRT.(interface {
 			SetOnPlaybackActive(func(active bool, gen uint64))
 		}); ok {
 			hook.SetOnPlaybackActive(mgr.OnPlaybackLease)
 		}
 		mgr.Resume()
+		if st != nil {
+			mgr.RunStartupReconcile(adapter.ListInfoHashes)
+		}
 		return mgr
 	}
 

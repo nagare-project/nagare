@@ -21,6 +21,7 @@ const (
 	V2ExpectedHashHeader = "X-Nagare-Expected-Hash"
 	V2GenerationHeader   = "X-Nagare-Generation"
 	V2OpIDHeader         = "X-Nagare-Op-Id"
+	V2JobIDHeader        = "X-Nagare-Job-Id"
 
 	v2InstanceRandomBytes = 16
 	v2TokenRandomBytes    = 32
