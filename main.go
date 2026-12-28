@@ -461,7 +461,7 @@ func buildServices(configDir string, window bool) (*services, error) {
 			AutoUpdateTrackers: func() bool { return !st.TorrentConfig().DisableAutoUpdateTrackers },
 		})
 		v2Host, _ := sharedV2Host.(*rqbit.V2RuntimeHost)
-		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, rootFn, lib.IncludeDownloadsAndWait)
+		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait)
 	}
 
 	// 磁力源规则：零内置，规则目录空就是空；来源由用户在设置里指定（A3 / 红线 1）。

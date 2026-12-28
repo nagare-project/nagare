@@ -199,6 +199,12 @@ func goldenDownloads() []torrentstream.DownloadView {
 			Title: "没人分享的老番", Root: "/home/viewer/Downloads/nagare", State: store.DownloadFailed,
 			Error: "等了 10 分钟仍然没有找到分享者", AddedAt: added - 7_200_000,
 		}},
+		{Download: store.Download{
+			ID: "1111222233334444555566667777888899990000", Magnet: "magnet:?xt=urn:btih:1111222233334444555566667777888899990000",
+			Title: "[Sub] Example Pack [01-12]", Name: "Example Pack", Root: "/home/viewer/Downloads/nagare",
+			State: store.DownloadDownloading, Size: 12 << 30, AddedAt: added - 900_000,
+		}, BytesDone: 4 << 30, Phase: "paused", ErrorCode: "ERR_DISK_FULL", PendingAction: "pausing",
+			CanPause: true, CanResume: true, CanSelect: true, SelectionRev: 2, Exported: true},
 	}
 }
 

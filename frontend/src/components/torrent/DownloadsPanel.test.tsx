@@ -313,4 +313,48 @@ describe('磁力下载页主列表（DownloadsPanel）', () => {
     expect(window.localStorage.getItem(SEEN_COMPLETED_AT_KEY)).toBe('5000')
     await unmount()
   })
+
+  it('renders v2 paused and blocked committing controls from capability flags', async () => {
+    vi.mocked(fetchDownloads).mockResolvedValue({
+      dir: '/downloads',
+      downloads: [
+        task({
+          id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          title: 'Paused Show',
+          state: 'downloading',
+          phase: 'paused',
+          canPause: false,
+          canResume: true,
+          canSelect: true,
+          selectionRev: 1,
+          size: 1000,
+          bytesDone: 500,
+        }),
+        task({
+          id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          title: 'Blocked Commit Show',
+          state: 'downloading',
+          phase: 'committing',
+          errorCode: 'ERR_TARGET_CONFLICT',
+          canPause: false,
+          canResume: true,
+          canSelect: false,
+          size: 1000,
+          bytesDone: 1000,
+        }),
+      ],
+    })
+    vi.mocked(fetchLibrary).mockResolvedValue({ folders: [], clusters: [], continueWatching: [], scannedAt: 0 } as LibraryData)
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    await act(async () => { await Promise.resolve() })
+    const text = container.textContent ?? ''
+    expect(text).toContain('已暂停')
+    expect(text).toContain('继续')
+    expect(text).toContain('选集')
+    expect(text).toContain('入库受阻')
+    expect(text).toContain('重试入库')
+    expect(text).not.toContain('100%')
+    await unmount()
+  })
 })

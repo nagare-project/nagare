@@ -9,6 +9,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nagare-project/nagare/internal/library"
 	"github.com/nagare-project/nagare/internal/store"
@@ -111,6 +112,7 @@ func newDesktopDownloadService(
 	dataDir string,
 	legacy *torrentstream.Downloader,
 	v2Host *rqbit.V2RuntimeHost,
+	streamRT torrentstream.Runtime,
 	rootFn func() string,
 	includeDownloadsAndWait func(ctx context.Context, root string) error,
 ) downloadService {
@@ -136,6 +138,24 @@ func newDesktopDownloadService(
 			u, c, _, err := v2Host.EnsureStarted(ctx)
 			return u, c, err
 		})
+		arbiter := transfer.NewRateLimitArbiter(func(target transfer.RateLimitTarget) {
+			if target.PauseDownload {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			u, c, _, err := v2Host.EnsureStarted(ctx)
+			if err != nil {
+				log.Printf("磁力限速：无法连接下载引擎：%v", err)
+				return
+			}
+			if err := c.SetDownloadRateLimit(ctx, u, rqbit.V2RateLimitRequest{
+				DownloadBPS: target.DownBps,
+				UploadBPS:   target.UpBps,
+			}); err != nil {
+				log.Printf("磁力限速：下发限速失败：%v", err)
+			}
+		})
 		mgr, err := transfer.NewManager(transfer.ManagerOptions{
 			Store:                   st,
 			StoreErr:                stErr,
@@ -145,6 +165,7 @@ func newDesktopDownloadService(
 			IncludeDownloadsAndWait: includeDownloadsAndWait,
 			EnableNewV2Adds:         stErr == nil,
 			StagingBaseDir:          v2Host.DownloadDir(),
+			RateLimitArbiter:        arbiter,
 		})
 		if err != nil {
 			if st != nil {
@@ -165,6 +186,11 @@ func newDesktopDownloadService(
 				legacy.Resume()
 			}
 			return legacy
+		}
+		if hook, ok := streamRT.(interface {
+			SetOnPlaybackActive(func(active bool, gen uint64))
+		}); ok {
+			hook.SetOnPlaybackActive(mgr.OnPlaybackLease)
 		}
 		mgr.Resume()
 		return mgr

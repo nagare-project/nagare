@@ -536,6 +536,64 @@ class NagareApiClient(
         executeAndCheck(request)
     }
 
+    suspend fun getDownloadFiles(id: String): DownloadFilesResponse {
+        require(id.isNotBlank()) { "download id must not be blank" }
+        val ep = requireEndpoint()
+        val url = buildUrl(ep.baseUrl, "/api/downloads", emptyMap())
+            .newBuilder()
+            .addPathSegment(id)
+            .addPathSegment("files")
+            .build()
+        val request = baseRequestBuilder(ep, url).get().build()
+        return executeAndDecode(request, DownloadFilesResponse.serializer())
+    }
+
+    suspend fun pauseDownload(id: String): DownloadTask {
+        require(id.isNotBlank()) { "download id must not be blank" }
+        val ep = requireEndpoint()
+        val url = buildUrl(ep.baseUrl, "/api/downloads", emptyMap())
+            .newBuilder()
+            .addPathSegment(id)
+            .addPathSegment("pause")
+            .build()
+        val request = baseRequestBuilder(ep, url)
+            .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return executeAndDecode(request, AddDownloadResponse.serializer()).download
+    }
+
+    suspend fun resumeDownload(id: String): DownloadTask {
+        require(id.isNotBlank()) { "download id must not be blank" }
+        val ep = requireEndpoint()
+        val url = buildUrl(ep.baseUrl, "/api/downloads", emptyMap())
+            .newBuilder()
+            .addPathSegment(id)
+            .addPathSegment("resume")
+            .build()
+        val request = baseRequestBuilder(ep, url)
+            .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return executeAndDecode(request, AddDownloadResponse.serializer()).download
+    }
+
+    suspend fun updateDownloadSelection(id: String, selectionRev: Int, onlyFiles: List<Int>): DownloadTask {
+        require(id.isNotBlank()) { "download id must not be blank" }
+        val ep = requireEndpoint()
+        val url = buildUrl(ep.baseUrl, "/api/downloads", emptyMap())
+            .newBuilder()
+            .addPathSegment(id)
+            .addPathSegment("selection")
+            .build()
+        val payload = json.encodeToString(
+            UpdateDownloadSelectionRequest.serializer(),
+            UpdateDownloadSelectionRequest(selectionRev = selectionRev, onlyFiles = onlyFiles),
+        )
+        val request = baseRequestBuilder(ep, url)
+            .put(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return executeAndDecode(request, AddDownloadResponse.serializer()).download
+    }
+
     // ---------- Mobile Danmaku / Progress / Episode Nav ----------
 
     suspend fun getMobileDanmaku(fileId: String): MobileDanmakuResponse =

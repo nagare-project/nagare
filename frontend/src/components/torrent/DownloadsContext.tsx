@@ -43,6 +43,9 @@ export interface DownloadsContextValue {
 const DownloadsContext = createContext<DownloadsContextValue | null>(null)
 
 function isTaskActive(task: DownloadTask): boolean {
+  if (task.phase !== undefined) {
+    return task.phase !== 'paused' && task.phase !== 'done' && task.phase !== 'failed'
+  }
   return task.state === 'metadata' || task.state === 'downloading'
 }
 

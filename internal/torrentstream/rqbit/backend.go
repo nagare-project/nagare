@@ -41,8 +41,9 @@ type Backend struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
-	prepMu  sync.Mutex
-	leaseMu sync.Mutex
+	prepMu    sync.Mutex
+	leaseMu   sync.Mutex
+	leaseCbMu sync.Mutex
 
 	mu          sync.Mutex
 	cfg         torrentstream.Config

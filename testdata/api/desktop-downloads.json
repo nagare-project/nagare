@@ -47,6 +47,28 @@
         "peers": 0,
         "seeders": 0,
         "downRate": 0
+      },
+      {
+        "id": "1111222233334444555566667777888899990000",
+        "magnet": "magnet:?xt=urn:btih:1111222233334444555566667777888899990000",
+        "title": "[Sub] Example Pack [01-12]",
+        "name": "Example Pack",
+        "root": "/home/viewer/Downloads/nagare",
+        "state": "downloading",
+        "size": 12884901888,
+        "addedAt": 1792050300000,
+        "bytesDone": 4294967296,
+        "peers": 0,
+        "seeders": 0,
+        "downRate": 0,
+        "phase": "paused",
+        "errorCode": "ERR_DISK_FULL",
+        "pendingAction": "pausing",
+        "canPause": true,
+        "canResume": true,
+        "canSelect": true,
+        "selectionRev": 2,
+        "exported": true
       }
     ]
   }

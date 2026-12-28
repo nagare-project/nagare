@@ -937,6 +937,41 @@ data class DownloadTask(
     val peers: Int = 0,
     val seeders: Int = 0,
     val downRate: Long = 0L,
+    val phase: String? = null,
+    val errorCode: String? = null,
+    val pendingAction: String? = null,
+    val canPause: Boolean = false,
+    val canResume: Boolean = false,
+    val canSelect: Boolean = false,
+    val selectionRev: Int = 0,
+    val exported: Boolean = false,
+) {
+    val isActive: Boolean
+        get() = when (phase) {
+            "paused", "done", "failed" -> false
+            null -> state == "metadata" || state == "downloading"
+            else -> true
+        }
+}
+
+@Serializable
+data class DownloadFileItem(
+    val fileIdx: Int,
+    val name: String,
+    val length: Long,
+    val selected: Boolean,
+)
+
+@Serializable
+data class DownloadFilesResponse(
+    val selectionRev: Int = 0,
+    val files: List<DownloadFileItem> = emptyList(),
+)
+
+@Serializable
+data class UpdateDownloadSelectionRequest(
+    val selectionRev: Int,
+    val onlyFiles: List<Int>,
 )
 
 @Serializable

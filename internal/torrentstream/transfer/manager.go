@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
@@ -63,17 +64,20 @@ type ManagerOptions struct {
 	AllowReadOnlyV2         bool
 	ResolveInfoHash         func(req torrentstream.DownloadRequest) (infohash string, body []byte, isMagnet bool, title string, err error)
 	OnCompleteRemove        func(job Job)
+	RateLimitArbiter        *RateLimitArbiter
 }
 
 // Manager composes legacy *torrentstream.Downloader jobs with SQLite-backed v2 jobs.
 type Manager struct {
-	opts ManagerOptions
+	opts        ManagerOptions
+	arbiter     *RateLimitArbiter
+	diagnostics *StallMonitor
 
 	mu             sync.Mutex
 	owners         map[string]OwnerKind
 	live           map[string]LiveProgress
 	engineIDByJob  map[string]int
-	hashLocks      map[string]*sync.Mutex
+	hashShards     [64]sync.Mutex
 	suspended      bool
 	closed         bool
 	inFlightAddCnt int
@@ -88,12 +92,17 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.ResolveInfoHash == nil {
 		opts.ResolveInfoHash = defaultResolveInfoHash
 	}
+	arbiter := opts.RateLimitArbiter
+	if arbiter == nil {
+		arbiter = NewRateLimitArbiter(nil)
+	}
 	m := &Manager{
 		opts:          opts,
+		arbiter:       arbiter,
+		diagnostics:   NewStallMonitor(),
 		owners:        map[string]OwnerKind{},
 		live:          map[string]LiveProgress{},
 		engineIDByJob: map[string]int{},
-		hashLocks:     map[string]*sync.Mutex{},
 	}
 	if err := m.reloadOwnership(context.Background()); err != nil && opts.StoreErr == nil {
 		return nil, err
@@ -121,15 +130,11 @@ func defaultResolveInfoHash(req torrentstream.DownloadRequest) (string, []byte, 
 
 func (m *Manager) lockHash(infohash string) func() {
 	h := strings.ToLower(strings.TrimSpace(infohash))
-	m.mu.Lock()
-	lk := m.hashLocks[h]
-	if lk == nil {
-		lk = &sync.Mutex{}
-		m.hashLocks[h] = lk
-	}
-	m.mu.Unlock()
-	lk.Lock()
-	return lk.Unlock
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(h))
+	shard := &m.hashShards[hasher.Sum32()%uint32(len(m.hashShards))]
+	shard.Lock()
+	return shard.Unlock
 }
 
 func (m *Manager) reloadOwnership(ctx context.Context) error {
@@ -679,6 +684,10 @@ func (m *Manager) PauseJob(ctx context.Context, id string) (torrentstream.Downlo
 		return torrentstream.DownloadView{}, readOnlyErr("transfer.pause", "只读兼容模式下无法暂停任务")
 	}
 	if j.Phase == PhasePaused && j.Wanted == WantedPause {
+		// Re-send Engine.Pause idempotently so retries heal any prior DB/engine divergence.
+		if engID, has, rErr := m.resolveEngineID(ctx, j); rErr == nil && has && m.opts.Engine != nil {
+			_ = m.opts.Engine.Pause(ctx, engID, j.InfoHash, j.Generation)
+		}
 		return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
 	}
 	if j.Phase == PhaseCommitting || j.Phase == PhaseDone || j.Phase == PhaseRemoving {
@@ -895,6 +904,29 @@ func (m *Manager) UpdateSelection(ctx context.Context, id string, expectedRev in
 	return ProjectJobView(updated, m.liveSnapshot(updated.ID), false), nil
 }
 
+// DownloadFiles returns the job's selection revision and safe file view list
+// (original file indices, display relative paths, never private absolute paths).
+func (m *Manager) DownloadFiles(ctx context.Context, id string) (int, []torrentstream.DownloadFileView, error) {
+	rev, files, err := m.ListFiles(ctx, id)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := make([]torrentstream.DownloadFileView, 0, len(files))
+	for _, f := range files {
+		cleanRel, sErr := SanitizeRelativePath(f.RelativePath)
+		if sErr != nil {
+			continue
+		}
+		out = append(out, torrentstream.DownloadFileView{
+			FileIdx:  f.FileIdx,
+			Name:     cleanRel,
+			Length:   f.ByteLength,
+			Selected: f.Selected,
+		})
+	}
+	return rev, out, nil
+}
+
 // ListFiles returns the job's selection revision and file list (original indices, no private paths).
 func (m *Manager) ListFiles(ctx context.Context, id string) (int, []JobFile, error) {
 	if m.isClosed() {
@@ -1057,12 +1089,38 @@ func (m *Manager) Close() error {
 			firstErr = err
 		}
 	}
+	if m.arbiter != nil {
+		m.arbiter.Close()
+	}
 	return firstErr
 }
 
 // ErrConflictStatus helper reports whether err represents a 409 conflict.
 func ErrConflictStatus(err error) bool {
 	return errors.Is(err, ErrConflict)
+}
+
+// OnPlaybackLease connects torrent playback generation leases to the
+// download-scope RateLimitArbiter. Local file playback never invokes this.
+func (m *Manager) OnPlaybackLease(active bool, gen uint64) {
+	if m == nil || m.arbiter == nil {
+		return
+	}
+	if active {
+		m.arbiter.AcquirePlaybackLease(gen)
+		return
+	}
+	m.arbiter.ReleasePlaybackLease(gen)
+}
+
+// RateLimitArbiter returns the manager's bandwidth arbiter.
+func (m *Manager) RateLimitArbiter() *RateLimitArbiter {
+	return m.arbiter
+}
+
+// Diagnostics returns the manager's stall diagnostics monitor.
+func (m *Manager) Diagnostics() *StallMonitor {
+	return m.diagnostics
 }
 
 // FormatJobError returns a short safe message for logs/diagnostics.

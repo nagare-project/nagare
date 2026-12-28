@@ -369,30 +369,54 @@ func deleteTorrentWithHash(ctx context.Context, api streamAPI, baseURL string, i
 	return api.DeleteTorrent(ctx, baseURL, id)
 }
 
-func notifyPlaybackLease(b *Backend, s *session, active bool, gen uint64) {
-	if b == nil || b.onPlaybackActive == nil {
+// SetOnPlaybackActive installs or clears the playback-lease callback safely.
+// Called by dual-mode host wiring after the download manager is constructed.
+func (b *Backend) SetOnPlaybackActive(fn func(active bool, gen uint64)) {
+	if b == nil {
 		return
 	}
 	b.leaseMu.Lock()
-	defer b.leaseMu.Unlock()
+	b.onPlaybackActive = fn
+	b.leaseMu.Unlock()
+}
+
+func notifyPlaybackLease(b *Backend, s *session, active bool, gen uint64) {
+	if b == nil {
+		return
+	}
+	// Serialize callback delivery strictly without holding leaseMu across external code
+	// (prevents Acquire(gen) from landing after Release(gen) while keeping SetOnPlaybackActive non-blocking).
+	b.leaseCbMu.Lock()
+	defer b.leaseCbMu.Unlock()
+
+	b.leaseMu.Lock()
+	cb := b.onPlaybackActive
+	if cb == nil {
+		b.leaseMu.Unlock()
+		return
+	}
 	if active {
 		if s == nil || s.isClosed() || b.currentSession() != s {
+			b.leaseMu.Unlock()
 			return
 		}
 		if s.leaseActive {
+			b.leaseMu.Unlock()
 			return
 		}
 		s.leaseActive = true
 	} else {
 		if s == nil || !s.leaseActive {
+			b.leaseMu.Unlock()
 			return
 		}
 		s.leaseActive = false
 	}
+	b.leaseMu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("torrent: playback lease hook panicked: %v", r)
 		}
 	}()
-	b.onPlaybackActive(active, gen)
+	cb(active, gen)
 }

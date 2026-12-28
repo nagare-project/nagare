@@ -97,6 +97,14 @@ type DownloadRequest struct {
 }
 
 // DownloadView 是界面看的一条任务：持久化的记录，加上正在下的那几条的实时进度。
+// DownloadFileView exposes a safe, non-private view of one file inside a download job.
+type DownloadFileView struct {
+	FileIdx  int    `json:"fileIdx"`
+	Name     string `json:"name"`
+	Length   int64  `json:"length"`
+	Selected bool   `json:"selected"`
+}
+
 type DownloadView struct {
 	store.Download
 	BytesDone     int64  `json:"bytesDone"`
