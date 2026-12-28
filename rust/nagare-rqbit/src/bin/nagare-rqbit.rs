@@ -23,7 +23,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // Never log startup config JSON or tokens.
-            let _ = writeln!(std::io::stderr(), "nagare-rqbit: {err}");
+            let _ = writeln!(std::io::stderr(), "nagare-rqbit: {err:#}");
             ExitCode::FAILURE
         }
     }

@@ -51,6 +51,18 @@ elif [ -n "$rqbit_version" ] && [ "${NAGARE_ALLOW_MISSING_RQBIT:-0}" != "1" ]; t
   echo "rqbit.lock 已钉版本（${rqbit_version}），但缺少 $rqbit_dir/rqbit.exe；先跑 scripts/release/fetch-rqbit.sh windows amd64" >&2
   exit 1
 fi
+# 可选捆绑新版双会话运行时 nagare-rqbit.exe（与旧 rqbit.exe 分离）
+v2_exe_default="$root/rust/nagare-rqbit/target/release/nagare-rqbit.exe"
+v2_exe="${NAGARE_RQBIT_V2_WIN_BIN:-$v2_exe_default}"
+if [ -n "${NAGARE_RQBIT_V2_WIN_BIN:-}" ]; then
+  if [ -L "$v2_exe" ] || [ ! -f "$v2_exe" ]; then
+    echo "NAGARE_RQBIT_V2_WIN_BIN 无效或缺失：${v2_exe}" >&2
+    exit 1
+  fi
+fi
+if [ ! -L "$v2_exe" ] && [ -f "$v2_exe" ]; then
+  cp -- "$v2_exe" "$stage/nagare-rqbit.exe"
+fi
 # WebView2 Evergreen Bootstrapper（fetch-webview2.sh 钉了 sha256）：两处注册表都没有运行时，安装时才跑它
 webview2="$root/dist/webview2/MicrosoftEdgeWebview2Setup.exe"
 [ -f "$webview2" ] || { echo "缺少 $webview2，先跑 scripts/windows/fetch-webview2.sh" >&2; exit 1; }

@@ -108,7 +108,7 @@ jobs:
           if match '^(frontend/|tools/uismoke/|design/|testdata/api/|internal/(httpserver|random)/|go\.(mod|sum)$|\.github/workflows/ci\.yml$)'; then
             ui_smoke=true
           fi
-          if match '^([^/]+\.go$|go\.(mod|sum)$|internal/|tools/|testdata/|design/|DESIGN\.md$|ios/|frontend/src/styles/tokens\.css$|web/\.gitkeep$|packaging/|scripts/ci/|scripts/windows/gen-winres\.sh$|scripts/macos/build-app\.sh$|scripts/release/(fetch-rqbit\.sh|rqbit\.lock)$|rsrc_windows_.*\.syso$|\.goreleaser\.yaml$|\.github/workflows/ci\.yml$)'; then
+          if match '^([^/]+\.go$|go\.(mod|sum)$|internal/|tools/|testdata/|design/|DESIGN\.md$|ios/|rust/|frontend/src/styles/tokens\.css$|web/\.gitkeep$|packaging/|scripts/ci/|scripts/qa/|scripts/windows/gen-winres\.sh$|scripts/macos/build-app\.sh$|scripts/release/(fetch-rqbit\.sh|rqbit\.lock|prepare-nagare-rqbit\.sh|nagare-rqbit\.lock|patches/)|rsrc_windows_.*\.syso$|\.goreleaser\.yaml$|\.github/workflows/ci\.yml$)'; then
             go_test=true
           fi
           if match '^(go\.(mod|sum)$|main\.go$|desktop.*\.go$|winres.*\.go$|stderr_windows\.go$|rsrc_windows_.*\.syso$|internal/(mpv|tray|selfupdate|desktop|webview2)/|packaging/windows/|scripts/windows/|\.github/workflows/ci\.yml$)'; then
@@ -290,6 +290,24 @@ jobs:
             echo "rqbit.lock 未钉版本，跳过 rqbitsmoke"
           fi
           rm -rf dist/rqbit
+      - name: 运行 QA 门禁聚合器自测
+        run: scripts/qa/rqbit-gate.sh --self-test
+      - name: 校验 nagare-rqbit 补丁、单元测试与真实双会话冒烟测试（-tags rqbitv2smoke）
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            scripts/release/prepare-nagare-rqbit.sh --test-patches
+            (
+              cd rust/nagare-rqbit
+              cargo fmt -- --check
+              cargo test --locked --all-targets
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo build --locked --release --bin nagare-rqbit
+            )
+            NAGARE_RQBIT_V2_BIN="$PWD/rust/nagare-rqbit/target/release/nagare-rqbit" \
+              go test -count=1 -race -v -tags rqbitv2smoke ./internal/torrentstream/rqbit/...
+          else
+            echo "未安装 Rust 工具链，跳过 nagare-rqbit CI 检查"
+          fi
       - name: govulncheck 漏洞扫描
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
       - name: goreleaser 配置检查

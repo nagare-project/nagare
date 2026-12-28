@@ -160,6 +160,10 @@ Section "nagare" SecMain
 !if /FileExists "${SRCDIR}\rqbit.exe"
   File "${SRCDIR}\rqbit.exe"
 !endif
+  ; 可选捆绑新版双会话运行时 nagare-rqbit.exe
+!if /FileExists "${SRCDIR}\nagare-rqbit.exe"
+  File "${SRCDIR}\nagare-rqbit.exe"
+!endif
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -199,6 +203,7 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\rqbit.exe"
+  Delete "$INSTDIR\nagare-rqbit.exe"
   RMDir /r "$INSTDIR\mpv"
   RMDir /r "$INSTDIR\nagare-source"
   Delete "$INSTDIR\uninstall.exe"
