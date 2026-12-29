@@ -470,7 +470,9 @@ jobs:
       needs.nagare-rqbit.result == 'success' &&
       (needs.libmpv.result == 'success' || needs.libmpv.result == 'skipped') &&
       (needs.nagare-rqbit-macos.result == 'success' || needs.nagare-rqbit-macos.result == 'skipped')
-    runs-on: macos-latest
+    # 使用 macos-15-intel（4C/14G，支持至 2027 年末）避开 macOS arm64 runner 排队；
+    # 仍产出 universal（darwin/arm64 + darwin/amd64，minos 13.0）产物并执行完整校验。
+    runs-on: macos-15-intel
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"

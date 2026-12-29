@@ -1,7 +1,6 @@
 # macOS 的 libmpv：nagare 自己从源码构建（scripts/macos/libmpv/），不用第三方预编译包。
 # 产物是 universal（arm64 + x86_64）、minos 13.0 的一套动态库 + 命令行 mpv，以及 GPL 要求随附的
-# 完整对应源码包。两个架构都在同一台 arm64 的 runner 上串行编（x86_64 交叉编译；Intel runner 2027 年下线），
-# 避免三段 job 串行/并行争抢 macOS arm64 runner 队列。
+# 完整对应源码包。两个架构都在 arm64 的 runner 上编（x86_64 交叉编译）；Intel runner 2027 年下线。
 #
 # 每个组件单独缓存（build.sh 按组件的键判断要不要重编），所以只改 mpv 的参数时不会重编 FFmpeg。
 # 这条流水线只产出 artifact（libmpv-macos-universal / libmpv-macos-source），不发布任何东西。
@@ -41,16 +40,20 @@ env:
   HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
-  build-and-package:
-    name: 构建 + universal + 验证
+  build:
+    name: 构建（${{ matrix.arch }}）
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false # 后面会跑上游的 configure 脚本，不把 token 留在 .git/config 里
 
-      - name: 准备构建工具与 Rosetta
+      - name: 构建工具
         run: |
           brew install nasm autoconf automake libtool
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -58,11 +61,6 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           # 工作目录必须每次是同一个绝对路径：.pc 与装载名里写的是它，换了路径缓存就不能复用
           echo "LIBMPV_WORK=$RUNNER_TEMP/libmpv" >> "$GITHUB_ENV"
-          # x86_64 切片要在 Rosetta 下跑一遍
-          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            sudo softwareupdate --install-rosetta --agree-to-license
-          fi
-          arch -x86_64 /usr/bin/true && echo "Rosetta 可用"
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
 
@@ -84,58 +82,82 @@ jobs:
           path: ${{ runner.temp }}/libmpv/sources
           key: libmpv-src-${{ hashFiles('scripts/macos/libmpv/versions.lock') }}
 
-      # 取最近一次的 arm64 组件缓存；哪些组件能复用由 build.sh 按键逐个判断
-      - name: 恢复 arm64 组件缓存
+      # 取最近一次的组件缓存；哪些组件能复用由 build.sh 按键逐个判断
+      - name: 恢复组件缓存
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/libmpv/stage/arm64
-          key: libmpv-stage-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: libmpv-stage-arm64-
+          path: ${{ runner.temp }}/libmpv/stage/${{ matrix.arch }}
+          key: libmpv-stage-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: libmpv-stage-${{ matrix.arch }}-
 
-      - name: 构建（arm64）
-        id: build-arm64
-        run: scripts/macos/libmpv/build.sh --arch arm64
-
-      # 失败了也存：已经编好的组件下次直接用
-      - name: 保存 arm64 组件缓存
-        if: always() && steps.build-arm64.outputs.changed == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/libmpv/stage/arm64
-          key: libmpv-stage-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: 收集单架构产物（arm64）
-        run: |
-          scripts/macos/libmpv/package.sh thin --arch arm64
-          rm -rf "$LIBMPV_WORK/obj/arm64" "$LIBMPV_WORK/prefix/arm64"
-
-      # 取最近一次的 x86_64 组件缓存；哪些组件能复用由 build.sh 按键逐个判断
-      - name: 恢复 x86_64 组件缓存
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/libmpv/stage/x86_64
-          key: libmpv-stage-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: libmpv-stage-x86_64-
-
-      - name: 构建（x86_64）
-        id: build-x86_64
-        run: scripts/macos/libmpv/build.sh --arch x86_64
+      - name: 构建
+        id: build
+        run: scripts/macos/libmpv/build.sh --arch ${{ matrix.arch }}
 
       # 失败了也存：已经编好的组件下次直接用
-      - name: 保存 x86_64 组件缓存
-        if: always() && steps.build-x86_64.outputs.changed == 'true'
+      - name: 保存组件缓存
+        if: always() && steps.build.outputs.changed == 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/libmpv/stage/x86_64
-          key: libmpv-stage-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/libmpv/stage/${{ matrix.arch }}
+          key: libmpv-stage-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: 收集单架构产物（x86_64）
+      - name: 收集单架构产物
         run: |
-          scripts/macos/libmpv/package.sh thin --arch x86_64
-          rm -rf "$LIBMPV_WORK/obj/x86_64" "$LIBMPV_WORK/prefix/x86_64"
+          scripts/macos/libmpv/package.sh thin --arch ${{ matrix.arch }}
+          # 打成 tar 再上传：artifact 不保留文件权限
+          tar -czf "$RUNNER_TEMP/libmpv-thin-${{ matrix.arch }}.tar.gz" -C "$LIBMPV_WORK/thin" ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-thin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/libmpv-thin-${{ matrix.arch }}.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: 上传构建日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-build-logs-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/libmpv/obj/${{ matrix.arch }}/**/meson-logs/meson-log.txt
+            ${{ runner.temp }}/libmpv/obj/${{ matrix.arch }}/**/ffbuild/config.log
+            ${{ runner.temp }}/libmpv/obj/${{ matrix.arch }}/**/config.log
+            ${{ runner.temp }}/libmpv/obj/${{ matrix.arch }}/**/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ runner.temp }}/libmpv/obj/${{ matrix.arch }}/*.ini
+          retention-days: 7
+          if-no-files-found: ignore
+
+  package:
+    name: universal + 验证
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # 后面会跑上游的 configure 脚本，不把 token 留在 .git/config 里
+
+      - name: 准备
+        run: |
+          echo "LIBMPV_WORK=$RUNNER_TEMP/libmpv" >> "$GITHUB_ENV"
+          # x86_64 切片要在 Rosetta 下跑一遍
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true && echo "Rosetta 可用"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libmpv-thin-*
+          path: ${{ runner.temp }}/thin-dl
+          merge-multiple: true
 
       - name: 合成 universal
         run: |
+          mkdir -p "$LIBMPV_WORK/thin"
+          for a in arm64 x86_64; do tar -xzf "$RUNNER_TEMP/thin-dl/libmpv-thin-$a.tar.gz" -C "$LIBMPV_WORK/thin"; done
           scripts/macos/libmpv/package.sh universal "$LIBMPV_WORK/thin/arm64" "$LIBMPV_WORK/thin/x86_64" \
             "$LIBMPV_WORK/out/libmpv-macos-universal"
 
@@ -161,6 +183,13 @@ jobs:
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "$bin" -C "$LIBMPV_WORK/out" libmpv-macos-universal
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
           echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复源码缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/libmpv/sources
+          key: libmpv-src-${{ hashFiles('scripts/macos/libmpv/versions.lock') }}
+          restore-keys: libmpv-src-
 
       - name: 完整对应源码包
         id: src
@@ -223,7 +252,7 @@ jobs:
             echo "| --- | --- |"
             echo "| 二进制 tar.gz | $(du -h "${{ steps.pack.outputs.bin }}" | awk '{print $1}') |"
             echo "| 源码 tar.gz | $(du -h "${{ steps.src.outputs.src }}" | awk '{print $1}') |"
-            echo "| 解开后 Frameworks/ | $(du -sh "$out/Frameworks" | awk '{print $1}')（$(find "$out/Frameworks" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ') 个库） |"
+            echo "| 解开后 Frameworks/ | $(du -sh "$out/Frameworks" | awk '{print $1}')（$(ls "$out/Frameworks" | wc -l | tr -d ' ') 个库） |"
             echo "| 解开后 MacOS/mpv | $(du -h "$out/MacOS/mpv" | awk '{print $1}') |"
             echo
             echo '```'
@@ -231,17 +260,12 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 上传构建与验证现场（失败时）
+      - name: 上传验证现场（失败时）
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: libmpv-build-and-verify-debug
+          name: libmpv-verify-debug
           path: |
-            ${{ runner.temp }}/libmpv/obj/**/meson-logs/meson-log.txt
-            ${{ runner.temp }}/libmpv/obj/**/ffbuild/config.log
-            ${{ runner.temp }}/libmpv/obj/**/config.log
-            ${{ runner.temp }}/libmpv/obj/**/CMakeFiles/CMakeConfigureLog.yaml
-            ${{ runner.temp }}/libmpv/obj/**/*.ini
             ${{ runner.temp }}/verify
             ${{ runner.temp }}/verify.log
             ${{ runner.temp }}/libmpv/out/libmpv-macos-universal

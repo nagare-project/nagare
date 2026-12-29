@@ -579,8 +579,8 @@ jobs:
     # 不是开发期的 IINA 库：5002c52 修掉的起播死锁只在我们自己的 libmpv 上出现过。除了 vet / 测试，还跑一遍
     # 冒烟（scripts/macos/desktop-smoke.py）：开窗口、经 /api/play 起播、IPC 看 current-vo=libmpv 与
     # time-pos 在走、拖进度条、⌘Q 收尾、进度已回写。起播卡死会在 /api/play 那一步超时失败。
-    # PR 走 macos-15-intel（避开拥堵的 arm64 runner 队列，仍验证 universal libmpv + NSWindow + render API）；
-    # push main 与 workflow_dispatch 保留 macos-15（arm64）实跑覆盖。
+    # 使用 macos-15-intel（4C/14G，支持至 2027 年末）避开 macOS arm64 runner 排队；链接的仍是 universal
+    # 自建 libmpv 缓存，继续验证 NSWindow + render API + 播放/拖动/⌘Q 冒烟。
     # runner 有没有 GPU 是随机的（同 #54）：测试构建在 NAGARE_DESKTOP_TEST_SOFTWARE_GL=1 时退到苹果的软件渲染器，
     # 并给 mpv 设 gpu-sw=yes —— 只有测试构建认这个变量，正式构建只用硬件 OpenGL。
     name: macOS 桌面窗口（自建 libmpv + 冒烟）
@@ -591,7 +591,7 @@ jobs:
       needs.frontend.result == 'success' &&
       (needs.libmpv.result == 'success' || needs.libmpv.result == 'skipped') &&
       needs.changes.outputs.desktop_mac == 'true'
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
