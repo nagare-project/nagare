@@ -1,5 +1,6 @@
-# CI：先按变更路径决定需要跑哪些验证（push main / workflow_dispatch 全量跑；PR 按改动路径触发重型冒烟），
-# 前端产物 web/ 与已验证的 macOS libmpv 在未改动时从缓存复用，交叉编译与 Go 测试并行执行。
+# CI：先按变更路径决定需要跑哪些验证（PR 按改动路径触发重型冒烟；push main 仅对 macOS 桌面冒烟做路径门控，
+# 其余任务与 workflow_dispatch 全量跑），前端产物 web/ 与已验证的 macOS libmpv 在未改动时从缓存复用，
+# 交叉编译与 Go 测试并行执行。
 # 发布产物（dmg / NSIS / deb / rpm）走 release.yml；零证书方案不签名（见 README「为什么会有系统警告」）。
 name: CI
 
@@ -60,15 +61,23 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
             libmpv_changed=false
+            desktop_mac=true
             if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-              git fetch --no-tags --depth=2 origin "$BEFORE_SHA" 2>/dev/null || true
+              git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null || true
               push_changed=$(git -c core.quotePath=false diff --name-only "$BEFORE_SHA" HEAD 2>/dev/null || true)
-              if grep -Eq '^(scripts/macos/libmpv/|\.github/workflows/libmpv-macos\.yml$)' <<<"$push_changed"; then
-                libmpv_changed=true
+              if [ -n "$push_changed" ]; then
+                echo "=== push 变更文件 ==="
+                echo "$push_changed"
+                if grep -Eq '^(scripts/macos/libmpv/|\.github/workflows/libmpv-macos\.yml$)' <<<"$push_changed"; then
+                  libmpv_changed=true
+                fi
+                if ! grep -Eq '^(go\.(mod|sum)$|[^/]+\.go$|internal/(desktop|mpv|player|httpserver|tray)/|scripts/macos/|packaging/icon/|\.github/workflows/(libmpv-macos|ci)\.yml$)' <<<"$push_changed"; then
+                  desktop_mac=false
+                fi
               fi
             fi
             need_libmpv=false
-            if [ "$libmpv_changed" = "true" ] || [ "$LIBMPV_CACHE_HIT" != "true" ]; then
+            if [ "$libmpv_changed" = "true" ] || { [ "$desktop_mac" = "true" ] && [ "$LIBMPV_CACHE_HIT" != "true" ]; }; then
               need_libmpv=true
             fi
             {
@@ -78,10 +87,10 @@ jobs:
               echo "ui_smoke=true"
               echo "go_win=true"
               echo "desktop_win=true"
-              echo "desktop_mac=true"
+              echo "desktop_mac=$desktop_mac"
               echo "need_libmpv=$need_libmpv"
               echo "build=true"
-            } >> "$GITHUB_OUTPUT"
+            } | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -233,7 +242,7 @@ jobs:
         with:
           name: web-dist
           path: web
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: gofmt 检查
@@ -332,7 +341,7 @@ jobs:
         with:
           name: web-dist
           path: web
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -386,7 +395,7 @@ jobs:
     if: needs.changes.outputs.go_win == 'true'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       # torrentstream 不在列：它的同进程 seeder 集成测试在这个 runner 上退出时清不掉
@@ -423,7 +432,7 @@ jobs:
         with:
           name: web-dist
           path: web
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: 缓存 mpv 与 WebView2 bootstrapper 的下载
@@ -567,9 +576,11 @@ jobs:
   desktop-mac:
     # macOS 桌面窗口（internal/desktop，构建标签 libmpv）的 Objective-C 只有带这个标签的 cgo 构建才编得到，
     # 其余 job 都不带它。这里链接的是【发布用的那套】自建 libmpv（来自上面的 libmpv job 或同构建脚本的已验证缓存），
-    # 不是开发期的 IINA 库：5002c52 修掉的起播死锁只在我们自己的 libmpv 上出现过。除了 vet / 测试，还在 arm64 runner 上跑一遍
+    # 不是开发期的 IINA 库：5002c52 修掉的起播死锁只在我们自己的 libmpv 上出现过。除了 vet / 测试，还跑一遍
     # 冒烟（scripts/macos/desktop-smoke.py）：开窗口、经 /api/play 起播、IPC 看 current-vo=libmpv 与
     # time-pos 在走、拖进度条、⌘Q 收尾、进度已回写。起播卡死会在 /api/play 那一步超时失败。
+    # 使用 macos-15-intel（4C/14G，支持至 2027 年末）避开 macOS arm64 runner 排队；链接的仍是 universal
+    # 自建 libmpv 缓存，继续验证 NSWindow + render API + 播放/拖动/⌘Q 冒烟。
     # runner 有没有 GPU 是随机的（同 #54）：测试构建在 NAGARE_DESKTOP_TEST_SOFTWARE_GL=1 时退到苹果的软件渲染器，
     # 并给 mpv 设 gpu-sw=yes —— 只有测试构建认这个变量，正式构建只用硬件 OpenGL。
     name: macOS 桌面窗口（自建 libmpv + 冒烟）
@@ -580,11 +591,11 @@ jobs:
       needs.frontend.result == 'success' &&
       (needs.libmpv.result == 'success' || needs.libmpv.result == 'skipped') &&
       needs.changes.outputs.desktop_mac == 'true'
-    runs-on: macos-15 # arm64；与 libmpv-macos.yml 同一种 runner
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - uses: actions/download-artifact@v4
@@ -625,7 +636,7 @@ jobs:
           go test -tags libmpv ./internal/desktop/...
       - name: 编测试构建（按 Nagare.app 的布局）
         run: scripts/macos/build-desktop-smoke.sh "$LIBMPV_DIR" "$RUNNER_TEMP/smoke-app"
-      - name: 冒烟：窗口 + render API + 自建 libmpv（arm64）
+      - name: 冒烟：窗口 + render API + 自建 libmpv（${{ runner.arch }}）
         env:
           NAGARE_DESKTOP_TEST_SOFTWARE_GL: "1"
         run: |
@@ -657,7 +668,7 @@ jobs:
         with:
           name: web-dist
           path: web
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: 编译五个目标（未签名）

@@ -20,15 +20,126 @@ on:
         description: "snapshot 构建（不打 tag、不发布，产物以 artifact 形式上传）"
         type: boolean
         default: true
+      rebuild_libmpv:
+        description: "忽略已验证缓存，强制重新构建并验证 macOS libmpv"
+        type: boolean
+        default: false
+      rebuild_rqbit:
+        description: "忽略已验证缓存，强制重新构建 macOS nagare-rqbit"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  # macOS 的 libmpv（universal、minos 13.0）+ 命令行 mpv + 完整对应源码，验证全过才上传 artifact。
+  # 在便宜且无排队的 ubuntu-latest 上先探测已验证的 macOS libmpv 与 nagare-rqbit 缓存：
+  # 命中时跳过对应的 macOS 构建 job，只留构建并发布那一台 arm64 runner。
+  prepare:
+    name: 探测 macOS 缓存
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      need_libmpv: ${{ steps.plan.outputs.need_libmpv }}
+      need_macos_rqbit: ${{ steps.plan.outputs.need_macos_rqbit }}
+      libmpv_cache_key: ${{ steps.keys.outputs.libmpv_cache_key }}
+      macos_rqbit_cache_key: ${{ steps.keys.outputs.macos_rqbit_cache_key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 计算缓存键
+        id: keys
+        env:
+          LIBMPV_CACHE_KEY: libmpv-universal-v1-${{ hashFiles('scripts/macos/libmpv/**', '.github/workflows/libmpv-macos.yml') }}
+          MACOS_RQBIT_CACHE_KEY: nagare-rqbit-MacOS_universal-v1-rust1.100.1-${{ hashFiles('rust/nagare-rqbit/**', '!rust/nagare-rqbit/upstream/**', '!rust/nagare-rqbit/target/**', 'scripts/release/prepare-nagare-rqbit.sh', 'scripts/release/nagare-rqbit.lock', 'scripts/release/patches/rqbit/**') }}
+        run: |
+          {
+            echo "libmpv_cache_key=$LIBMPV_CACHE_KEY"
+            echo "macos_rqbit_cache_key=$MACOS_RQBIT_CACHE_KEY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 探测已验证的 macOS libmpv 缓存
+        id: libmpv-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/libmpv-dl
+          key: ${{ steps.keys.outputs.libmpv_cache_key }}
+          lookup-only: true
+
+      - name: 探测已验证的 macOS nagare-rqbit 缓存
+        id: macos-rqbit-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/nagare-rqbit-macos-dl
+          key: ${{ steps.keys.outputs.macos_rqbit_cache_key }}
+          lookup-only: true
+
+      - name: 计算需要构建的 macOS 任务
+        id: plan
+        env:
+          REBUILD_LIBMPV: ${{ inputs.rebuild_libmpv || false }}
+          REBUILD_RQBIT: ${{ inputs.rebuild_rqbit || false }}
+          LIBMPV_CACHE_HIT: ${{ steps.libmpv-cache.outputs.cache-hit }}
+          MACOS_RQBIT_CACHE_HIT: ${{ steps.macos-rqbit-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          need_libmpv=false
+          if [ "$REBUILD_LIBMPV" = "true" ] || [ "$LIBMPV_CACHE_HIT" != "true" ]; then
+            need_libmpv=true
+          fi
+          need_macos_rqbit=false
+          if [ "$REBUILD_RQBIT" = "true" ] || [ "$MACOS_RQBIT_CACHE_HIT" != "true" ]; then
+            need_macos_rqbit=true
+          fi
+          {
+            echo "need_libmpv=$need_libmpv"
+            echo "need_macos_rqbit=$need_macos_rqbit"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # 前端测试与构建并行放到 ubuntu-latest，不占用 macOS runner 的构建时间。
+  frontend:
+    name: 前端测试与构建
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+
+      - name: 缓存 Bun 依赖包
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('frontend/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: 前端：安装依赖、类型检查、测试、构建到 web/
+        working-directory: frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test
+          bun run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  # macOS 的 libmpv（universal、minos 13.0）+ 命令行 mpv + 完整对应源码；
+  # 仅在缓存未命中或手动强制重建时运行。
   libmpv:
     name: libmpv（macOS）
-    if: github.event_name != 'release'
+    needs: [prepare]
+    if: github.event_name != 'release' && needs.prepare.outputs.need_libmpv == 'true'
     uses: ./.github/workflows/libmpv-macos.yml
     permissions:
       contents: read
@@ -88,7 +199,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -203,7 +314,7 @@ jobs:
           path: ${{ runner.temp }}/android-out/*.apk
           if-no-files-found: error
 
-  # 四端 nagare-rqbit 双会话运行时二进制（macOS universal、Windows x86_64、Linux x86_64/arm64）
+  # 非 macOS 三端 nagare-rqbit 双会话运行时二进制（Windows x86_64、Linux x86_64/arm64）
   nagare-rqbit:
     name: nagare-rqbit（${{ matrix.label }}）
     if: github.event_name != 'release'
@@ -215,10 +326,6 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - label: MacOS_universal
-            runner: macos-latest
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            artifact: nagare-rqbit-MacOS_universal
           - label: Windows_x86_64
             runner: windows-latest
             targets: ""
@@ -249,23 +356,6 @@ jobs:
         shell: bash
         run: scripts/release/prepare-nagare-rqbit.sh
 
-      - name: 构建 nagare-rqbit（macOS universal，minos 13.0）
-        if: matrix.label == 'MacOS_universal'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          cd rust/nagare-rqbit
-          cargo build --locked --release --target aarch64-apple-darwin --bin nagare-rqbit
-          cargo build --locked --release --target x86_64-apple-darwin --bin nagare-rqbit
-          mkdir -p "$RUNNER_TEMP/rqbit-out"
-          lipo -create \
-            target/aarch64-apple-darwin/release/nagare-rqbit \
-            target/x86_64-apple-darwin/release/nagare-rqbit \
-            -output "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
-          chmod 755 "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
-          lipo -archs "$RUNNER_TEMP/rqbit-out/nagare-rqbit"
-          (cd "$RUNNER_TEMP/rqbit-out" && shasum -a 256 nagare-rqbit > sha256sums.txt)
-
       - name: 构建 nagare-rqbit（Windows x86_64）
         if: matrix.label == 'Windows_x86_64'
         shell: bash
@@ -292,13 +382,101 @@ jobs:
           path: ${{ runner.temp }}/rqbit-out/*
           if-no-files-found: error
 
+  # macOS universal nagare-rqbit：拆出独立 job，缓存命中时直接跳过；未命中时使用 macos-15-intel
+  # （4C/14G，避开拥堵的 arm64 池）交叉编译 arm64 + x86_64 并 lipo。
+  nagare-rqbit-macos:
+    name: nagare-rqbit（MacOS_universal）
+    needs: [prepare]
+    if: github.event_name != 'release' && needs.prepare.outputs.need_macos_rqbit == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（锁定 1.100.1）
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 缓存 Cargo 依赖与编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/nagare-rqbit/target
+          key: cargo-nagare-rqbit-macos-1.100.1-${{ hashFiles('rust/nagare-rqbit/Cargo.lock', 'scripts/release/nagare-rqbit.lock') }}
+
+      - name: 准备上游 rqbit 源码并应用补丁
+        shell: bash
+        run: scripts/release/prepare-nagare-rqbit.sh
+
+      - name: 构建 nagare-rqbit（macOS universal，minos 13.0）
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          cd rust/nagare-rqbit
+          cargo build --locked --release --target aarch64-apple-darwin --bin nagare-rqbit
+          cargo build --locked --release --target x86_64-apple-darwin --bin nagare-rqbit
+          cd ../..
+          rm -rf .build-cache/nagare-rqbit-macos-dl
+          mkdir -p .build-cache/nagare-rqbit-macos-dl
+          lipo -create \
+            rust/nagare-rqbit/target/aarch64-apple-darwin/release/nagare-rqbit \
+            rust/nagare-rqbit/target/x86_64-apple-darwin/release/nagare-rqbit \
+            -output .build-cache/nagare-rqbit-macos-dl/nagare-rqbit
+          chmod 755 .build-cache/nagare-rqbit-macos-dl/nagare-rqbit
+          lipo -archs .build-cache/nagare-rqbit-macos-dl/nagare-rqbit | grep -q 'arm64'
+          lipo -archs .build-cache/nagare-rqbit-macos-dl/nagare-rqbit | grep -q 'x86_64'
+          (cd .build-cache/nagare-rqbit-macos-dl && shasum -a 256 nagare-rqbit > sha256sums.txt)
+
+      - name: 检查 nagare-rqbit 产物缓存
+        id: rqbit-bin-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/nagare-rqbit-macos-dl
+          key: ${{ needs.prepare.outputs.macos_rqbit_cache_key }}
+          lookup-only: true
+
+      - name: 保存 nagare-rqbit 产物缓存
+        if: steps.rqbit-bin-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .build-cache/nagare-rqbit-macos-dl
+          key: ${{ needs.prepare.outputs.macos_rqbit_cache_key }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nagare-rqbit-MacOS_universal
+          path: .build-cache/nagare-rqbit-macos-dl/*
+          if-no-files-found: error
+
   release:
     name: 构建并发布
-    needs: [libmpv, android, nagare-rqbit]
+    needs: [prepare, frontend, libmpv, android, nagare-rqbit, nagare-rqbit-macos]
     # release: published 事件是给下面的 homebrew job 用的，构建这一条不能跟着跑：
     # 那时没有 dist/，「配了密钥就必须产出签名」会直接把一次正常的发布点成红的。
-    if: github.event_name != 'release'
-    runs-on: macos-latest
+    if: >-
+      !cancelled() &&
+      github.event_name != 'release' &&
+      needs.prepare.result == 'success' &&
+      needs.frontend.result == 'success' &&
+      needs.android.result == 'success' &&
+      needs.nagare-rqbit.result == 'success' &&
+      (needs.libmpv.result == 'success' || needs.libmpv.result == 'skipped') &&
+      (needs.nagare-rqbit-macos.result == 'success' || needs.nagare-rqbit-macos.result == 'skipped')
+    # 使用 macos-15-intel（4C/14G，支持至 2027 年末）避开 macOS arm64 runner 排队；
+    # 仍产出 universal（darwin/arm64 + darwin/amd64，minos 13.0）产物并执行完整校验。
+    runs-on: macos-15-intel
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       # 失败时只清理这次运行建的草稿（见最后一步），按这个时间认
       - name: 记下开始时间
@@ -309,21 +487,30 @@ jobs:
         with:
           fetch-depth: 0 # changelog 与 snapshot 版本号都要完整 tag 历史
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: 取回前端构建产物 web/
+        uses: actions/download-artifact@v4
         with:
-          bun-version: latest
-      - name: 前端：安装依赖、类型检查、测试、构建到 web/
-        working-directory: frontend
-        run: |
-          bun install --frozen-lockfile
-          bun run typecheck
-          bun run test
-          bun run build
+          name: web-dist
+          path: web
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          check-latest: true
+
+      - name: 缓存发布外部依赖（mpv / WebView2 / 插件 / rqbit）
+        uses: actions/cache@v4
+        with:
+          path: .build-cache/release-deps
+          key: release-deps-v1-${{ hashFiles('scripts/windows/mpv.lock', 'scripts/windows/webview2.lock', 'scripts/release/source-plugin.lock', 'scripts/release/rqbit.lock') }}
+
+      - name: 配置外部依赖缓存目录
+        run: |
+          mkdir -p "$PWD/.build-cache/release-deps"
+          {
+            echo "NAGARE_MPV_CACHE_DIR=$PWD/.build-cache/release-deps"
+            echo "NAGARE_PLUGIN_CACHE_DIR=$PWD/.build-cache/release-deps"
+            echo "NAGARE_RQBIT_CACHE_DIR=$PWD/.build-cache/release-deps"
+          } >> "$GITHUB_ENV"
 
       - name: 安装打包工具（NSIS、7-Zip、minisign）
         run: brew install makensis sevenzip minisign
@@ -365,22 +552,33 @@ jobs:
             echo "::warning::未配置 TAP_GITHUB_TOKEN，本次发布不更新 Scoop bucket —— Scoop 用户仍停在旧版本（见 docs/releasing.md）"
           fi
 
-      # 同一次运行里 libmpv job 产出的两个 artifact。缺一个 download-artifact 就失败；
+      # 同一次运行里 libmpv job 产出的两个 artifact，或经 prepare 命中的已验证缓存。
       # unpack.sh 再按 manifest.json 逐个核对文件、跑 Mach-O 静态检查，核对过的路径写进环境变量
       # LIBMPV_DIR / LIBMPV_SOURCE（.goreleaser.yaml 的 darwin-desktop 构建与 build-app.sh 用）。
+      - name: 清理 libmpv 暂存目录
+        run: rm -rf .build-cache/libmpv-dl
       - name: 取回本次构建的 libmpv
+        if: needs.libmpv.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: libmpv-macos-universal
-          path: ${{ runner.temp }}/libmpv-dl/bin
+          path: .build-cache/libmpv-dl/bin
       - name: 取回 libmpv 的完整对应源码
+        if: needs.libmpv.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: libmpv-macos-source
-          path: ${{ runner.temp }}/libmpv-dl/src
+          path: .build-cache/libmpv-dl/src
+      - name: 恢复已验证的 libmpv 缓存
+        if: needs.libmpv.result == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/libmpv-dl
+          key: ${{ needs.prepare.outputs.libmpv_cache_key }}
+          fail-on-cache-miss: true
       - name: 解开并核对 libmpv
         run: |
-          scripts/macos/libmpv/unpack.sh "$RUNNER_TEMP/libmpv-dl/bin" "$RUNNER_TEMP/libmpv-dl/src" "$RUNNER_TEMP/libmpv" > "$RUNNER_TEMP/libmpv.env"
+          scripts/macos/libmpv/unpack.sh ".build-cache/libmpv-dl/bin" ".build-cache/libmpv-dl/src" "$RUNNER_TEMP/libmpv" > "$RUNNER_TEMP/libmpv.env"
           cat "$RUNNER_TEMP/libmpv.env"
           cat "$RUNNER_TEMP/libmpv.env" >> "$GITHUB_ENV"
 
@@ -394,11 +592,29 @@ jobs:
           ls -lh .build-cache/android-apk/*.apk
           echo "ANDROID_APK_DIR=.build-cache/android-apk" >> "$GITHUB_ENV"
 
-      - name: 取回四端 nagare-rqbit 二进制
+      - name: 清理 nagare-rqbit 暂存目录
+        run: rm -rf .build-cache/nagare-rqbit-dl .build-cache/nagare-rqbit-macos-dl
+      - name: 取回 nagare-rqbit 二进制
         uses: actions/download-artifact@v4
         with:
           pattern: nagare-rqbit-*
           path: .build-cache/nagare-rqbit-dl
+      - name: 恢复已验证的 macOS nagare-rqbit 缓存
+        if: needs.nagare-rqbit-macos.result == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: .build-cache/nagare-rqbit-macos-dl
+          key: ${{ needs.prepare.outputs.macos_rqbit_cache_key }}
+          fail-on-cache-miss: true
+      - name: 布置缓存的 macOS nagare-rqbit 二进制
+        if: needs.nagare-rqbit-macos.result == 'skipped'
+        run: |
+          src=".build-cache/nagare-rqbit-macos-dl"
+          test -f "$src/nagare-rqbit" && test ! -L "$src/nagare-rqbit"
+          test -f "$src/sha256sums.txt" && test ! -L "$src/sha256sums.txt"
+          mkdir -p .build-cache/nagare-rqbit-dl/nagare-rqbit-MacOS_universal
+          cp -- "$src/nagare-rqbit" .build-cache/nagare-rqbit-dl/nagare-rqbit-MacOS_universal/nagare-rqbit
+          cp -- "$src/sha256sums.txt" .build-cache/nagare-rqbit-dl/nagare-rqbit-MacOS_universal/sha256sums.txt
       - name: 校验并布置 nagare-rqbit 二进制
         run: |
           set -euo pipefail
