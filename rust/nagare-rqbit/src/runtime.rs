@@ -41,7 +41,30 @@ const CLEAN_MARKER_FILE: &str = "clean.marker";
 const CLEAN_MARKER_VERSION: u32 = 1;
 const MAX_CLEAN_MARKER_BYTES: u64 = 4096;
 const MAX_SESSION_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const STREAM_PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(150);
+const DOWNLOAD_PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(150);
+const PEER_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
 static NEXT_MARKER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn listener_options(port: u16, port_forwarding: bool) -> ListenerOptions {
+    ListenerOptions {
+        mode: ListenerMode::TcpAndUtp,
+        listen_addr: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+        enable_upnp_port_forwarding: port_forwarding,
+        ipv4_only: false,
+        ..Default::default()
+    }
+}
+
+fn peer_connection_options(read_write_timeout: Duration) -> PeerConnectionOptions {
+    PeerConnectionOptions {
+        connect_timeout: Some(PEER_CONNECT_TIMEOUT),
+        read_write_timeout: Some(read_write_timeout),
+        keep_alive_interval: Some(PEER_KEEP_ALIVE_INTERVAL),
+        max_request_window: None,
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CleanMarker {
@@ -772,23 +795,12 @@ impl NagareRuntime {
             listen: if self.offline {
                 None
             } else {
-                Some(ListenerOptions {
-                    mode: ListenerMode::TcpAndUtp,
-                    listen_addr: "0.0.0.0:0".parse().unwrap(),
-                    enable_upnp_port_forwarding: false,
-                    ipv4_only: false,
-                    ..Default::default()
-                })
+                Some(listener_options(0, false))
             },
             connect: Some(ConnectionOptions {
                 enable_tcp: true,
                 proxy_url: None,
-                peer_opts: Some(PeerConnectionOptions {
-                    connect_timeout: Some(Duration::from_secs(6)),
-                    read_write_timeout: Some(Duration::from_secs(15)),
-                    keep_alive_interval: Some(Duration::from_secs(60)),
-                    max_request_window: None,
-                }),
+                peer_opts: Some(peer_connection_options(STREAM_PEER_READ_WRITE_TIMEOUT)),
             }),
             cancellation_token: Some(self.cancel.child_token()),
             ..Default::default()
@@ -860,26 +872,15 @@ impl NagareRuntime {
             listen: if self.offline {
                 None
             } else {
-                Some(ListenerOptions {
-                    mode: ListenerMode::TcpAndUtp,
-                    listen_addr: std::net::SocketAddr::from((
-                        [0, 0, 0, 0],
-                        self.download_listen_port,
-                    )),
-                    enable_upnp_port_forwarding: self.port_forwarding,
-                    ipv4_only: false,
-                    ..Default::default()
-                })
+                Some(listener_options(
+                    self.download_listen_port,
+                    self.port_forwarding,
+                ))
             },
             connect: Some(ConnectionOptions {
                 enable_tcp: true,
                 proxy_url: None,
-                peer_opts: Some(PeerConnectionOptions {
-                    connect_timeout: Some(Duration::from_secs(6)),
-                    read_write_timeout: Some(Duration::from_secs(30)),
-                    keep_alive_interval: Some(Duration::from_secs(60)),
-                    max_request_window: None,
-                }),
+                peer_opts: Some(peer_connection_options(DOWNLOAD_PEER_READ_WRITE_TIMEOUT)),
             }),
             ratelimits: LimitsConfig {
                 download_bps: limits.download_bps.and_then(std::num::NonZeroU32::new),
@@ -1175,5 +1176,39 @@ mod tests {
         assert!(rt_b.paths.stream_dir.join(STREAM_DIR_LOCK_FILE).exists());
         drop(rt_c);
         drop(rt_b);
+    }
+
+    #[test]
+    fn listener_and_peer_connection_options_use_dualstack_and_keepalive_safe_timeouts() {
+        let dl_listen = listener_options(47850, true);
+        assert_eq!(
+            dl_listen.listen_addr,
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 47850))
+        );
+        assert!(!dl_listen.ipv4_only);
+        assert!(dl_listen.enable_upnp_port_forwarding);
+        assert!(matches!(dl_listen.mode, ListenerMode::TcpAndUtp));
+
+        let stream_listen = listener_options(0, false);
+        assert_eq!(
+            stream_listen.listen_addr,
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        );
+        assert!(!stream_listen.ipv4_only);
+        assert!(!stream_listen.enable_upnp_port_forwarding);
+
+        for rw in [
+            STREAM_PEER_READ_WRITE_TIMEOUT,
+            DOWNLOAD_PEER_READ_WRITE_TIMEOUT,
+        ] {
+            let opts = peer_connection_options(rw);
+            assert_eq!(opts.connect_timeout, Some(Duration::from_secs(6)));
+            assert_eq!(opts.read_write_timeout, Some(Duration::from_secs(150)));
+            assert_eq!(opts.keep_alive_interval, Some(Duration::from_secs(60)));
+            assert!(
+                opts.read_write_timeout.unwrap() > opts.keep_alive_interval.unwrap(),
+                "read_write_timeout must exceed keep_alive_interval"
+            );
+        }
     }
 }

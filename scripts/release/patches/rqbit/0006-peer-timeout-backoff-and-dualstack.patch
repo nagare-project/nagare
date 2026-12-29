@@ -1,0 +1,743 @@
+diff --git a/crates/librqbit/src/listen.rs b/crates/librqbit/src/listen.rs
+index 32b3c0f..a21a039 100644
+--- a/crates/librqbit/src/listen.rs
++++ b/crates/librqbit/src/listen.rs
+@@ -8,7 +8,7 @@ use librqbit_dualstack_sockets::{BindOpts, TcpListener};
+ use librqbit_utp::{BindDevice, UtpSocketUdp, UtpSocketUdpOpts};
+ use tokio::io::AsyncWrite;
+ use tokio_util::sync::CancellationToken;
+-use tracing::info;
++use tracing::{info, warn};
+ 
+ use crate::{stream_connect::ConnectionKind, vectored_traits::AsyncReadVectored};
+ 
+@@ -74,6 +74,38 @@ impl Default for ListenerOptions {
+     }
+ }
+ 
++#[cfg(unix)]
++fn is_af_not_supported(code: i32) -> bool {
++    code == libc::EAFNOSUPPORT || code == libc::EPROTONOSUPPORT
++}
++
++#[cfg(windows)]
++fn is_af_not_supported(code: i32) -> bool {
++    // WSAEAFNOSUPPORT (10047) / WSAEPROTONOSUPPORT (10043)
++    code == 10047 || code == 10043
++}
++
++#[cfg(not(any(unix, windows)))]
++fn is_af_not_supported(_code: i32) -> bool {
++    false
++}
++
++fn should_fallback_dualstack_to_ipv4(err: &librqbit_dualstack_sockets::Error) -> bool {
++    use librqbit_dualstack_sockets::Error as DsError;
++    use std::io::ErrorKind;
++
++    match err {
++        DsError::OnlyV6 { value: false, .. } => true,
++        DsError::SocketNew(io_err) | DsError::Bind(io_err) => {
++            matches!(
++                io_err.kind(),
++                ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
++            ) || io_err.raw_os_error().is_some_and(is_af_not_supported)
++        }
++        _ => false,
++    }
++}
++
+ impl ListenerOptions {
+     pub(crate) async fn start(
+         mut self,
+@@ -98,15 +130,38 @@ impl ListenerOptions {
+         };
+ 
+         let tcp_socket = if self.mode.tcp_enabled() {
+-            let listener = TcpListener::bind_tcp(
+-                listen_addr,
+-                BindOpts {
+-                    request_dualstack: !self.ipv4_only,
+-                    reuseport: false,
+-                    device: bind_device,
+-                },
+-            )
+-            .context("error starting TCP listener")?;
++            let bind_opts = BindOpts {
++                request_dualstack: !self.ipv4_only,
++                reuseport: false,
++                device: bind_device,
++            };
++            let listener = match TcpListener::bind_tcp(listen_addr, bind_opts) {
++                Ok(listener) => listener,
++                Err(err)
++                    if !self.ipv4_only
++                        && listen_addr.is_ipv6()
++                        && listen_addr.ip().is_unspecified()
++                        && should_fallback_dualstack_to_ipv4(&err) =>
++                {
++                    let fallback = SocketAddr::from(([0, 0, 0, 0], listen_addr.port()));
++                    warn!(
++                        ?listen_addr,
++                        ?fallback,
++                        error = %err,
++                        "dual-stack IPv6 TCP bind unavailable, falling back to IPv4"
++                    );
++                    TcpListener::bind_tcp(
++                        fallback,
++                        BindOpts {
++                            request_dualstack: false,
++                            reuseport: false,
++                            device: bind_device,
++                        },
++                    )
++                    .context("error starting TCP listener")?
++                }
++                Err(err) => return Err(err).context("error starting TCP listener"),
++            };
+             listen_addr = listener.bind_addr();
+             info!(
+                 "Listening on TCP {:?} for incoming peer connections",
+@@ -118,12 +173,37 @@ impl ListenerOptions {
+         };
+ 
+         let utp_socket = if self.mode.utp_enabled() {
+-            let bind_result = UtpSocketUdp::new_udp_with_opts(
++            let bind_result = match UtpSocketUdp::new_udp_with_opts(
+                 listen_addr,
+-                utp_opts,
++                utp_opts.clone(),
+                 UtpSocketUdpOpts { bind_device },
+             )
+-            .await;
++            .await
++            {
++                Ok(sock) => Ok(sock),
++                Err(librqbit_utp::Error::Dualstack(ds_err))
++                    if tcp_socket.is_none()
++                        && !self.ipv4_only
++                        && listen_addr.is_ipv6()
++                        && listen_addr.ip().is_unspecified()
++                        && should_fallback_dualstack_to_ipv4(&ds_err) =>
++                {
++                    let fallback = SocketAddr::from(([0, 0, 0, 0], listen_addr.port()));
++                    warn!(
++                        ?listen_addr,
++                        ?fallback,
++                        error = %ds_err,
++                        "dual-stack IPv6 UDP/uTP bind unavailable, falling back to IPv4"
++                    );
++                    UtpSocketUdp::new_udp_with_opts(
++                        fallback,
++                        utp_opts,
++                        UtpSocketUdpOpts { bind_device },
++                    )
++                    .await
++                }
++                Err(e) => Err(e),
++            };
+             match bind_result {
+                 Ok(sock) => {
+                     listen_addr = sock.bind_addr();
+@@ -212,3 +292,79 @@ impl Accept for Arc<UtpSocketUdp> {
+         Ok((addr, (read, write)))
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use librqbit_dualstack_sockets::Error as DsError;
++    use std::io;
++    use std::net::Ipv4Addr;
++
++    #[test]
++    fn test_should_fallback_dualstack_to_ipv4() {
++        assert!(should_fallback_dualstack_to_ipv4(&DsError::OnlyV6 {
++            value: false,
++            source: io::Error::from(io::ErrorKind::Unsupported),
++        }));
++        assert!(!should_fallback_dualstack_to_ipv4(&DsError::OnlyV6 {
++            value: true,
++            source: io::Error::from(io::ErrorKind::Unsupported),
++        }));
++        assert!(should_fallback_dualstack_to_ipv4(&DsError::Bind(
++            io::Error::from(io::ErrorKind::AddrNotAvailable)
++        )));
++        assert!(should_fallback_dualstack_to_ipv4(&DsError::Bind(
++            io::Error::from(io::ErrorKind::Unsupported)
++        )));
++        assert!(!should_fallback_dualstack_to_ipv4(&DsError::Bind(
++            io::Error::from(io::ErrorKind::AddrInUse)
++        )));
++        assert!(!should_fallback_dualstack_to_ipv4(&DsError::Bind(
++            io::Error::from(io::ErrorKind::PermissionDenied)
++        )));
++        #[cfg(unix)]
++        {
++            assert!(should_fallback_dualstack_to_ipv4(&DsError::SocketNew(
++                io::Error::from_raw_os_error(libc::EAFNOSUPPORT)
++            )));
++            assert!(!should_fallback_dualstack_to_ipv4(&DsError::SocketNew(
++                io::Error::from_raw_os_error(libc::EMFILE)
++            )));
++        }
++    }
++
++    #[tokio::test]
++    async fn test_dualstack_tcp_and_utp_listener_accepts_v4_and_v6() {
++        let token = CancellationToken::new();
++        let opts = ListenerOptions {
++            mode: ListenerMode::TcpAndUtp,
++            listen_addr: (Ipv6Addr::UNSPECIFIED, 0).into(),
++            enable_upnp_port_forwarding: false,
++            ipv4_only: false,
++            ..Default::default()
++        };
++        let res = opts.start(None, token.clone(), None).await.unwrap();
++        let port = res.announce_port.expect("non-zero announce port");
++        assert!(res.tcp_socket.is_some());
++        assert!(res.utp_socket.is_some());
++
++        let tcp = res.tcp_socket.unwrap();
++        let is_dualstack = tcp.is_dualstack();
++
++        let v4_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
++        let v4_connect = tokio::net::TcpStream::connect(v4_addr);
++        let (v4_client, v4_server) = tokio::join!(v4_connect, tcp.accept());
++        assert!(v4_client.is_ok(), "IPv4 loopback connect should succeed");
++        assert!(v4_server.is_ok(), "IPv4 loopback accept should succeed");
++
++        if is_dualstack {
++            let v6_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
++            let v6_connect = tokio::net::TcpStream::connect(v6_addr);
++            let (v6_client, v6_server) = tokio::join!(v6_connect, tcp.accept());
++            assert!(v6_client.is_ok(), "IPv6 loopback connect should succeed");
++            assert!(v6_server.is_ok(), "IPv6 loopback accept should succeed");
++        }
++
++        token.cancel();
++    }
++}
+diff --git a/crates/librqbit/src/peer_connection.rs b/crates/librqbit/src/peer_connection.rs
+index ca2690c..ca37320 100644
+--- a/crates/librqbit/src/peer_connection.rs
++++ b/crates/librqbit/src/peer_connection.rs
+@@ -85,6 +85,16 @@ pub struct PeerConnectionOptions {
+     pub max_request_window: Option<usize>,
+ }
+ 
++pub(crate) fn handshake_timeout(opts: &PeerConnectionOptions) -> Duration {
++    let connect_timeout = opts
++        .connect_timeout
++        .unwrap_or_else(|| Duration::from_secs(10));
++    let rwtimeout = opts
++        .read_write_timeout
++        .unwrap_or_else(|| Duration::from_secs(10));
++    connect_timeout.min(rwtimeout)
++}
++
+ pub(crate) struct PeerConnection<H> {
+     handler: H,
+     addr: SocketAddr,
+@@ -157,10 +167,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+     ) -> Result<()> {
+         use tokio::io::AsyncWriteExt;
+ 
+-        let rwtimeout = self
+-            .options
+-            .read_write_timeout
+-            .unwrap_or_else(|| Duration::from_secs(10));
++        let hs_timeout = handshake_timeout(&self.options);
+ 
+         if incoming.handshake.info_hash != self.info_hash {
+             return Err(Error::WrongInfoHash);
+@@ -180,7 +187,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+         let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
+         with_timeout(
+             "writing handshake",
+-            rwtimeout,
++            hs_timeout,
+             incoming
+                 .writer
+                 .write_all(&write_buf[..hlen])
+@@ -213,10 +220,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+         have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
+     ) -> Result<()> {
+         use tokio::io::AsyncWriteExt;
+-        let rwtimeout = self
+-            .options
+-            .read_write_timeout
+-            .unwrap_or_else(|| Duration::from_secs(10));
++        let hs_timeout = handshake_timeout(&self.options);
+ 
+         let connect_timeout = self
+             .options
+@@ -239,7 +243,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+             let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
+             with_timeout(
+                 "writing",
+-                rwtimeout,
++                hs_timeout,
+                 write
+                     .write_all(&write_buf[..hsz])
+                     .map_err(Error::WriteHandshake),
+@@ -247,7 +251,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+             .await?;
+ 
+             let mut read_buf = ReadBuf::new();
+-            let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
++            let h = read_buf.read_handshake(&mut read, hs_timeout).await?;
+             let handshake_supports_extended = h.supports_extended();
+             trace!(
+                 peer_id=?h.peer_id,
+@@ -520,3 +524,123 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::stream_connect::StreamConnectorArgs;
++
++    struct DummyHandler;
++
++    impl PeerConnectionHandler for DummyHandler {
++        fn should_send_bitfield(&self) -> bool {
++            false
++        }
++        fn serialize_bitfield_message_to_buf(&self, _buf: &mut [u8]) -> anyhow::Result<usize> {
++            Ok(0)
++        }
++        fn on_handshake(
++            &self,
++            _handshake: Handshake,
++            _ckind: ConnectionKind,
++        ) -> anyhow::Result<()> {
++            Ok(())
++        }
++        fn on_extended_handshake(
++            &self,
++            _extended_handshake: &ExtendedHandshake<ByteBuf>,
++        ) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn on_received_message(&self, _msg: Message<'_>) -> anyhow::Result<()> {
++            Ok(())
++        }
++        fn should_transmit_have(&self, _id: ValidPieceIndex) -> bool {
++            false
++        }
++        fn on_uploaded_bytes(&self, _bytes: u32) {}
++        fn read_chunk(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<()> {
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn test_handshake_timeout_uses_min_of_connect_and_rw() {
++        assert_eq!(
++            handshake_timeout(&PeerConnectionOptions {
++                connect_timeout: Some(Duration::from_secs(6)),
++                read_write_timeout: Some(Duration::from_secs(150)),
++                ..Default::default()
++            }),
++            Duration::from_secs(6)
++        );
++        assert_eq!(
++            handshake_timeout(&PeerConnectionOptions {
++                connect_timeout: Some(Duration::from_secs(6)),
++                read_write_timeout: Some(Duration::from_secs(2)),
++                ..Default::default()
++            }),
++            Duration::from_secs(2)
++        );
++        assert_eq!(
++            handshake_timeout(&PeerConnectionOptions {
++                connect_timeout: None,
++                read_write_timeout: Some(Duration::from_secs(150)),
++                ..Default::default()
++            }),
++            Duration::from_secs(10)
++        );
++        assert_eq!(
++            handshake_timeout(&PeerConnectionOptions::default()),
++            Duration::from_secs(10)
++        );
++    }
++
++    #[tokio::test]
++    async fn test_outgoing_handshake_uses_short_timeout_not_long_rw_timeout() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let accept_task = tokio::spawn(async move {
++            let (_stream, _) = listener.accept().await.unwrap();
++            tokio::time::sleep(Duration::from_secs(5)).await;
++        });
++
++        let connector = Arc::new(
++            StreamConnector::new(StreamConnectorArgs {
++                enable_tcp: true,
++                ..Default::default()
++            })
++            .await
++            .unwrap(),
++        );
++        let conn = PeerConnection::new(
++            addr,
++            Id20::new([1u8; 20]),
++            Id20::new([2u8; 20]),
++            DummyHandler,
++            Some(PeerConnectionOptions {
++                connect_timeout: Some(Duration::from_millis(150)),
++                read_write_timeout: Some(Duration::from_secs(5)),
++                ..Default::default()
++            }),
++            BlockingSpawner::new(1),
++            connector,
++        );
++
++        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let (_, brx) = tokio::sync::broadcast::channel(1);
++        let started = Instant::now();
++        let res = conn.manage_peer_outgoing(rx, brx).await;
++        let elapsed = started.elapsed();
++        accept_task.abort();
++
++        assert!(
++            matches!(res, Err(Error::Timeout("reading"))),
++            "expected handshake read timeout, got {res:?}"
++        );
++        assert!(
++            elapsed < Duration::from_secs(1),
++            "handshake timeout should follow connect_timeout, took {elapsed:?}"
++        );
++    }
++}
+diff --git a/crates/librqbit/src/session.rs b/crates/librqbit/src/session.rs
+index dcb7eb2..c22fdeb 100644
+--- a/crates/librqbit/src/session.rs
++++ b/crates/librqbit/src/session.rs
+@@ -943,10 +943,7 @@ impl Session {
+         mut reader: BoxAsyncReadVectored,
+         writer: BoxAsyncWrite,
+     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
+-        let rwtimeout = self
+-            .peer_opts
+-            .read_write_timeout
+-            .unwrap_or_else(|| Duration::from_secs(10));
++        let hs_timeout = crate::peer_connection::handshake_timeout(&self.peer_opts);
+ 
+         let incoming_ip = addr.ip();
+         if self.blocklist.has(incoming_ip) {
+@@ -966,7 +963,7 @@ impl Session {
+ 
+         let mut read_buf = ReadBuf::new();
+         let h = read_buf
+-            .read_handshake(&mut reader, rwtimeout)
++            .read_handshake(&mut reader, hs_timeout)
+             .await
+             .context("error reading handshake")?;
+         trace!("received handshake from {addr}: {:?}", h);
+@@ -1391,6 +1388,7 @@ impl Session {
+                     force_tracker_interval: opts.force_tracker_interval,
+                     peer_connect_timeout: peer_opts.connect_timeout,
+                     peer_read_write_timeout: peer_opts.read_write_timeout,
++                    peer_keep_alive_interval: peer_opts.keep_alive_interval,
+                     peer_max_request_window: peer_opts.max_request_window,
+                     allow_overwrite: opts.overwrite,
+                     output_folder,
+diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
+index d359656..de9e1f6 100644
+--- a/crates/librqbit/src/torrent_state/live/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/mod.rs
+@@ -495,15 +495,13 @@ impl TorrentStateLive {
+             tx,
+             counters,
+             first_message_received: AtomicBool::new(false),
++            received_valid_chunk: AtomicBool::new(false),
++            checksum_failed: AtomicBool::new(false),
+             cancel_token: self.cancellation_token.child_token(),
+             client_name_and_version: self.shared.client_name_and_version().to_owned(),
+         };
+         let _token_guard = handler.cancel_token.clone().drop_guard();
+-        let options = PeerConnectionOptions {
+-            connect_timeout: self.shared.options.peer_connect_timeout,
+-            read_write_timeout: self.shared.options.peer_read_write_timeout,
+-            ..Default::default()
+-        };
++        let options = peer_connection_options_from(&self.shared.options);
+         let peer_connection = PeerConnection::new(
+             checked_peer.addr,
+             self.shared.info_hash,
+@@ -562,16 +560,14 @@ impl TorrentStateLive {
+             tx,
+             counters,
+             first_message_received: AtomicBool::new(false),
++            received_valid_chunk: AtomicBool::new(false),
++            checksum_failed: AtomicBool::new(false),
+             cancel_token: state.cancellation_token.child_token(),
+             client_name_and_version: state.shared.client_name_and_version().to_owned(),
+         };
+         let _token_guard = handler.cancel_token.clone().drop_guard();
+ 
+-        let options = PeerConnectionOptions {
+-            connect_timeout: state.shared.options.peer_connect_timeout,
+-            read_write_timeout: state.shared.options.peer_read_write_timeout,
+-            ..Default::default()
+-        };
++        let options = peer_connection_options_from(&state.shared.options);
+         let peer_connection = PeerConnection::new(
+             addr,
+             state.shared.info_hash,
+@@ -1048,6 +1044,29 @@ impl TorrentStateLive {
+ }
+ 
+ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
++const PEER_BACKOFF_RESET_LIVE_AGE: Duration = Duration::from_secs(60);
++
++fn peer_connection_options_from(
++    opts: &crate::torrent_state::ManagedTorrentOptions,
++) -> PeerConnectionOptions {
++    PeerConnectionOptions {
++        connect_timeout: opts.peer_connect_timeout,
++        read_write_timeout: opts.peer_read_write_timeout,
++        keep_alive_interval: opts.peer_keep_alive_interval,
++        max_request_window: opts.peer_max_request_window,
++    }
++}
++
++fn should_reset_backoff_on_disconnect(
++    was_live: bool,
++    received_valid_chunk: bool,
++    checksum_failed: bool,
++    connected_elapsed: Duration,
++) -> bool {
++    was_live
++        && !checksum_failed
++        && (received_valid_chunk || connected_elapsed >= PEER_BACKOFF_RESET_LIVE_AGE)
++}
+ const STARVED_PEER_REQUEST_WINDOW: usize = 32;
+ 
+ struct PeerFlowControl {
+@@ -1087,6 +1106,10 @@ struct PeerHandler {
+     tx: PeerTx,
+ 
+     first_message_received: AtomicBool,
++    // Set when an expected inflight chunk is accepted (prior to whole-piece SHA-1 check)
++    // so mid-piece disconnects on large pieces reset retry backoff unless checksum fails.
++    received_valid_chunk: AtomicBool,
++    checksum_failed: AtomicBool,
+ 
+     cancel_token: CancellationToken,
+ 
+@@ -1325,6 +1348,7 @@ impl PeerHandler {
+             }
+         };
+         let prev = pe.value_mut().take_state(peers);
++        let was_live = matches!(prev, PeerState::Live(_));
+ 
+         match prev {
+             PeerState::Connecting(_) => {}
+@@ -1403,6 +1427,15 @@ impl PeerHandler {
+             return Ok(());
+         }
+ 
++        if should_reset_backoff_on_disconnect(
++            was_live,
++            self.received_valid_chunk.load(Ordering::Relaxed),
++            self.checksum_failed.load(Ordering::Relaxed),
++            self.connected_at.elapsed(),
++        ) {
++            pe.value_mut().stats.reset_backoff();
++        }
++
+         let backoff = pe.value_mut().stats.backoff.next();
+ 
+         // Prevent deadlocks.
+@@ -1925,6 +1958,8 @@ impl PeerHandler {
+             state: &TorrentStateLive,
+             addr: PeerHandle,
+             counters: &AtomicPeerCounters,
++            received_valid_chunk: &AtomicBool,
++            checksum_failed: &AtomicBool,
+             piece: &Piece<ByteBuf<'_>>,
+             chunk_info: &ChunkInfo,
+         ) -> anyhow::Result<()> {
+@@ -1990,6 +2025,7 @@ impl PeerHandler {
+ 
+                 match chunk_marking_result {
+                     Some(ChunkMarkingResult::Completed) => {
++                        received_valid_chunk.store(true, Ordering::Relaxed);
+                         trace!("piece={} done, will write and checksum", piece.index);
+                         // Remove from inflight to prevent others from stealing it during hash check.
+                         g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
+@@ -1999,7 +2035,10 @@ impl PeerHandler {
+                         debug!("piece={} was done by someone else, ignoring", piece.index);
+                         return Ok(());
+                     }
+-                    Some(ChunkMarkingResult::NotCompleted) => None,
++                    Some(ChunkMarkingResult::NotCompleted) => {
++                        received_valid_chunk.store(true, Ordering::Relaxed);
++                        None
++                    }
+                     None => {
+                         anyhow::bail!(
+                             "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
+@@ -2065,6 +2104,7 @@ impl PeerHandler {
+                     state.transmit_haves(chunk_info.piece_index);
+                 }
+                 false => {
++                    checksum_failed.store(true, Ordering::Relaxed);
+                     warn!(
+                         id = state.shared.id,
+                         info_hash = ?state.shared.info_hash,
+@@ -2086,7 +2126,15 @@ impl PeerHandler {
+             .shared
+             .spawner
+             .block_in_place_with_semaphore(|| {
+-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
++                write_to_disk(
++                    &self.state,
++                    self.addr,
++                    &self.counters,
++                    &self.received_valid_chunk,
++                    &self.checksum_failed,
++                    &piece,
++                    &chunk_info,
++                )
+             })
+             .await
+             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+@@ -2257,4 +2305,48 @@ mod tests {
+             Some(131_072)
+         );
+     }
++
++    #[test]
++    fn test_should_reset_backoff_on_disconnect() {
++        let short = Duration::from_secs(10);
++        let long = PEER_BACKOFF_RESET_LIVE_AGE;
++
++        // Connect/handshake failures never reset backoff.
++        assert!(!should_reset_backoff_on_disconnect(
++            false, false, false, long
++        ));
++        assert!(!should_reset_backoff_on_disconnect(
++            false, true, false, long
++        ));
++
++        // Short-lived live connection with no accepted chunk must keep backing off.
++        assert!(!should_reset_backoff_on_disconnect(
++            true, false, false, short
++        ));
++
++        // Mid-piece disconnect after delivering a valid chunk resets backoff.
++        assert!(should_reset_backoff_on_disconnect(true, true, false, short));
++
++        // Long-lived choked seeder resets backoff even without sending a chunk.
++        assert!(should_reset_backoff_on_disconnect(true, false, false, long));
++
++        // Checksum failure overrides both chunk delivery and live duration.
++        assert!(!should_reset_backoff_on_disconnect(true, true, true, long));
++    }
++
++    #[test]
++    fn test_peer_connection_options_from_preserves_keep_alive_interval() {
++        let managed = crate::torrent_state::ManagedTorrentOptions {
++            peer_connect_timeout: Some(Duration::from_secs(6)),
++            peer_read_write_timeout: Some(Duration::from_secs(150)),
++            peer_keep_alive_interval: Some(Duration::from_secs(60)),
++            peer_max_request_window: Some(64),
++            ..Default::default()
++        };
++        let opts = peer_connection_options_from(&managed);
++        assert_eq!(opts.connect_timeout, Some(Duration::from_secs(6)));
++        assert_eq!(opts.read_write_timeout, Some(Duration::from_secs(150)));
++        assert_eq!(opts.keep_alive_interval, Some(Duration::from_secs(60)));
++        assert_eq!(opts.max_request_window, Some(64));
++    }
+ }
+diff --git a/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs b/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs
+index c1b6c9a..ce47bfc 100644
+--- a/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs
++++ b/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs
+@@ -49,13 +49,18 @@ impl PeerCountersAtomic {
+     }
+ }
+ 
++const PEER_BACKOFF_MIN_DELAY: Duration = Duration::from_secs(10);
++const PEER_BACKOFF_MAX_DELAY: Duration = Duration::from_secs(180);
++const PEER_BACKOFF_TOTAL_DELAY: Duration = Duration::from_secs(86400);
++const PEER_BACKOFF_FACTOR: f32 = 2.0;
++
+ fn backoff() -> ExponentialBackoff {
+     ExponentialBuilder::new()
+-        .with_min_delay(Duration::from_secs(10))
+-        .with_factor(6.)
++        .with_min_delay(PEER_BACKOFF_MIN_DELAY)
++        .with_factor(PEER_BACKOFF_FACTOR)
+         .with_jitter()
+-        .with_max_delay(Duration::from_secs(3600))
+-        .with_total_delay(Some(Duration::from_secs(86400)))
++        .with_max_delay(PEER_BACKOFF_MAX_DELAY)
++        .with_total_delay(Some(PEER_BACKOFF_TOTAL_DELAY))
+         .without_max_times()
+         .build()
+ }
+@@ -80,3 +85,42 @@ impl PeerStats {
+         self.backoff = backoff();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_peer_backoff_stays_bounded_with_jitter() {
++        let mut b = backoff();
++        // backon 1.6 adds [0, cur) jitter on top of base delay (up to 2x max_delay).
++        let max_with_jitter = PEER_BACKOFF_MAX_DELAY * 2;
++        for step in 0..16 {
++            let delay = b
++                .next()
++                .unwrap_or_else(|| panic!("expected backoff delay at step {step}"));
++            assert!(
++                delay <= max_with_jitter,
++                "backoff step {step} exceeded cap: {delay:?} > {max_with_jitter:?}"
++            );
++            assert!(
++                delay >= PEER_BACKOFF_MIN_DELAY,
++                "backoff step {step} fell below min: {delay:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_peer_backoff_reset_restores_initial_window() {
++        let mut stats = PeerStats::default();
++        for _ in 0..6 {
++            assert!(stats.backoff.next().is_some());
++        }
++        stats.reset_backoff();
++        let first_after_reset = stats.backoff.next().unwrap();
++        assert!(
++            first_after_reset <= PEER_BACKOFF_MIN_DELAY * 2,
++            "first delay after reset should return to initial window, got {first_after_reset:?}"
++        );
++    }
++}
+diff --git a/crates/librqbit/src/torrent_state/mod.rs b/crates/librqbit/src/torrent_state/mod.rs
+index 2d6c3d1..e7935a4 100644
+--- a/crates/librqbit/src/torrent_state/mod.rs
++++ b/crates/librqbit/src/torrent_state/mod.rs
+@@ -112,6 +112,7 @@ pub(crate) struct ManagedTorrentOptions {
+     pub force_tracker_interval: Option<Duration>,
+     pub peer_connect_timeout: Option<Duration>,
+     pub peer_read_write_timeout: Option<Duration>,
++    pub peer_keep_alive_interval: Option<Duration>,
+     pub peer_max_request_window: Option<usize>,
+     pub allow_overwrite: bool,
+     pub output_folder: PathBuf,

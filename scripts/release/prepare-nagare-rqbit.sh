@@ -126,6 +126,27 @@ print(h.hexdigest())
 PY
 }
 
+apply_patches_in_order() {
+  local dir="$1"
+  local p
+  rollback_upstream() {
+    git -C "$dir" reset --hard "$upstream_commit" >/dev/null 2>&1 || true
+    git -C "$dir" clean -fd >/dev/null 2>&1 || true
+  }
+  for p in "${patch_files[@]}"; do
+    git -C "$dir" apply --check "$p" || {
+      echo "error: patch check failed in $dir for $p" >&2
+      rollback_upstream
+      exit 1
+    }
+    git -C "$dir" apply "$p" || {
+      echo "error: patch apply failed in $dir for $p" >&2
+      rollback_upstream
+      exit 1
+    }
+  done
+}
+
 if [[ -L "$upstream_dir" ]]; then
   echo "error: $upstream_dir is a symlink; refusing to modify or delete it" >&2
   exit 1
@@ -164,15 +185,7 @@ if [[ -e "$upstream_dir" ]]; then
       echo "error: $upstream_dir has uncommitted or untracked changes without $stamp_file; refusing to modify or delete it" >&2
       exit 1
     fi
-    for p in "${patch_files[@]}"; do
-      git -C "$upstream_dir" apply --check "$p" || {
-        echo "error: patch check failed in $upstream_dir for $p" >&2
-        exit 1
-      }
-    done
-    for p in "${patch_files[@]}"; do
-      git -C "$upstream_dir" apply "$p"
-    done
+    apply_patches_in_order "$upstream_dir"
     tree_sha="$(compute_tree_sha256 "$upstream_dir")"
     printf '%s\ntree_sha256=%s\n' "$expected_stamp" "$tree_sha" > "$stamp_file"
     echo "OK: applied patches to existing $upstream_dir at $upstream_commit"
@@ -185,15 +198,7 @@ else
     echo "error: cloned commit '$actual_commit' does not match expected '$upstream_commit' at $upstream_dir" >&2
     exit 1
   fi
-  for p in "${patch_files[@]}"; do
-    git -C "$upstream_dir" apply --check "$p" || {
-      echo "error: patch check failed in $upstream_dir for $p" >&2
-      exit 1
-    }
-  done
-  for p in "${patch_files[@]}"; do
-    git -C "$upstream_dir" apply "$p"
-  done
+  apply_patches_in_order "$upstream_dir"
   tree_sha="$(compute_tree_sha256 "$upstream_dir")"
   printf '%s\ntree_sha256=%s\n' "$expected_stamp" "$tree_sha" > "$stamp_file"
   echo "OK: cloned and patched $upstream_dir at $upstream_commit"
@@ -214,5 +219,9 @@ if [[ "$test_patches" -eq 1 ]]; then
     http_api::handlers::tests \
     storage::filesystem \
     bitv::tests \
-    session::tests
+    session::tests \
+    peer_connection::tests \
+    listen::tests \
+    torrent_state::live::peer::stats::atomic::tests \
+    torrent_state::live::tests
 fi

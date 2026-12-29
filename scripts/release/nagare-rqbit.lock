@@ -16,3 +16,5 @@ patch_4_file=0004-recovery-and-persistence-errors.patch
 patch_4_sha256=512fb66950f0c073965e66a099addc2cd9322e2c864c41ce02c5ce73c89e3010
 patch_5_file=0005-pause-resume-and-peer-cache.patch
 patch_5_sha256=ab2a705bbf36b232614ef6e7d1efddbda984a9dbb1c34bf49f76f99b47d7d27b
+patch_6_file=0006-peer-timeout-backoff-and-dualstack.patch
+patch_6_sha256=bd89e54c244ff91fb28ccecac2edc2e13450b2ea246200936c6c9ceb3d29afab
