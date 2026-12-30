@@ -19,6 +19,7 @@ import { ENGINE_DOWN_HINT, PEER_FILTER_URL_HINT, PORT_HINT, TorrentCard } from '
 const SETTINGS: TorrentSettings = {
   enabled: true,
   seeding: false,
+  seedAfterDownload: true,
   trackers: [],
   useDefaultTrackers: true,
   defaultTrackers: ['udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce'],
@@ -120,7 +121,7 @@ afterEach(async () => {
 describe('TorrentCard · 受控行为', () => {
   it('开关与输入按后端当前值初始化，没改动时不提示「未保存」', async () => {
     const { container } = await mountCard()
-    expect(toggle(container, '持续做种').getAttribute('aria-checked')).toBe('false')
+    expect(toggle(container, '下载完成后持续做种').getAttribute('aria-checked')).toBe('true')
     expect(toggle(container, '自动端口映射').getAttribute('aria-checked')).toBe('true')
     expect(field<HTMLInputElement>(container, 'torrent-listen-port').value).toBe('6881')
     expect(field<HTMLTextAreaElement>(container, 'torrent-trackers').value).toBe('')
@@ -130,17 +131,20 @@ describe('TorrentCard · 受控行为', () => {
   it('拨动开关立即反映在 aria-checked 上，并提示「有未保存的改动」', async () => {
     const { container } = await mountCard()
     await act(async () => {
-      toggle(container, '持续做种').click()
+      toggle(container, '下载完成后持续做种').click()
     })
-    expect(toggle(container, '持续做种').getAttribute('aria-checked')).toBe('true')
+    expect(toggle(container, '下载完成后持续做种').getAttribute('aria-checked')).toBe('false')
     expect(container.querySelector('.torrent-dirty')?.textContent).toBe('有未保存的改动')
   })
 
-  it('说明写清楚「持续做种」只管停止播放之后的上传', async () => {
+  it('说明写清楚同盘硬链接零额外空间、关闭后立即停止做种且不影响库文件', async () => {
     const { container } = await mountCard()
-    const note = description(getByRole(container, 'switch', { name: '持续做种' }))
-    expect(note).toContain('BT 协议必需')
-    expect(note).toContain('停止播放之后是否继续上传')
+    const note = description(getByRole(container, 'switch', { name: '下载完成后持续做种' }))
+    expect(note).toContain('硬链接')
+    expect(note).toContain('不额外占用空间')
+    expect(note).toContain('立即停止所有正在做种的任务')
+    expect(note).toContain('不影响已入库文件')
+    expect(note).toContain('默认开启')
   })
 
   it('tracker 说明写明留空即只用 DHT/PEX，且只补给公开种子', async () => {
@@ -167,13 +171,13 @@ describe('TorrentCard · 受控行为', () => {
   it('保存把八项一起发出去；tracker 按行拆分并丢掉空行；下载目录留空表示用默认目录', async () => {
     const { container, onReload } = await mountCard()
     await act(async () => {
-      toggle(container, '持续做种').click()
+      toggle(container, '下载完成后持续做种').click()
     })
     await type(field(container, 'torrent-trackers'), 'udp://a.invalid:80\n\n  udp://b.invalid:80  \n')
     await submit(container)
 
     expect(endpoints.updateTorrentConfig).toHaveBeenCalledExactlyOnceWith({
-      seeding: true,
+      seedAfterDownload: false,
       portForwarding: true,
       listenPort: 6881,
       trackers: ['udp://a.invalid:80', 'udp://b.invalid:80'],
@@ -231,14 +235,15 @@ describe('TorrentCard · 受控行为', () => {
 
   it('保存后以后端返回值回填，「未保存」提示消失', async () => {
     endpoints.updateTorrentConfig.mockResolvedValue(
-      configResult({ seeding: true, listenPort: 51413, trackers: ['udp://a.invalid:80'] }),
+      configResult({ seedAfterDownload: false, listenPort: 51413, trackers: ['udp://a.invalid:80'] }),
     )
     const { container } = await mountCard()
     await act(async () => {
-      toggle(container, '持续做种').click()
+      toggle(container, '下载完成后持续做种').click()
     })
     await submit(container)
 
+    expect(toggle(container, '下载完成后持续做种').getAttribute('aria-checked')).toBe('false')
     expect(field<HTMLInputElement>(container, 'torrent-listen-port').value).toBe('51413')
     expect(field<HTMLTextAreaElement>(container, 'torrent-trackers').value).toBe('udp://a.invalid:80')
     expect(container.querySelector('.torrent-dirty')).toBeNull()
@@ -535,7 +540,7 @@ describe('TorrentCard · 引擎不可用', () => {
     const { container } = await mountCard({ ...SETTINGS, enabled: false })
     expect(container.querySelector('.alert-warn[role="alert"]')?.textContent).toBe(ENGINE_DOWN_HINT)
 
-    expect(toggle(container, '持续做种').disabled).toBe(true)
+    expect(toggle(container, '下载完成后持续做种').disabled).toBe(true)
     expect(toggle(container, '自动端口映射').disabled).toBe(true)
     expect(toggle(container, '自动更新公共 tracker').disabled).toBe(true)
     expect(field<HTMLInputElement>(container, 'torrent-listen-port').disabled).toBe(true)

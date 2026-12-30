@@ -1,5 +1,5 @@
 diff --git a/crates/librqbit/src/chunk_tracker.rs b/crates/librqbit/src/chunk_tracker.rs
-index de06369..1e49cdf 100644
+index de06369..6d09742 100644
 --- a/crates/librqbit/src/chunk_tracker.rs
 +++ b/crates/librqbit/src/chunk_tracker.rs
 @@ -2,7 +2,10 @@ use std::collections::HashSet;
@@ -33,7 +33,38 @@ index de06369..1e49cdf 100644
      pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
          if self
              .have
-@@ -294,6 +309,14 @@ impl ChunkTracker {
+@@ -269,6 +284,30 @@ impl ChunkTracker {
+         }
+     }
+ 
++    pub fn requeue_piece_preserving_chunks(&mut self, index: ValidPieceIndex) {
++        if self
++            .have
++            .as_slice()
++            .get(index.get() as usize)
++            .map(|r| *r)
++            .unwrap_or_default()
++        {
++            return;
++        }
++        if self
++            .selected
++            .get(index.get() as usize)
++            .map(|r| *r)
++            .unwrap_or_default()
++        {
++            debug!(
++                "requeuing piece={} while preserving downloaded chunks",
++                index
++            );
++            self.queue_pieces.set(index.get() as usize, true);
++        }
++    }
++
+     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
+         let id = idx.get() as usize;
+         // While its hash was being checked the piece was neither in-flight nor have, and
+@@ -294,6 +333,22 @@ impl ChunkTracker {
              .unwrap_or(false)
      }
  
@@ -45,10 +76,18 @@ index de06369..1e49cdf 100644
 +            .unwrap_or(false)
 +    }
 +
++    #[cfg(test)]
++    pub(crate) fn is_piece_queued(&self, index: ValidPieceIndex) -> bool {
++        self.queue_pieces
++            .get(index.get() as usize)
++            .map(|b| *b)
++            .unwrap_or(false)
++    }
++
      pub fn get_remaining_bytes(&self) -> u64 {
          self.hns.needed_bytes
      }
-@@ -713,4 +736,95 @@ mod tests {
+@@ -713,4 +768,147 @@ mod tests {
              "a piece we have is still queued, so a second peer will download it again"
          );
      }
@@ -143,6 +182,58 @@ index de06369..1e49cdf 100644
 +        assert!(ct.is_piece_have(p0));
 +        assert_eq!(ct.remaining_bytes_for_piece(p0), 0);
 +    }
++
++    #[test]
++    fn test_requeue_piece_preserving_chunks_keeps_downloaded_bitmap() {
++        use peer_binary_protocol::Piece;
++
++        let piece_len = CHUNK_SIZE * 4;
++        let l = Lengths::new(piece_len as u64 * 2, piece_len).unwrap();
++        let files = vec![FileInfo {
++            relative_filename: "0".into(),
++            offset_in_torrent: 0,
++            piece_range: 0..2,
++            len: piece_len as u64 * 2,
++            attrs: Default::default(),
++        }];
++        let bf_len = l.piece_bitfield_bytes();
++        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
++        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
++        selected.get_mut(0..2).unwrap().fill(true);
++        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
++
++        let p0 = l.validate_piece_index(0).unwrap();
++        let chunks: Vec<_> = l.iter_chunk_infos(p0).collect();
++
++        ct.reserve_needed_piece(p0);
++        assert!(!ct.is_piece_queued(p0));
++
++        let buf = vec![0u8; chunks[0].size as usize];
++        let msg0 = Piece::from_data(p0.get(), chunks[0].offset, &buf[..]);
++        let msg1 = Piece::from_data(p0.get(), chunks[1].offset, &buf[..]);
++        ct.mark_chunk_downloaded(&msg0).unwrap();
++        ct.mark_chunk_downloaded(&msg1).unwrap();
++        assert!(ct.is_chunk_downloaded(&chunks[0]));
++        assert!(ct.is_chunk_downloaded(&chunks[1]));
++        assert!(!ct.is_chunk_downloaded(&chunks[2]));
++
++        // Requeue preserving chunks: piece is queued again, downloaded chunks stay intact.
++        ct.requeue_piece_preserving_chunks(p0);
++        assert!(ct.is_piece_queued(p0));
++        assert!(ct.is_chunk_downloaded(&chunks[0]));
++        assert!(ct.is_chunk_downloaded(&chunks[1]));
++        assert!(!ct.is_chunk_downloaded(&chunks[2]));
++        assert_eq!(
++            ct.remaining_bytes_for_piece(p0),
++            (piece_len - CHUNK_SIZE * 2) as u64
++        );
++
++        // Only mark_piece_broken_if_not_have wipes chunk_status.
++        ct.mark_piece_broken_if_not_have(p0);
++        assert!(!ct.is_chunk_downloaded(&chunks[0]));
++        assert!(!ct.is_chunk_downloaded(&chunks[1]));
++        assert_eq!(ct.remaining_bytes_for_piece(p0), piece_len as u64);
++    }
  }
 diff --git a/crates/librqbit/src/http_api/handlers/streaming.rs b/crates/librqbit/src/http_api/handlers/streaming.rs
 index eab3d0c..c91d3d8 100644
@@ -197,19 +288,22 @@ index eab3d0c..c91d3d8 100644
              http::header::CONTENT_LENGTH,
              HeaderValue::from_maybe_shared(Bytes::from(stream.len().to_string())).unwrap(),
 diff --git a/crates/librqbit/src/piece_tracker.rs b/crates/librqbit/src/piece_tracker.rs
-index 7d87287..edb213d 100644
+index 7d87287..9709604 100644
 --- a/crates/librqbit/src/piece_tracker.rs
 +++ b/crates/librqbit/src/piece_tracker.rs
-@@ -15,7 +15,7 @@ use std::{
+@@ -15,7 +15,10 @@ use std::{
  };
  
  use buffers::ByteBuf;
 -use librqbit_core::lengths::ValidPieceIndex;
-+use librqbit_core::{constants::CHUNK_SIZE, lengths::ValidPieceIndex};
++use librqbit_core::{
++    constants::CHUNK_SIZE,
++    lengths::{ChunkInfo, ValidPieceIndex},
++};
  use peer_binary_protocol::Piece;
  
  use crate::{
-@@ -24,11 +24,27 @@ use crate::{
+@@ -24,22 +27,109 @@ use crate::{
      type_aliases::{FileInfos, FilePriorities, PeerHandle},
  };
  
@@ -224,6 +318,26 @@ index 7d87287..edb213d 100644
 +const CRITICAL_SLOW_MIN_ELAPSED: Duration = Duration::from_secs(6);
 +const CRITICAL_SLOW_MULTIPLIER: f64 = 3.0;
 +
++const MAX_COOP_PEERS: usize = 8;
++const COOP_CHUNK_BATCH: usize = 4;
++const COOP_MIN_PEER_MAX_LEASES: usize = 4;
++const COOP_MEDIUM_PEER_MAX_LEASES: usize = 6;
++const COOP_MAX_PEER_MAX_LEASES: usize = 8;
++const COOP_MEDIUM_PEER_BPS: u64 = 64 * 1024;
++const COOP_FAST_PEER_BPS: u64 = 256 * 1024;
++const COOP_CHUNK_LEASE_TIMEOUT: Duration = Duration::from_secs(3);
++const COOP_PEER_STALL_TIMEOUT: Duration = Duration::from_secs(3);
++const COOP_PEER_COOLDOWN: Duration = Duration::from_secs(10);
++const ISOLATED_RETRY_PROVEN_GRACE: Duration = Duration::from_secs(1);
++
++fn coop_peer_max_leases(peer_bps: Option<u64>) -> usize {
++    match peer_bps {
++        Some(bps) if bps >= COOP_FAST_PEER_BPS => COOP_MAX_PEER_MAX_LEASES,
++        Some(bps) if bps >= COOP_MEDIUM_PEER_BPS => COOP_MEDIUM_PEER_MAX_LEASES,
++        _ => COOP_MIN_PEER_MAX_LEASES,
++    }
++}
++
  /// Tracks a piece currently being downloaded.
  #[derive(Debug, Clone)]
  pub struct InflightPiece {
@@ -234,37 +348,649 @@ index 7d87287..edb213d 100644
 +    pub last_progress: Instant,
 +    pub last_stolen: Option<Instant>,
 +    pub chunks_received: u32,
++    pub coop_mode: bool,
++    pub attempt_epoch: u64,
++    pub isolated_retry: bool,
++    pub multi_contributor: bool,
++    pub contributors: HashSet<PeerHandle>,
++    pub chunk_owners: HashMap<u32, (PeerHandle, Instant)>,
++    pub coop_peers: HashSet<PeerHandle>,
++}
++
++impl InflightPiece {
++    /// Strict per-mode authorization for writing/marking a received chunk.
++    ///
++    /// - In `coop_mode`, ONLY the peer currently holding the lease in `chunk_owners`
++    ///   for `chunk_index` at `req_epoch` is authorized (no `inflight.peer` bypass,
++    ///   no `None` bypass).
++    /// - In single-peer mode (`!coop_mode`), ONLY `inflight.peer` at `req_epoch` is authorized.
++    pub fn is_authorized_for_chunk(
++        &self,
++        peer: PeerHandle,
++        chunk_index: u32,
++        req_epoch: u64,
++    ) -> bool {
++        if self.attempt_epoch != req_epoch {
++            return false;
++        }
++        if self.coop_mode {
++            self.chunk_owners
++                .get(&chunk_index)
++                .is_some_and(|(owner, _)| *owner == peer)
++        } else {
++            self.peer == peer
++        }
++    }
++}
++
++/// Metadata returned when removing a completed piece from in-flight tracking.
++#[derive(Debug, Clone, Copy)]
++pub struct TakenInflight {
++    pub duration: Duration,
++    pub multi_contributor: bool,
++    pub attempt_epoch: u64,
  }
  
  /// Result of attempting to acquire a piece.
-@@ -56,6 +72,10 @@ where
+ #[derive(Debug)]
+ pub enum AcquireResult {
+     /// A new piece was reserved from the queue.
+-    Reserved(ValidPieceIndex),
++    Reserved {
++        piece: ValidPieceIndex,
++        epoch: u64,
++    },
+     /// A piece was stolen from a slower peer.
+     Stolen {
+         piece: ValidPieceIndex,
+         from_peer: PeerHandle,
++        epoch: u64,
++    },
++    /// A batch of chunks from a critical piece was leased in cooperative mode.
++    CoopChunks {
++        piece: ValidPieceIndex,
++        chunks: Vec<ChunkInfo>,
++        epoch: u64,
+     },
+     /// No pieces are available for this peer.
+     NoneAvailable,
+@@ -56,6 +146,14 @@ where
      pub peer: PeerHandle,
      /// The peer's average piece download time (for steal calculations).
      pub peer_avg_time: Option<Duration>,
 +    /// The peer's estimated download speed in bytes/sec (for speed-aware critical rescue).
 +    pub peer_bps: Option<u64>,
-+    /// Critical pieces to hand over aggressively if stalled.
++    /// Critical pieces to schedule cooperatively (or rescue if in isolated retry).
 +    pub critical_pieces: &'a [ValidPieceIndex],
++    /// Adjacent sequential overflow pieces immediately following first_missing.
++    pub critical_prefix: &'a [ValidPieceIndex],
++    /// Whether at least one live peer currently has any piece in `critical_pieces`.
++    pub any_live_peer_has_critical: bool,
      /// Priority pieces to check first (e.g., for streaming).
      pub priority_pieces: I,
      /// File download priority ordering.
-@@ -126,6 +146,11 @@ impl PieceTracker {
+@@ -73,12 +171,19 @@ where
+ /// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
+ /// (in-flight) and by which peer. This ensures that:
+ ///
+-/// - A piece is only assigned to one peer at a time (unless stolen)
+-/// - Pieces are properly requeued when a peer dies
++/// - Non-critical pieces are assigned to one peer at a time (unless stolen)
++/// - Critical streaming pieces can be downloaded cooperatively at chunk granularity
++/// - Pieces are properly requeued when a peer dies or chokes without discarding progress
+ /// - State transitions maintain invariants
+ pub struct PieceTracker {
+     chunks: ChunkTracker,
+     inflight: HashMap<ValidPieceIndex, InflightPiece>,
++    piece_epochs: HashMap<ValidPieceIndex, u64>,
++    piece_contributors: HashMap<ValidPieceIndex, HashSet<PeerHandle>>,
++    isolated_retry_pieces: HashMap<ValidPieceIndex, Instant>,
++    peer_coop_cooldowns: HashMap<PeerHandle, Instant>,
++    peer_last_coop_activity: HashMap<PeerHandle, Instant>,
++    peer_non_critical_progress: HashMap<PeerHandle, Instant>,
+ }
+ 
+ impl PieceTracker {
+@@ -89,6 +194,12 @@ impl PieceTracker {
+         Self {
+             chunks,
+             inflight: HashMap::new(),
++            piece_epochs: HashMap::new(),
++            piece_contributors: HashMap::new(),
++            isolated_retry_pieces: HashMap::new(),
++            peer_coop_cooldowns: HashMap::new(),
++            peer_last_coop_activity: HashMap::new(),
++            peer_non_critical_progress: HashMap::new(),
+         }
+     }
+ 
+@@ -111,13 +222,19 @@ impl PieceTracker {
+ 
+     // === PIECE ACQUISITION ===
+ 
+-    /// Attempt to acquire a piece for the requesting peer.
++    /// Attempt to acquire a piece (or a cooperative chunk batch) for the requesting peer.
+     ///
+-    /// The acquisition strategy is:
++    /// When `critical_pieces` is empty (e.g. `/download/*`), preserves 100% native
++    /// 1-piece-1-peer scheduling:
+     /// 1. Try to steal a piece from a peer that's 10x slower
+     /// 2. Try to reserve a piece from the queue (priority pieces first)
+     /// 3. Try to steal a piece from a peer that's 3x slower
+     ///
++    /// When `critical_pieces` is non-empty, critical pieces use chunk-level multi-peer
++    /// cooperative scheduling (unless in single-peer `isolated_retry`), and starvation
++    /// gating restricts overflow/cooldown peers to `critical_prefix` when at least one
++    /// live peer holds a critical piece.
++    ///
+     /// If `Stolen` is returned, the caller MUST call `peers.on_steal()` to notify
+     /// the old peer and update counters.
+     pub fn acquire_piece<I, P, S>(&mut self, mut req: AcquireRequest<I, P, S>) -> AcquireResult
+@@ -126,6 +243,56 @@ impl PieceTracker {
          P: Fn(ValidPieceIndex) -> bool,
          S: Fn(ValidPieceIndex) -> bool,
      {
-+        // 0. Try steal stalled critical streaming pieces
-+        if let Some(result) = self.try_steal_critical(&req) {
-+            return result;
++        let now = Instant::now();
++        self.cleanup_stale_coop_pieces(req.critical_pieces, &req.can_steal, now);
++
++        if !req.critical_pieces.is_empty() {
++            let (coop_res, peer_has_active_coop_lease) =
++                self.try_acquire_critical_coop(&req, now);
++            if let Some(result) = coop_res {
++                return result;
++            }
++
++            // Fallback steal for non-coop critical pieces (e.g. isolated_retry rounds).
++            if let Some(result) = self.try_steal_critical(&req, now) {
++                return result;
++            }
++
++            // If a piece originally reserved in non-coop single-peer mode later became
++            // critical (e.g. tail Probe or seek target) and its owner stalled for >= 4s
++            // with zero progress, and no proven stealer rescued it above, evict the stalled
++            // owner into coop cooldown and transition the piece into coop mode so even an
++            // unproven rescuer (peer_bps == None) can save it without deadlocking.
++            if !peer_has_active_coop_lease
++                && !self.is_peer_on_coop_cooldown(req.peer, req.peer_bps, now)
++                && self.evict_stalled_non_coop_critical(&req, now)
++                && let (Some(result), _) = self.try_acquire_critical_coop(&req, now)
++            {
++                return result;
++            }
++
++            // If this peer already holds active coop chunk leases on a critical piece,
++            // keep it focused on those chunks rather than diverting to non-critical pieces.
++            if peer_has_active_coop_lease {
++                return AcquireResult::NoneAvailable;
++            }
++
++            // Starvation gating with dead-piece backoff: only block distant unrelated
++            // queued pieces when at least one live peer has a critical piece.
++            if req.any_live_peer_has_critical {
++                for &piece in req.critical_prefix {
++                    if !req.critical_pieces.contains(&piece)
++                        && !self.chunks.is_piece_have(piece)
++                        && !self.inflight.contains_key(&piece)
++                        && (req.peer_has_piece)(piece)
++                    {
++                        return self.reserve_piece(piece, req.peer, false);
++                    }
++                }
++                return AcquireResult::NoneAvailable;
++            }
 +        }
 +
          // 1. Try steal with 10x threshold (very slow peer)
          if let Some(result) = self.try_steal(&req, 10.0) {
              return result;
-@@ -166,16 +191,102 @@ impl PieceTracker {
-     /// Reserve a piece: remove from queue, add to inflight.
-     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
+@@ -138,7 +305,7 @@ impl PieceTracker {
+                 && !self.inflight.contains_key(&piece)
+                 && (req.peer_has_piece)(piece)
+             {
+-                return self.reserve_piece(piece, req.peer);
++                return self.reserve_piece(piece, req.peer, false);
+             }
+         }
+ 
+@@ -151,7 +318,7 @@ impl PieceTracker {
+ 
+         for piece in queued {
+             if (req.peer_has_piece)(piece) {
+-                return self.reserve_piece(piece, req.peer);
++                return self.reserve_piece(piece, req.peer, false);
+             }
+         }
+ 
+@@ -163,17 +330,542 @@ impl PieceTracker {
+         AcquireResult::NoneAvailable
+     }
+ 
+-    /// Reserve a piece: remove from queue, add to inflight.
+-    fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
++    fn evict_stalled_non_coop_critical<I, P, S>(
++        &mut self,
++        req: &AcquireRequest<I, P, S>,
++        now: Instant,
++    ) -> bool
++    where
++        I: Iterator<Item = ValidPieceIndex>,
++        P: Fn(ValidPieceIndex) -> bool,
++        S: Fn(ValidPieceIndex) -> bool,
++    {
++        let victim = req.critical_pieces.iter().copied().find(|&piece| {
++            let Some(info) = self.inflight.get(&piece) else {
++                return false;
++            };
++            !info.coop_mode
++                && !info.isolated_retry
++                && info.peer != req.peer
++                && info.last_stolen.is_none()
++                && now.saturating_duration_since(info.last_progress) >= CRITICAL_STALL_NO_PROGRESS
++                && (req.peer_has_piece)(piece)
++                && (req.can_steal)(piece)
++        });
++        let Some(piece) = victim else {
++            return false;
++        };
++        let Some(info) = self.inflight.remove(&piece) else {
++            return false;
++        };
++        self.chunks.requeue_piece_preserving_chunks(piece);
++        self.peer_coop_cooldowns.insert(info.peer, now);
++        self.peer_last_coop_activity.remove(&info.peer);
++        true
++    }
++
++    fn current_epoch(&self, piece: ValidPieceIndex) -> u64 {
++        self.piece_epochs.get(&piece).copied().unwrap_or(0)
++    }
++
++    fn cleanup_stale_coop_pieces<S>(
++        &mut self,
++        critical_pieces: &[ValidPieceIndex],
++        can_steal: &S,
++        now: Instant,
++    ) where
++        S: Fn(ValidPieceIndex) -> bool,
++    {
++        self.peer_coop_cooldowns
++            .retain(|_, cooldown_at| now.saturating_duration_since(*cooldown_at) < COOP_PEER_COOLDOWN);
++
++        // Determine each peer's earliest active cooperative lease across all critical pieces.
++        // Only evict a peer from the coop pool and place it in 10s cooldown when it has gone
++        // COOP_PEER_STALL_TIMEOUT (3s) consecutive without ANY block response (peer-level stall).
++        // High-RTT / medium-speed peers steadily returning blocks are NOT cooled down; their
++        // individual expired chunks remain eligible for block-level re-dispatch.
++        let mut earliest_active_lease: HashMap<PeerHandle, Instant> = HashMap::new();
++        for info in self.inflight.values() {
++            if !info.coop_mode {
++                continue;
++            }
++            for &(owner, leased_at) in info.chunk_owners.values() {
++                earliest_active_lease
++                    .entry(owner)
++                    .and_modify(|e| {
++                        if leased_at < *e {
++                            *e = leased_at;
++                        }
++                    })
++                    .or_insert(leased_at);
++            }
++        }
++
++        let mut stalled_peers = HashSet::new();
++        for (peer, earliest) in earliest_active_lease {
++            let stall_ref = match self.peer_last_coop_activity.get(&peer) {
++                Some(&last_resp) if last_resp > earliest => last_resp,
++                _ => earliest,
++            };
++            if now.saturating_duration_since(stall_ref) >= COOP_PEER_STALL_TIMEOUT {
++                stalled_peers.insert(peer);
++            }
++        }
++
++        let mut evicted_stalled_peers = HashSet::new();
++        let mut stale_non_critical = Vec::new();
++        for (&piece, info) in &mut self.inflight {
++            if !info.coop_mode {
++                continue;
++            }
++
++            if !stalled_peers.is_empty() && (can_steal)(piece) {
++                let mut piece_evicted = Vec::new();
++                info.chunk_owners.retain(|_, (owner, _)| {
++                    if stalled_peers.contains(owner) {
++                        piece_evicted.push(*owner);
++                        false
++                    } else {
++                        true
++                    }
++                });
++                for tp in piece_evicted {
++                    info.coop_peers.remove(&tp);
++                    evicted_stalled_peers.insert(tp);
++                }
++            }
++
++            info.coop_peers
++                .retain(|p| info.chunk_owners.values().any(|(o, _)| o == p));
++
++            if !critical_pieces.contains(&piece)
++                && info.coop_peers.is_empty()
++                && info.chunk_owners.is_empty()
++            {
++                stale_non_critical.push(piece);
++            }
++        }
++
++        for tp in evicted_stalled_peers {
++            self.peer_coop_cooldowns.insert(tp, now);
++            self.peer_last_coop_activity.remove(&tp);
++        }
++
++        for piece in stale_non_critical {
++            self.inflight.remove(&piece);
++            self.chunks.requeue_piece_preserving_chunks(piece);
++        }
++    }
++
++    fn is_peer_on_coop_cooldown(
++        &mut self,
++        peer: PeerHandle,
++        peer_bps: Option<u64>,
++        now: Instant,
++    ) -> bool {
++        let Some(&cooldown_at) = self.peer_coop_cooldowns.get(&peer) else {
++            return false;
++        };
++        if now.saturating_duration_since(cooldown_at) >= COOP_PEER_COOLDOWN {
++            self.peer_coop_cooldowns.remove(&peer);
++            return false;
++        }
++        if peer_bps.is_some_and(|bps| bps >= CRITICAL_MIN_STEALER_BPS)
++            && self
++                .peer_non_critical_progress
++                .get(&peer)
++                .is_some_and(|&prog_at| prog_at > cooldown_at)
++        {
++            self.peer_coop_cooldowns.remove(&peer);
++            return false;
++        }
++        true
++    }
++
++    fn collect_available_coop_chunks(
++        chunks: &ChunkTracker,
++        chunk_owners: &HashMap<u32, (PeerHandle, Instant)>,
++        piece: ValidPieceIndex,
++        limit: usize,
++        redispatch_for: Option<(PeerHandle, Instant)>,
++    ) -> Vec<ChunkInfo> {
++        let mut out = Vec::with_capacity(limit);
++        if limit == 0 {
++            return out;
++        }
++        // Prefer unowned undownloaded chunks first.
++        for chunk in chunks.get_lengths().iter_chunk_infos(piece) {
++            if chunks.is_chunk_downloaded(&chunk) {
++                continue;
++            }
++            if chunk_owners.contains_key(&chunk.chunk_index) {
++                continue;
++            }
++            out.push(chunk);
++            if out.len() >= limit {
++                return out;
++            }
++        }
++        // If no unowned chunks remain, allow block-level re-dispatch of individual
++        // chunks whose lease expired (oldest first) without cooling down non-stalled owners.
++        if let Some((requester, now)) = redispatch_for {
++            let mut expired: Vec<(Instant, ChunkInfo)> = chunks
++                .get_lengths()
++                .iter_chunk_infos(piece)
++                .filter_map(|chunk| {
++                    if chunks.is_chunk_downloaded(&chunk) {
++                        return None;
++                    }
++                    let &(owner, leased_at) = chunk_owners.get(&chunk.chunk_index)?;
++                    if owner == requester
++                        || now.saturating_duration_since(leased_at) < COOP_CHUNK_LEASE_TIMEOUT
++                    {
++                        return None;
++                    }
++                    Some((leased_at, chunk))
++                })
++                .collect();
++            expired.sort_by_key(|(leased_at, _)| *leased_at);
++            for (_, chunk) in expired {
++                out.push(chunk);
++                if out.len() >= limit {
++                    break;
++                }
++            }
++        }
++        out
++    }
++
++    fn count_peer_total_coop_leases(&self, peer: PeerHandle) -> usize {
++        self.inflight
++            .values()
++            .filter(|info| info.coop_mode)
++            .map(|info| {
++                info.chunk_owners
++                    .values()
++                    .filter(|(owner, _)| *owner == peer)
++                    .count()
++            })
++            .sum()
++    }
++
++    fn try_acquire_critical_coop<I, P, S>(
++        &mut self,
++        req: &AcquireRequest<I, P, S>,
++        now: Instant,
++    ) -> (Option<AcquireResult>, bool)
++    where
++        I: Iterator<Item = ValidPieceIndex>,
++        P: Fn(ValidPieceIndex) -> bool,
++        S: Fn(ValidPieceIndex) -> bool,
++    {
++        let on_cooldown = self.is_peer_on_coop_cooldown(req.peer, req.peer_bps, now);
++        let peer_total_coop_leases = self.count_peer_total_coop_leases(req.peer);
++        let mut peer_has_active_coop_lease = peer_total_coop_leases > 0;
++        let max_leases = coop_peer_max_leases(req.peer_bps);
++
++        for &piece in req.critical_pieces {
++            if self.chunks.is_piece_have(piece) {
++                continue;
++            }
++            if !(req.peer_has_piece)(piece) {
++                continue;
++            }
++
++            // If this piece is scheduled for a single-peer isolated retry after a
++            // multi-contributor SHA-1 failure, keep it out of coop mode for one round.
++            if !self.inflight.contains_key(&piece)
++                && let Some(&retry_since) = self.isolated_retry_pieces.get(&piece)
++            {
++                if on_cooldown {
++                    continue;
++                }
++                let is_proven = req
++                    .peer_bps
++                    .is_some_and(|bps| bps >= CRITICAL_MIN_STEALER_BPS);
++                if !is_proven
++                    && now.saturating_duration_since(retry_since) < ISOLATED_RETRY_PROVEN_GRACE
++                {
++                    continue;
++                }
++                self.isolated_retry_pieces.remove(&piece);
++                return (
++                    Some(self.reserve_piece(piece, req.peer, true)),
++                    peer_has_active_coop_lease,
++                );
++            }
++
++            if let Some(info) = self.inflight.get_mut(&piece) {
++                // Keep in-flight single-peer pieces (including isolated_retry or previously
++                // reserved non-coop pieces) in single-peer mode so their in-flight requests
++                // stay valid; try_steal_critical rescues them if stalled.
++                if !info.coop_mode || info.isolated_retry {
++                    continue;
++                }
++
++                if info
++                    .chunk_owners
++                    .values()
++                    .any(|(owner, _)| *owner == req.peer)
++                {
++                    peer_has_active_coop_lease = true;
++                }
++
++                if !info.coop_peers.contains(&req.peer) {
++                    if on_cooldown || info.coop_peers.len() >= MAX_COOP_PEERS {
++                        continue;
++                    }
++                }
++
++                if peer_total_coop_leases >= max_leases {
++                    continue;
++                }
++
++                let batch_limit =
++                    COOP_CHUNK_BATCH.min(max_leases.saturating_sub(peer_total_coop_leases));
++                let redispatch_for = if (req.can_steal)(piece) {
++                    Some((req.peer, now))
++                } else {
++                    None
++                };
++                let leased = Self::collect_available_coop_chunks(
++                    &self.chunks,
++                    &info.chunk_owners,
++                    piece,
++                    batch_limit,
++                    redispatch_for,
++                );
++                if leased.is_empty() {
++                    continue;
++                }
++
++                let mut displaced_owners = HashSet::new();
++                info.coop_peers.insert(req.peer);
++                for c in &leased {
++                    if let Some((prev_owner, _)) =
++                        info.chunk_owners.insert(c.chunk_index, (req.peer, now))
++                        && prev_owner != req.peer
++                    {
++                        displaced_owners.insert(prev_owner);
++                    }
++                }
++                for prev_owner in displaced_owners {
++                    let still_has_leases = info
++                        .chunk_owners
++                        .values()
++                        .any(|(owner, _)| *owner == prev_owner);
++                    if !still_has_leases {
++                        info.coop_peers.remove(&prev_owner);
++                    }
++                }
++                return (
++                    Some(AcquireResult::CoopChunks {
++                        piece,
++                        chunks: leased,
++                        epoch: info.attempt_epoch,
++                    }),
++                    true,
++                );
++            }
++
++            // Not currently in-flight: enter coop mode for this critical piece.
++            if on_cooldown {
++                continue;
++            }
++            if peer_total_coop_leases >= max_leases {
++                continue;
++            }
++            let batch_limit =
++                COOP_CHUNK_BATCH.min(max_leases.saturating_sub(peer_total_coop_leases));
++            let empty_owners = HashMap::new();
++            let leased = Self::collect_available_coop_chunks(
++                &self.chunks,
++                &empty_owners,
++                piece,
++                batch_limit,
++                None,
++            );
++            if leased.is_empty() {
++                continue;
++            }
++
++            self.chunks.reserve_needed_piece(piece);
++            let epoch = self.current_epoch(piece);
++            let contributors = self
++                .piece_contributors
++                .get(&piece)
++                .cloned()
++                .unwrap_or_default();
++            let multi_contributor = contributors.len() > 1;
++            let mut chunk_owners = HashMap::with_capacity(leased.len());
++            for c in &leased {
++                chunk_owners.insert(c.chunk_index, (req.peer, now));
++            }
++            let mut coop_peers = HashSet::new();
++            coop_peers.insert(req.peer);
++
++            self.inflight.insert(
++                piece,
++                InflightPiece {
++                    peer: req.peer,
++                    prev_peer: None,
++                    steal_count: 0,
++                    started: now,
++                    last_progress: now,
++                    last_stolen: None,
++                    chunks_received: 0,
++                    coop_mode: true,
++                    attempt_epoch: epoch,
++                    isolated_retry: false,
++                    multi_contributor,
++                    contributors,
++                    chunk_owners,
++                    coop_peers,
++                },
++            );
++
++            return (
++                Some(AcquireResult::CoopChunks {
++                    piece,
++                    chunks: leased,
++                    epoch,
++                }),
++                true,
++            );
++        }
++
++        (None, peer_has_active_coop_lease)
++    }
++
++    /// Reserve a piece: remove from queue, add to inflight (single-peer mode).
++    fn reserve_piece(
++        &mut self,
++        piece: ValidPieceIndex,
++        peer: PeerHandle,
++        isolated_retry: bool,
++    ) -> AcquireResult {
++        self.isolated_retry_pieces.remove(&piece);
          self.chunks.reserve_needed_piece(piece);
 +        let now = Instant::now();
++        let epoch = self.current_epoch(piece);
++        let contributors = self
++            .piece_contributors
++            .get(&piece)
++            .cloned()
++            .unwrap_or_default();
++        let multi_contributor = contributors.len() > 1;
          self.inflight.insert(
              piece,
              InflightPiece {
@@ -276,11 +1002,19 @@ index 7d87287..edb213d 100644
 +                last_progress: now,
 +                last_stolen: None,
 +                chunks_received: 0,
++                coop_mode: false,
++                attempt_epoch: epoch,
++                isolated_retry,
++                multi_contributor,
++                contributors,
++                chunk_owners: HashMap::new(),
++                coop_peers: HashSet::new(),
              },
          );
-         AcquireResult::Reserved(piece)
-     }
- 
+-        AcquireResult::Reserved(piece)
++        AcquireResult::Reserved { piece, epoch }
++    }
++
 +    fn is_steal_cooldown_active(info: &InflightPiece, peer: PeerHandle, now: Instant) -> bool {
 +        let Some(last_stolen) = info.last_stolen else {
 +            return false;
@@ -295,21 +1029,25 @@ index 7d87287..edb213d 100644
 +            || (info.prev_peer == Some(peer) && since_steal < CRITICAL_PREV_PEER_COOLDOWN)
 +    }
 +
-+    /// Try to steal a stalled critical streaming piece from another peer.
++    /// Try to steal a stalled non-coop critical streaming piece (e.g. isolated_retry) from another peer.
 +    fn try_steal_critical<I, P, S>(
 +        &mut self,
 +        req: &AcquireRequest<I, P, S>,
++        now: Instant,
 +    ) -> Option<AcquireResult>
 +    where
 +        I: Iterator<Item = ValidPieceIndex>,
 +        P: Fn(ValidPieceIndex) -> bool,
 +        S: Fn(ValidPieceIndex) -> bool,
 +    {
-+        let now = Instant::now();
 +        for &piece in req.critical_pieces {
 +            let Some(info) = self.inflight.get(&piece) else {
 +                continue;
 +            };
++            // Strict mutual exclusion: never run native steal against coop_mode pieces.
++            if info.coop_mode {
++                continue;
++            }
 +            if info.peer == req.peer {
 +                continue;
 +            }
@@ -317,8 +1055,11 @@ index 7d87287..edb213d 100644
 +                continue;
 +            }
 +            let elapsed = now.saturating_duration_since(info.started);
-+            let hard_stall =
-+                now.saturating_duration_since(info.last_progress) >= CRITICAL_STALL_NO_PROGRESS;
++            let proven_stealer = req
++                .peer_bps
++                .is_some_and(|bps| bps >= CRITICAL_MIN_STEALER_BPS);
++            let hard_stall = proven_stealer
++                && now.saturating_duration_since(info.last_progress) >= CRITICAL_STALL_NO_PROGRESS;
 +            let slow_avg = req.peer_avg_time.is_some_and(|my_avg| {
 +                elapsed
 +                    >= my_avg
@@ -348,6 +1089,7 @@ index 7d87287..edb213d 100644
 +
 +            let info = self.inflight.get_mut(&piece)?;
 +            let from_peer = info.peer;
++            let epoch = info.attempt_epoch;
 +            info.prev_peer = Some(from_peer);
 +            info.steal_count = info.steal_count.saturating_add(1);
 +            info.peer = req.peer;
@@ -355,26 +1097,30 @@ index 7d87287..edb213d 100644
 +            info.last_progress = now;
 +            info.last_stolen = Some(now);
 +            info.chunks_received = 0;
-+            return Some(AcquireResult::Stolen { piece, from_peer });
++            return Some(AcquireResult::Stolen {
++                piece,
++                from_peer,
++                epoch,
++            });
 +        }
 +
 +        None
-+    }
-+
+     }
+ 
      /// Try to steal a piece from a slower peer.
-     fn try_steal<I, P, S>(
-         &mut self,
-@@ -189,6 +300,7 @@ impl PieceTracker {
+@@ -189,15 +881,18 @@ impl PieceTracker {
      {
          let my_avg = req.peer_avg_time?;
          let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
 +        let now = Instant::now();
  
-         // Find the slowest piece from another peer that exceeds threshold
+-        // Find the slowest piece from another peer that exceeds threshold
++        // Find the slowest non-coop piece from another peer that exceeds threshold
          // and that the stealing peer actually has (can download)
-@@ -196,8 +308,9 @@ impl PieceTracker {
+         let (piece, old_peer, _) = self
              .inflight
              .iter()
++            .filter(|(_, info)| !info.coop_mode)
              .filter(|(_, info)| info.peer != req.peer)
 +            .filter(|(_, info)| !Self::is_steal_cooldown_active(info, req.peer, now))
              .filter(|(p, _)| (req.peer_has_piece)(**p))
@@ -383,10 +1129,14 @@ index 7d87287..edb213d 100644
              .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
              .max_by_key(|(_, _, elapsed)| *elapsed)?;
  
-@@ -208,8 +321,13 @@ impl PieceTracker {
+@@ -206,14 +901,21 @@ impl PieceTracker {
+             return None;
+         }
  
-         // Update ownership (piece stays in inflight, just changes owner)
+-        // Update ownership (piece stays in inflight, just changes owner)
++        // Update ownership (piece stays in inflight, just changes owner; chunk_status preserved)
          let info = self.inflight.get_mut(&piece)?;
++        let epoch = info.attempt_epoch;
 +        info.prev_peer = Some(old_peer);
 +        info.steal_count = info.steal_count.saturating_add(1);
          info.peer = req.peer;
@@ -398,7 +1148,223 @@ index 7d87287..edb213d 100644
  
          Some(AcquireResult::Stolen {
              piece,
-@@ -286,7 +404,17 @@ impl PieceTracker {
+             from_peer: old_peer,
++            epoch,
+         })
+     }
+ 
+@@ -221,43 +923,128 @@ impl PieceTracker {
+ 
+     /// Remove piece from inflight tracking (e.g., after all chunks received).
+     ///
+-    /// Returns download duration if piece was in-flight.
++    /// Returns download duration, contributor multiplicity, and attempt epoch if piece was in-flight.
+     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
+     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
+-    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
++    pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<TakenInflight> {
+         let inflight = self.inflight.remove(&piece)?;
+-        Some(inflight.started.elapsed())
++        Some(TakenInflight {
++            duration: inflight.started.elapsed(),
++            multi_contributor: inflight.multi_contributor,
++            attempt_epoch: inflight.attempt_epoch,
++        })
+     }
+ 
+     /// Mark piece as downloaded after successful hash verification.
+     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+         self.chunks.mark_piece_downloaded(piece);
++        self.piece_contributors.remove(&piece);
++        self.isolated_retry_pieces.remove(&piece);
+     }
+ 
+-    /// Mark piece as failed after hash verification failure - requeues the piece.
+-    pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
++    /// Mark piece as failed after hash verification failure - clears chunks, increments epoch,
++    /// and schedules an isolated single-peer retry if multiple peers contributed.
++    pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex, multi_contributor: bool) {
++        self.inflight.remove(&piece);
+         self.chunks.mark_piece_broken_if_not_have(piece);
++        self.piece_contributors.remove(&piece);
++        let epoch = self.piece_epochs.entry(piece).or_insert(0);
++        *epoch = epoch.saturating_add(1);
++        if multi_contributor {
++            self.isolated_retry_pieces.insert(piece, Instant::now());
++        } else {
++            self.isolated_retry_pieces.remove(&piece);
++        }
+     }
+ 
+-    /// Release all pieces owned by a peer (on peer death).
+-    ///
+-    /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
+-    /// Returns the number of pieces released.
++    /// Release all chunk leases and single-owner pieces held by a choked peer,
++    /// preserving downloaded `chunk_status` and contributor records.
++    pub fn release_peer_chunks(&mut self, peer: PeerHandle) -> usize {
++        self.release_peer_internal(peer)
++    }
++
++    /// Release all pieces / coop chunk leases owned by a peer (on peer death),
++    /// preserving downloaded `chunk_status` and contributor records.
+     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
+-        // Collect pieces to release (can't modify while iterating)
+-        let pieces_to_release: Vec<_> = self
+-            .inflight
+-            .iter()
+-            .filter(|(_, info)| info.peer == peer)
+-            .map(|(p, _)| *p)
+-            .collect();
++        self.release_peer_internal(peer)
++    }
+ 
+-        let count = pieces_to_release.len();
+-        for piece in pieces_to_release {
++    fn release_peer_internal(&mut self, peer: PeerHandle) -> usize {
++        let mut released = 0usize;
++        let mut empty_coop_pieces = Vec::new();
++        let mut released_single_pieces = Vec::new();
++
++        for (&piece, info) in &mut self.inflight {
++            if info.coop_mode {
++                let before_leases = info.chunk_owners.len();
++                info.chunk_owners.retain(|_, (owner, _)| *owner != peer);
++                let removed_leases = before_leases - info.chunk_owners.len();
++                let removed_peer = info.coop_peers.remove(&peer);
++                if removed_leases > 0 || removed_peer {
++                    released += 1;
++                }
++                if info.coop_peers.is_empty() && info.chunk_owners.is_empty() {
++                    if removed_leases == 0 && !removed_peer && info.peer == peer {
++                        released += 1;
++                    }
++                    empty_coop_pieces.push(piece);
++                }
++            } else if info.peer == peer {
++                released_single_pieces.push((piece, info.isolated_retry && info.chunks_received == 0));
++                released += 1;
++            }
++        }
++
++        for piece in empty_coop_pieces {
+             self.inflight.remove(&piece);
+-            self.chunks.mark_piece_broken_if_not_have(piece);
++            self.chunks.requeue_piece_preserving_chunks(piece);
++        }
++
++        let now = Instant::now();
++        for (piece, restore_isolated_retry) in released_single_pieces {
++            self.inflight.remove(&piece);
++            self.chunks.requeue_piece_preserving_chunks(piece);
++            if restore_isolated_retry {
++                self.isolated_retry_pieces.insert(piece, now);
++            }
++        }
++
++        self.peer_last_coop_activity.remove(&peer);
++        released
++    }
++
++    /// Return how long until the earliest coop chunk lease or isolated-retry grace expires.
++    pub fn next_critical_wake_delay(&self) -> Option<Duration> {
++        let now = Instant::now();
++        let mut earliest: Option<Duration> = None;
++
++        for info in self.inflight.values() {
++            if !info.coop_mode {
++                continue;
++            }
++            for &(_, leased_at) in info.chunk_owners.values() {
++                let remaining = COOP_CHUNK_LEASE_TIMEOUT
++                    .saturating_sub(now.saturating_duration_since(leased_at));
++                earliest = Some(match earliest {
++                    Some(cur) => cur.min(remaining),
++                    None => remaining,
++                });
++            }
++        }
++
++        for &retry_at in self.isolated_retry_pieces.values() {
++            let elapsed = now.saturating_duration_since(retry_at);
++            if let Some(remaining) = ISOLATED_RETRY_PROVEN_GRACE.checked_sub(elapsed)
++                && !remaining.is_zero()
++            {
++                earliest = Some(match earliest {
++                    Some(cur) => cur.min(remaining),
++                    None => remaining,
++                });
++            }
+         }
+-        count
++
++        earliest.map(|d| d.max(Duration::from_millis(50)))
+     }
+ 
+     // === QUERIES ===
+@@ -281,12 +1068,79 @@ impl PieceTracker {
+ 
+     // === PASS-THROUGH METHODS ===
+ 
++    /// Mark a chunk as downloaded by a specific peer, recording contributor state and
++    /// clearing the peer's coop chunk lease. Returns `(result, was_coop)`.
++    pub fn mark_chunk_downloaded_by(
++        &mut self,
++        piece: &Piece<ByteBuf<'_>>,
++        peer: PeerHandle,
++    ) -> Option<(ChunkMarkingResult, bool)> {
++        let piece_id = self.chunks.get_lengths().validate_piece_index(piece.index)?;
++        let chunk_info = self.chunks.get_lengths().chunk_info_from_received_data(
++            piece_id,
++            piece.begin,
++            piece.len().try_into().ok()?,
++        )?;
++        let now = Instant::now();
++        let mut was_coop = false;
++
++        if let Some(info) = self.inflight.get_mut(&piece_id) {
++            was_coop = info.coop_mode;
++            info.contributors.insert(peer);
++            let piece_contribs = self.piece_contributors.entry(piece_id).or_default();
++            piece_contribs.insert(peer);
++            info.multi_contributor = piece_contribs.len() > 1;
++
++            if info.coop_mode {
++                let prev_owner = info
++                    .chunk_owners
++                    .remove(&chunk_info.chunk_index)
++                    .map(|(owner, _)| owner);
++                for candidate in prev_owner.into_iter().chain(std::iter::once(peer)) {
++                    let still_has_leases = info
++                        .chunk_owners
++                        .values()
++                        .any(|(owner, _)| *owner == candidate);
++                    if !still_has_leases {
++                        info.coop_peers.remove(&candidate);
++                    }
++                }
++            } else {
++                self.peer_non_critical_progress.insert(peer, now);
++            }
++        }
++
++        let result = self.chunks.mark_chunk_downloaded(piece)?;
++        if matches!(
++            result,
++            ChunkMarkingResult::NotCompleted | ChunkMarkingResult::Completed
++        ) {
++            self.peer_last_coop_activity.insert(peer, now);
++            if let Some(info) = self.inflight.get_mut(&piece_id) {
++                info.last_progress = now;
++                info.chunks_received = info.chunks_received.saturating_add(1);
++            }
++        }
++        Some((result, was_coop))
++    }
++
+     /// Mark a chunk as downloaded. Returns the result indicating if the piece is complete.
++    #[allow(dead_code)]
+     pub fn mark_chunk_downloaded(
          &mut self,
          piece: &Piece<ByteBuf<'_>>,
      ) -> Option<ChunkMarkingResult> {
@@ -417,151 +1383,321 @@ index 7d87287..edb213d 100644
      }
  
      /// Update which files are selected for download.
-@@ -391,6 +519,8 @@ mod tests {
+@@ -391,6 +1245,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -424,6 +554,8 @@ mod tests {
+@@ -400,8 +1258,9 @@ mod tests {
+ 
+         // Should reserve piece 0 (first in queue)
+         match result {
+-            AcquireResult::Reserved(piece) => {
++            AcquireResult::Reserved { piece, epoch } => {
+                 assert_eq!(piece.get(), 0);
++                assert_eq!(epoch, 0);
+                 assert!(tracker.is_inflight(piece));
+                 assert_eq!(tracker.inflight_count(), 1);
+             }
+@@ -424,6 +1283,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -452,6 +584,8 @@ mod tests {
+@@ -432,7 +1295,7 @@ mod tests {
+         });
+ 
+         match result {
+-            AcquireResult::Reserved(piece) => {
++            AcquireResult::Reserved { piece, .. } => {
+                 // Got piece 4 (first one peer has in iteration order)
+                 assert!(piece.get() >= 2, "Should have gotten a piece >= 2");
+             }
+@@ -452,6 +1315,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -485,6 +619,8 @@ mod tests {
+@@ -460,13 +1327,13 @@ mod tests {
+         });
+ 
+         let piece = match result {
+-            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
+             _ => panic!("Expected Reserved"),
+         };
+ 
+         // Complete the piece (take_inflight + hash check + mark_piece_hash_ok)
+-        let duration = tracker.take_inflight(piece);
+-        assert!(duration.is_some());
++        let taken = tracker.take_inflight(piece);
++        assert!(taken.is_some());
+         assert!(!tracker.is_inflight(piece));
+         // Simulate successful hash check
+         tracker.mark_piece_hash_ok(piece);
+@@ -485,6 +1352,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -513,6 +649,8 @@ mod tests {
+@@ -493,17 +1364,17 @@ mod tests {
+         });
+ 
+         let piece = match result {
+-            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
+             _ => panic!("Expected Reserved"),
+         };
+ 
+         assert!(tracker.is_inflight(piece));
+ 
+         // Fail the piece (take_inflight + hash check fails + mark_piece_hash_failed)
+-        let duration = tracker.take_inflight(piece);
+-        assert!(duration.is_some());
++        let taken = tracker.take_inflight(piece);
++        assert!(taken.is_some());
+         // Simulate failed hash check
+-        tracker.mark_piece_hash_failed(piece);
++        tracker.mark_piece_hash_failed(piece, false);
+ 
+         // Should no longer be in-flight
+         assert!(!tracker.is_inflight(piece));
+@@ -513,6 +1384,10 @@ mod tests {
          let result2 = tracker.acquire_piece(AcquireRequest {
              peer: peer(2),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -542,6 +680,8 @@ mod tests {
+@@ -521,7 +1396,10 @@ mod tests {
+         });
+ 
+         match result2 {
+-            AcquireResult::Reserved(p) => assert_eq!(p, piece),
++            AcquireResult::Reserved { piece: p, epoch } => {
++                assert_eq!(p, piece);
++                assert_eq!(epoch, 1);
++            }
+             _ => panic!("Expected piece to be re-reservable after fail"),
+         }
+     }
+@@ -542,25 +1420,33 @@ mod tests {
          let piece_a1 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -554,6 +694,8 @@ mod tests {
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+-            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
+             _ => panic!("Expected Reserved"),
+         };
          let piece_a2 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -568,6 +710,8 @@ mod tests {
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+-            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
+             _ => panic!("Expected Reserved"),
+         };
+ 
+@@ -568,13 +1454,17 @@ mod tests {
          let piece_b = match tracker.acquire_piece(AcquireRequest {
              peer: peer_b,
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -607,6 +751,8 @@ mod tests {
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+-            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
+             _ => panic!("Expected Reserved"),
+         };
+ 
+@@ -607,6 +1497,10 @@ mod tests {
          tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -616,6 +762,8 @@ mod tests {
+@@ -616,6 +1510,10 @@ mod tests {
          tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -633,6 +781,8 @@ mod tests {
+@@ -633,6 +1531,10 @@ mod tests {
          let result = new_tracker.acquire_piece(AcquireRequest {
              peer: peer(2),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -671,6 +821,8 @@ mod tests {
+@@ -642,7 +1544,7 @@ mod tests {
+ 
+         // Should get piece 0 again (was requeued)
+         match result {
+-            AcquireResult::Reserved(p) => assert_eq!(p.get(), 0),
++            AcquireResult::Reserved { piece: p, .. } => assert_eq!(p.get(), 0),
+             _ => panic!("Expected to reserve piece 0 after into_chunks"),
+         }
+     }
+@@ -671,6 +1573,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: priority.into_iter(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -697,6 +849,8 @@ mod tests {
+@@ -680,7 +1586,7 @@ mod tests {
+ 
+         // Should get piece 3 (first priority piece)
+         match result {
+-            AcquireResult::Reserved(p) => assert_eq!(p.get(), 3),
++            AcquireResult::Reserved { piece: p, .. } => assert_eq!(p.get(), 3),
+             _ => panic!("Expected Reserved(3), got {:?}", result),
+         }
+     }
+@@ -697,6 +1603,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer(1),
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -745,6 +899,8 @@ mod tests {
+@@ -745,13 +1655,17 @@ mod tests {
          let piece_0 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -761,6 +917,8 @@ mod tests {
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+-            AcquireResult::Reserved(p) => {
++            AcquireResult::Reserved { piece: p, .. } => {
+                 assert_eq!(p.get(), 0);
+                 p
+             }
+@@ -761,13 +1675,17 @@ mod tests {
          let piece_4 = match tracker.acquire_piece(AcquireRequest {
              peer: peer_a,
              peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -783,6 +941,8 @@ mod tests {
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+-            AcquireResult::Reserved(p) => {
++            AcquireResult::Reserved { piece: p, .. } => {
+                 assert_eq!(p.get(), 4);
+                 p
+             }
+@@ -783,6 +1701,10 @@ mod tests {
          let result = tracker.acquire_piece(AcquireRequest {
              peer: peer_b,
              peer_avg_time: Some(Duration::from_millis(1)),
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
              priority_pieces: std::iter::empty(),
              file_priorities: &file_priorities,
              file_infos: &file_infos,
-@@ -801,4 +961,754 @@ mod tests {
+@@ -792,7 +1714,9 @@ mod tests {
+ 
+         // Should steal piece 4 (which peer B has), NOT piece 0 (which peer B doesn't have)
+         match result {
+-            AcquireResult::Stolen { piece, from_peer } => {
++            AcquireResult::Stolen {
++                piece, from_peer, ..
++            } => {
+                 assert_eq!(piece, piece_4, "Should steal piece 4 (the one peer B has)");
+                 assert_eq!(from_peer, peer_a);
+                 // Verify piece 0 is still owned by peer A (wasn't stolen)
+@@ -801,4 +1725,2050 @@ mod tests {
              _ => panic!("Expected Stolen, got {:?}", result),
          }
      }
@@ -603,19 +1739,23 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
 +
++        // Mark piece_0 as isolated_retry so it stays in single-peer fallback mode.
 +        let below_threshold = Instant::now() - Duration::from_millis(3500);
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = below_threshold;
 +            info.last_progress = below_threshold;
 +        }
@@ -623,8 +1763,10 @@ index 7d87287..edb213d 100644
 +        let no_steal = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -640,11 +1782,32 @@ index 7d87287..edb213d 100644
 +            info.last_progress = stale;
 +        }
 +
-+        let result = tracker.acquire_piece(AcquireRequest {
++        // RC2 guard: 0 B/s unproven peer (peer_bps: None or < 32 KiB/s) MUST NOT steal on hard_stall.
++        let unproven_blocked = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(unproven_blocked, AcquireResult::NoneAvailable));
++        assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
++        assert!(tracker.get_inflight(piece_0).unwrap().last_stolen.is_none());
++
++        // Proven peer (>= CRITICAL_MIN_STEALER_BPS) steals stalled isolated_retry piece.
++        let result = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -653,7 +1816,9 @@ index 7d87287..edb213d 100644
 +        });
 +
 +        match result {
-+            AcquireResult::Stolen { piece, from_peer } => {
++            AcquireResult::Stolen {
++                piece, from_peer, ..
++            } => {
 +                assert_eq!(piece, piece_0);
 +                assert_eq!(from_peer, peer_a);
 +                let info = tracker.get_inflight(piece_0).unwrap();
@@ -676,19 +1841,27 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
++        let piece_1 = tracker
++            .chunks()
++            .get_lengths()
++            .validate_piece_index(1)
++            .unwrap();
 +
 +        let stale = Instant::now() - Duration::from_millis(4100);
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = stale;
 +            info.last_progress = stale;
 +        }
@@ -701,12 +1874,14 @@ index 7d87287..edb213d 100644
 +        ));
 +        assert!(tracker.get_inflight(piece_0).unwrap().last_progress > stale);
 +
-+        // Even with peer_avg_time None, fresh last_progress prevents critical steal.
++        // Fresh last_progress prevents critical steal; overflow peer gets adjacent piece_1.
 +        let result = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -715,8 +1890,8 @@ index 7d87287..edb213d 100644
 +        });
 +
 +        match result {
-+            AcquireResult::Reserved(p) => {
-+                assert_ne!(p, piece_0);
++            AcquireResult::Reserved { piece: p, .. } => {
++                assert_eq!(p, piece_1);
 +                assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
 +            }
 +            other => panic!("Expected Reserved another piece, got {:?}", other),
@@ -734,18 +1909,31 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
++        let piece_1 = tracker
++            .chunks()
++            .get_lengths()
++            .validate_piece_index(1)
++            .unwrap();
++        let piece_2 = tracker
++            .chunks()
++            .get_lengths()
++            .validate_piece_index(2)
++            .unwrap();
 +
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = Instant::now() - Duration::from_millis(5000);
 +            info.last_progress = Instant::now() - Duration::from_millis(200);
 +        }
@@ -756,13 +1944,15 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: Some(Duration::from_millis(1000)),
 +            peer_bps: None,
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        });
-+        assert!(matches!(clamped_no_steal, AcquireResult::Reserved(p) if p != piece_0));
++        assert!(matches!(clamped_no_steal, AcquireResult::Reserved { piece: p, .. } if p != piece_0));
 +        assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
 +
 +        {
@@ -777,13 +1967,15 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: Some(Duration::from_millis(2500)),
 +            peer_bps: None,
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        });
-+        assert!(matches!(no_steal, AcquireResult::Reserved(p) if p != piece_0));
++        assert!(matches!(no_steal, AcquireResult::Reserved { piece: p, .. } if p != piece_0));
 +        assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
 +
 +        // Fast peer_avg_time (1000ms * 3.0 = 3000ms, clamped to 6s <= 6100ms) -> critical-steals before queue reservation!
@@ -792,6 +1984,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: Some(Duration::from_millis(1000)),
 +            peer_bps: None,
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -800,7 +1994,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            steal,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_a
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_0 && from_peer == peer_a
 +        ));
 +    }
 +
@@ -817,13 +2011,15 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            _ => panic!("Expected Reserved"),
 +        };
 +        let piece_4 = match tracker.acquire_piece(AcquireRequest {
@@ -831,17 +2027,19 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            _ => panic!("Expected Reserved"),
 +        };
 +
-+        // Piece 4 is 20s old (10x stealable), Piece 0 is 7s old (also 10x-eligible for 500ms avg),
++        // Piece 4 is 20s old (10x stealable), Piece 0 (isolated_retry) is 7s old,
 +        // stalled 4100ms, and recently stolen 5500ms ago (within 6s cooldown).
 +        {
 +            let info_4 = tracker.inflight.get_mut(&piece_4).unwrap();
@@ -849,17 +2047,21 @@ index 7d87287..edb213d 100644
 +            info_4.last_progress = Instant::now() - Duration::from_secs(20);
 +
 +            let info_0 = tracker.inflight.get_mut(&piece_0).unwrap();
++            info_0.isolated_retry = true;
 +            info_0.started = Instant::now() - Duration::from_secs(7);
 +            info_0.last_progress = Instant::now() - Duration::from_millis(4100);
 +            info_0.last_stolen = Some(Instant::now() - Duration::from_millis(5500));
 +        }
 +
-+        // Cooldown blocks critical steal of piece_0, so 10x steal takes piece_4.
++        // Cooldown blocks critical steal of piece_0; with dead-piece backoff off
++        // (any_live_peer_has_critical=false), 10x steal takes piece_4.
 +        let res = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: Some(Duration::from_millis(500)),
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -868,7 +2070,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            res,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_4 && from_peer == peer_a
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_4 && from_peer == peer_a
 +        ));
 +
 +        // Now expire cooldown on piece_0 and keep piece_4 also old; critical steal must beat 10x steal.
@@ -884,8 +2086,10 @@ index 7d87287..edb213d 100644
 +        let res_blocked = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_c,
 +            peer_avg_time: Some(Duration::from_millis(500)),
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -894,7 +2098,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            res_blocked,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_4 && from_peer == peer_b
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_4 && from_peer == peer_b
 +        ));
 +        assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
 +
@@ -907,8 +2111,10 @@ index 7d87287..edb213d 100644
 +        let res_critical = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_c,
 +            peer_avg_time: Some(Duration::from_millis(500)),
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -917,7 +2123,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            res_critical,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_a
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_0 && from_peer == peer_a
 +        ));
 +    }
 +
@@ -932,13 +2138,15 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
 +
@@ -954,6 +2162,7 @@ index 7d87287..edb213d 100644
 +        // Before 4s elapsed, fast peer does NOT rescue.
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = Instant::now() - Duration::from_millis(3500);
 +            info.last_progress = Instant::now() - Duration::from_millis(200);
 +        }
@@ -962,6 +2171,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(512 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -982,6 +2193,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(512 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -989,7 +2202,9 @@ index 7d87287..edb213d 100644
 +            can_steal: |_| true,
 +        });
 +        match steal {
-+            AcquireResult::Stolen { piece, from_peer } => {
++            AcquireResult::Stolen {
++                piece, from_peer, ..
++            } => {
 +                assert_eq!(piece, piece_0);
 +                assert_eq!(from_peer, peer_a);
 +                let info = tracker.get_inflight(piece_0).unwrap();
@@ -1012,13 +2227,15 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
 +
@@ -1035,6 +2252,7 @@ index 7d87287..edb213d 100644
 +        // At 4.0s elapsed: owner_bps = 49152 B/s (48 KiB/s), ETA = 6.67s > 5.0s.
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = Instant::now() - Duration::from_secs(4);
 +            info.last_progress = Instant::now() - Duration::from_millis(200);
 +        }
@@ -1045,6 +2263,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1059,6 +2279,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(32 * 1024 - 1),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1073,6 +2295,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(130 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1101,6 +2325,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(512 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1124,13 +2350,15 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
 +
@@ -1145,6 +2373,7 @@ index 7d87287..edb213d 100644
 +        }
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = Instant::now() - Duration::from_secs(4);
 +            info.last_progress = Instant::now() - Duration::from_millis(200);
 +        }
@@ -1155,6 +2384,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(24 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1169,6 +2400,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: Some(64 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1177,7 +2410,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            rescue,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_a
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_0 && from_peer == peer_a
 +        ));
 +        let info = tracker.get_inflight(piece_0).unwrap();
 +        assert_eq!(info.peer, peer_rescuer);
@@ -1198,27 +2431,32 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: None,
 +            peer_bps: None,
 +            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
 +            peer_has_piece: |_| true,
 +            can_steal: |_| true,
 +        }) {
-+            AcquireResult::Reserved(p) => p,
++            AcquireResult::Reserved { piece: p, .. } => p,
 +            other => panic!("Expected Reserved, got {:?}", other),
 +        };
 +
-+        // 1) peer_b steals piece_0 from peer_a due to hard stall.
++        // 1) Proven peer_b steals isolated_retry piece_0 from peer_a due to hard stall.
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.isolated_retry = true;
 +            info.started = Instant::now() - Duration::from_secs(5);
 +            info.last_progress = Instant::now() - Duration::from_secs(5);
 +        }
 +        let steal_1 = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_b,
 +            peer_avg_time: None,
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1227,7 +2465,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            steal_1,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_a
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_0 && from_peer == peer_a
 +        ));
 +        assert_eq!(tracker.get_inflight(piece_0).unwrap().steal_count, 1);
 +
@@ -1244,6 +2482,8 @@ index 7d87287..edb213d 100644
 +            peer_avg_time: Some(Duration::from_millis(500)),
 +            peer_bps: Some(512 * 1024),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1252,12 +2492,14 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(blocked_ping_pong, AcquireResult::NoneAvailable));
 +
-+        // Meanwhile third peer_c CAN steal at 7s (>= 6s steal_count==1 cooldown).
++        // Meanwhile proven third peer_c CAN steal at 7s (>= 6s steal_count==1 cooldown).
 +        let steal_2 = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_c,
 +            peer_avg_time: None,
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1266,7 +2508,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            steal_2,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_b
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_0 && from_peer == peer_b
 +        ));
 +        assert_eq!(tracker.get_inflight(piece_0).unwrap().steal_count, 2);
 +
@@ -1281,8 +2523,10 @@ index 7d87287..edb213d 100644
 +        let blocked_repeat = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_d,
 +            peer_avg_time: Some(Duration::from_millis(500)),
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1291,7 +2535,7 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(blocked_repeat, AcquireResult::NoneAvailable));
 +
-+        // At 11s (>= 10s repeat cooldown), peer_d succeeds.
++        // At 11s (>= 10s repeat cooldown), proven peer_d succeeds.
 +        {
 +            let info = tracker.inflight.get_mut(&piece_0).unwrap();
 +            info.started = Instant::now() - Duration::from_secs(11);
@@ -1301,8 +2545,10 @@ index 7d87287..edb213d 100644
 +        let steal_3 = tracker.acquire_piece(AcquireRequest {
 +            peer: peer_d,
 +            peer_avg_time: None,
-+            peer_bps: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
 +            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
 +            priority_pieces: std::iter::empty(),
 +            file_priorities: &file_priorities,
 +            file_infos: &file_infos,
@@ -1311,15 +2557,1210 @@ index 7d87287..edb213d 100644
 +        });
 +        assert!(matches!(
 +            steal_3,
-+            AcquireResult::Stolen { piece, from_peer } if piece == piece_0 && from_peer == peer_c
++            AcquireResult::Stolen { piece, from_peer, .. } if piece == piece_0 && from_peer == peer_c
 +        ));
 +        assert_eq!(tracker.get_inflight(piece_0).unwrap().steal_count, 3);
 +    }
++
++    #[test]
++    fn test_coop_multi_peer_batch_allocation_and_max_coop_peers_cap() {
++        // 10 pieces of 1 MiB (64 chunks each).
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(10, 16384 * 64);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let piece_1 = p(1);
++        let piece_2 = p(2);
++
++        // First 8 peers enter coop pool on piece_0, each getting disjoint batches of COOP_CHUNK_BATCH (4) chunks.
++        let mut seen_chunks = HashSet::new();
++        for i in 1..=8u8 {
++            let res = tracker.acquire_piece(AcquireRequest {
++                peer: peer(i),
++                peer_avg_time: None,
++                peer_bps: None,
++                critical_pieces: &[piece_0],
++                critical_prefix: &[piece_1, piece_2],
++                any_live_peer_has_critical: true,
++                priority_pieces: std::iter::empty(),
++                file_priorities: &file_priorities,
++                file_infos: &file_infos,
++                peer_has_piece: |_| true,
++                can_steal: |_| true,
++            });
++            match res {
++                AcquireResult::CoopChunks {
++                    piece,
++                    chunks,
++                    epoch,
++                } => {
++                    assert_eq!(piece, piece_0);
++                    assert_eq!(epoch, 0);
++                    assert_eq!(chunks.len(), COOP_CHUNK_BATCH);
++                    for c in chunks {
++                        assert!(seen_chunks.insert(c.chunk_index), "duplicate chunk lease");
++                    }
++                }
++                other => panic!("Expected CoopChunks for peer {i}, got {other:?}"),
++            }
++        }
++        assert_eq!(seen_chunks.len(), 8 * COOP_CHUNK_BATCH);
++        let info = tracker.get_inflight(piece_0).unwrap();
++        assert!(info.coop_mode);
++        assert_eq!(info.coop_peers.len(), MAX_COOP_PEERS);
++
++        // Unproven peer 1 already holds 4 leases -> cannot grab more chunks or escape to overflow.
++        let capped = tracker.acquire_piece(AcquireRequest {
++            peer: peer(1),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(capped, AcquireResult::NoneAvailable));
++
++        // 9th peer cannot join full coop pool (8/8), so it gets adjacent overflow piece_1
++        // from critical_prefix (NEVER distant queued piece 9).
++        let overflow_1 = tracker.acquire_piece(AcquireRequest {
++            peer: peer(9),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(
++            overflow_1,
++            AcquireResult::Reserved { piece, .. } if piece == piece_1
++        ));
++
++        // 10th peer gets overflow piece_2; 11th peer gets NoneAvailable (distant pieces 3..9 blocked during starvation!).
++        let overflow_2 = tracker.acquire_piece(AcquireRequest {
++            peer: peer(10),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(
++            overflow_2,
++            AcquireResult::Reserved { piece, .. } if piece == piece_2
++        ));
++
++        let blocked_distant = tracker.acquire_piece(AcquireRequest {
++            peer: peer(11),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1, piece_2],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(blocked_distant, AcquireResult::NoneAvailable));
++    }
++
++    #[test]
++    fn test_coop_lease_timeout_eviction_cooldown_and_early_lift() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(6, 16384 * 16);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let piece_1 = p(1);
++        let peer_slow = peer(1);
++        let peer_fast = peer(2);
++
++        // peer_slow leases chunks 0..6 of piece_0.
++        let leased_slow = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_slow,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks, got {other:?}"),
++        };
++        assert_eq!(leased_slow[0].chunk_index, 0);
++
++        // Age peer_slow's chunk leases past COOP_CHUNK_LEASE_TIMEOUT (3s).
++        let expired_time = Instant::now() - COOP_CHUNK_LEASE_TIMEOUT - Duration::from_millis(50);
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            for (_, ts) in info.chunk_owners.values_mut() {
++                *ts = expired_time;
++            }
++        }
++
++        // peer_fast acquires: peer_slow is evicted from coop_peers, placed on 10s cooldown,
++        // and peer_fast immediately takes over chunks 0..6!
++        let leased_fast = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_fast,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks for peer_fast, got {other:?}"),
++        };
++        assert_eq!(leased_fast[0].chunk_index, 0);
++        assert!(!tracker.get_inflight(piece_0).unwrap().coop_peers.contains(&peer_slow));
++        assert!(tracker.peer_coop_cooldowns.contains_key(&peer_slow));
++
++        // While on cooldown, peer_slow cannot re-enter piece_0 coop pool,
++        // and instead receives overflow adjacent piece_1.
++        let slow_overflow = tracker.acquire_piece(AcquireRequest {
++            peer: peer_slow,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(
++            slow_overflow,
++            AcquireResult::Reserved { piece, .. } if piece == piece_1
++        ));
++
++        // Once peer_slow proves speed on non-critical piece_1, its cooldown lifts early!
++        let buf = vec![0u8; 16384];
++        let msg = Piece::from_data(piece_1.get(), 0, &buf[..]);
++        assert!(tracker.mark_chunk_downloaded_by(&msg, peer_slow).is_some());
++
++        let slow_reentry = tracker.acquire_piece(AcquireRequest {
++            peer: peer_slow,
++            peer_avg_time: None,
++            peer_bps: Some(CRITICAL_MIN_STEALER_BPS),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(
++            slow_reentry,
++            AcquireResult::CoopChunks { piece, .. } if piece == piece_0
++        ));
++        assert!(!tracker.peer_coop_cooldowns.contains_key(&peer_slow));
++    }
++
++    #[test]
++    fn test_coop_per_peer_lease_cap_dynamic_by_bps_and_across_pieces() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 16);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let piece_1 = p(1);
++
++        // Helper to count total coop leases held by a peer across all critical pieces.
++        let acquire_all = |t: &mut PieceTracker, who: PeerHandle, bps: Option<u64>, crits: &[ValidPieceIndex]| {
++            let mut total = 0usize;
++            while let AcquireResult::CoopChunks { chunks, .. } = t.acquire_piece(AcquireRequest {
++                peer: who,
++                peer_avg_time: None,
++                peer_bps: bps,
++                critical_pieces: crits,
++                critical_prefix: &[],
++                any_live_peer_has_critical: true,
++                priority_pieces: std::iter::empty(),
++                file_priorities: &file_priorities,
++                file_infos: &file_infos,
++                peer_has_piece: |_| true,
++                can_steal: |_| true,
++            }) {
++                total += chunks.len();
++            }
++            total
++        };
++
++        // Unproven peer: capped at 4 across both critical pieces.
++        assert_eq!(acquire_all(&mut tracker, peer(1), None, &[piece_0, piece_1]), 4);
++        assert_eq!(tracker.count_peer_total_coop_leases(peer(1)), 4);
++
++        // Medium peer (128 KiB/s): capped at 6 across both critical pieces.
++        assert_eq!(
++            acquire_all(&mut tracker, peer(2), Some(128 * 1024), &[piece_0, piece_1]),
++            6
++        );
++        assert_eq!(tracker.count_peer_total_coop_leases(peer(2)), 6);
++
++        // Fast peer (512 KiB/s): capped at 8 across both critical pieces (never > 8).
++        assert_eq!(
++            acquire_all(&mut tracker, peer(3), Some(512 * 1024), &[piece_0, piece_1]),
++            8
++        );
++        assert_eq!(tracker.count_peer_total_coop_leases(peer(3)), 8);
++    }
++
++    #[test]
++    fn test_coop_high_rtt_steady_peer_not_cooled_down_and_block_redispatch() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 4);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_steady = peer(1);
++        let peer_fast = peer(2);
++
++        let chunks_steady = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_steady,
++            peer_avg_time: None,
++            peer_bps: Some(100 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks, got {other:?}"),
++        };
++        assert_eq!(chunks_steady.len(), 4);
++
++        // Age all leases past 3s, BUT peer_steady delivered chunk 0 only 500ms ago (steady responder).
++        let now = Instant::now();
++        let expired = now - COOP_CHUNK_LEASE_TIMEOUT - Duration::from_millis(100);
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            for (_, ts) in info.chunk_owners.values_mut() {
++                *ts = expired;
++            }
++        }
++        let buf = vec![0u8; 16384];
++        let msg0 = Piece::from_data(piece_0.get(), 0, &buf[..]);
++        assert!(tracker.mark_chunk_downloaded_by(&msg0, peer_steady).is_some());
++        tracker
++            .peer_last_coop_activity
++            .insert(peer_steady, now - Duration::from_millis(500));
++
++        // Fast peer requests work: individual expired chunks (1,2,3) may be re-dispatched
++        // to peer_fast, but peer_steady MUST NOT be placed into 10s cooldown.
++        let redispatched = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_fast,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected block re-dispatch CoopChunks, got {other:?}"),
++        };
++        assert_eq!(redispatched.len(), 3);
++        assert!(
++            !tracker.peer_coop_cooldowns.contains_key(&peer_steady),
++            "steady high-RTT peer must not be put on cooldown"
++        );
++        // Evicted chunk 1 from peer_steady is no longer authorized for peer_steady.
++        assert!(
++            !tracker
++                .get_inflight(piece_0)
++                .unwrap()
++                .is_authorized_for_chunk(peer_steady, 1, 0)
++        );
++        assert!(
++            tracker
++                .get_inflight(piece_0)
++                .unwrap()
++                .is_authorized_for_chunk(peer_fast, 1, 0)
++        );
++
++        // Now verify a peer that actually stays silent for >= 3s consecutive IS evicted and cooled down.
++        let stalled_at = now - COOP_PEER_STALL_TIMEOUT - Duration::from_millis(50);
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            for (owner, ts) in info.chunk_owners.values_mut() {
++                if *owner == peer_fast {
++                    *ts = stalled_at;
++                }
++            }
++        }
++        tracker.peer_last_coop_activity.remove(&peer_fast);
++        let _ = tracker.acquire_piece(AcquireRequest {
++            peer: peer_steady,
++            peer_avg_time: None,
++            peer_bps: Some(100 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(
++            tracker.peer_coop_cooldowns.contains_key(&peer_fast),
++            "peer silent for >= 3s consecutive must be cooled down"
++        );
++    }
++
++    #[test]
++    fn test_dead_piece_backoff_falls_back_when_no_live_peer_has_critical() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(8, 16384 * 4);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let piece_1 = p(1);
++        let piece_5 = p(5);
++
++        // Peer only has distant piece_5; when any_live_peer_has_critical == true, blocked during starvation.
++        let blocked = tracker.acquire_piece(AcquireRequest {
++            peer: peer(1),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_5,
++            can_steal: |_| true,
++        });
++        assert!(matches!(blocked, AcquireResult::NoneAvailable));
++
++        // When NO live peer has critical piece_0 (any_live_peer_has_critical == false),
++        // dead-piece backoff unlocks normal scheduling so peer can download piece_5.
++        let fallback = tracker.acquire_piece(AcquireRequest {
++            peer: peer(1),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[piece_1],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_5,
++            can_steal: |_| true,
++        });
++        assert!(matches!(
++            fallback,
++            AcquireResult::Reserved { piece, .. } if piece == piece_5
++        ));
++    }
++
++    #[test]
++    fn test_choke_and_disconnect_preserve_chunk_status_and_reclaim_on_zero_owners() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 12);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++        let peer_c = peer(3);
++
++        // peer_a leases chunks 0..6 of critical piece_0 and delivers chunks 0, 1, 2.
++        let batch_a = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks, got {other:?}"),
++        };
++        assert_eq!(batch_a.len(), COOP_CHUNK_BATCH);
++
++        let buf = vec![0u8; 16384];
++        for c in &batch_a[..3] {
++            let msg = Piece::from_data(piece_0.get(), c.offset, &buf[..]);
++            assert!(tracker.mark_chunk_downloaded_by(&msg, peer_a).is_some());
++        }
++
++        // peer_a is choked (on_i_am_choked -> release_peer_chunks): owners drop to 0,
++        // downloaded chunks 0..3 MUST remain intact, and piece_0 is immediately claimable.
++        let released_choke = tracker.release_peer_chunks(peer_a);
++        assert!(released_choke > 0);
++        assert!(!tracker.is_inflight(piece_0));
++        for c in &batch_a[..3] {
++            assert!(tracker.chunks().is_chunk_downloaded(c));
++        }
++
++        // peer_b claims piece_0: skips already-downloaded chunks 0..3 and starts at chunk 3!
++        let batch_b = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks for peer_b, got {other:?}"),
++        };
++        assert_eq!(batch_b[0].chunk_index, 3);
++
++        // peer_b delivers chunk 3 and then disconnects (on_peer_died -> release_pieces_owned_by).
++        let msg3 = Piece::from_data(piece_0.get(), batch_b[0].offset, &buf[..]);
++        assert!(tracker.mark_chunk_downloaded_by(&msg3, peer_b).is_some());
++
++        let released_died = tracker.release_pieces_owned_by(peer_b);
++        assert!(released_died > 0);
++        assert!(!tracker.is_inflight(piece_0));
++        for c in &batch_a[..3] {
++            assert!(tracker.chunks().is_chunk_downloaded(c));
++        }
++        assert!(tracker.chunks().is_chunk_downloaded(&batch_b[0]));
++
++        // peer_c claims piece_0 and starts at chunk 4!
++        let batch_c = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_c,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks for peer_c, got {other:?}"),
++        };
++        assert_eq!(batch_c[0].chunk_index, 4);
++    }
++
++    #[test]
++    fn test_coop_mode_strict_mutual_exclusion_with_native_steal() {
++        let (mut tracker, file_infos, file_priorities) =
++            make_multi_chunk_tracker(4, 16384 * COOP_CHUNK_BATCH as u32);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        // peer_a leases all COOP_CHUNK_BATCH (4) chunks of piece_0 in coop mode.
++        let res = tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res, AcquireResult::CoopChunks { .. }));
++
++        // Make piece_0 look 20s old for try_steal/try_steal_critical, while keeping chunk leases fresh (< 3s).
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.started = Instant::now() - Duration::from_secs(20);
++            info.last_progress = Instant::now() - Duration::from_secs(20);
++        }
++
++        // Neither try_steal_critical nor try_steal (10x/3x) may steal a coop_mode piece!
++        let attempt_critical = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: Some(Duration::from_millis(100)),
++            peer_bps: Some(1024 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(attempt_critical, AcquireResult::NoneAvailable));
++
++        // Even when critical_pieces becomes empty, try_steal (10x / 3x) MUST skip coop_mode piece_0!
++        let attempt_native = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: Some(Duration::from_millis(100)),
++            peer_bps: Some(1024 * 1024),
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(attempt_native, AcquireResult::NoneAvailable));
++        assert!(tracker.get_inflight(piece_0).unwrap().coop_mode);
++    }
++
++    #[test]
++    fn test_attempt_epoch_monotonic_and_multi_contributor_hash_fail_isolated_retry() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 8);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_good = peer(1);
++        let peer_bad = peer(2);
++
++        // Epoch 0: peer_good gets chunks 0..4, peer_bad gets chunks 4..8.
++        let (chunks_good, epoch_0) = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_good,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, epoch, .. } => (chunks, epoch),
++            other => panic!("Expected CoopChunks, got {other:?}"),
++        };
++        assert_eq!(epoch_0, 0);
++
++        let chunks_bad = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_bad,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, epoch, .. } => {
++                assert_eq!(epoch, 0);
++                chunks
++            }
++            other => panic!("Expected CoopChunks for peer_bad, got {other:?}"),
++        };
++
++        let buf = vec![0u8; 16384];
++        for c in &chunks_good {
++            let msg = Piece::from_data(piece_0.get(), c.offset, &buf[..]);
++            assert!(matches!(
++                tracker.mark_chunk_downloaded_by(&msg, peer_good),
++                Some((ChunkMarkingResult::NotCompleted, true))
++            ));
++        }
++        for c in &chunks_bad[..chunks_bad.len() - 1] {
++            let msg = Piece::from_data(piece_0.get(), c.offset, &buf[..]);
++            assert!(matches!(
++                tracker.mark_chunk_downloaded_by(&msg, peer_bad),
++                Some((ChunkMarkingResult::NotCompleted, true))
++            ));
++        }
++        let msg_last = Piece::from_data(piece_0.get(), chunks_bad[chunks_bad.len() - 1].offset, &buf[..]);
++        assert!(matches!(
++            tracker.mark_chunk_downloaded_by(&msg_last, peer_bad),
++            Some((ChunkMarkingResult::Completed, true))
++        ));
++
++        // take_inflight reports multi_contributor == true and epoch == 0.
++        let taken = tracker.take_inflight(piece_0).unwrap();
++        assert!(taken.multi_contributor);
++        assert_eq!(taken.attempt_epoch, 0);
++
++        // SHA-1 fails: clears chunk_status, increments epoch to 1, schedules isolated_retry!
++        tracker.mark_piece_hash_failed(piece_0, taken.multi_contributor);
++        assert!(!tracker.chunks().is_chunk_downloaded(&chunks_good[0]));
++
++        // Unproven peer_bad yields during proven-peer grace window.
++        let unproven_yield = tracker.acquire_piece(AcquireRequest {
++            peer: peer_bad,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(unproven_yield, AcquireResult::NoneAvailable));
++
++        // Proven peer_good acquires piece_0 as single-peer isolated_retry (coop_mode == false, epoch == 1).
++        let retry = tracker.acquire_piece(AcquireRequest {
++            peer: peer_good,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        match retry {
++            AcquireResult::Reserved { piece, epoch } => {
++                assert_eq!(piece, piece_0);
++                assert_eq!(epoch, 1);
++            }
++            other => panic!("Expected single-peer Reserved for isolated_retry, got {other:?}"),
++        }
++        let info = tracker.get_inflight(piece_0).unwrap();
++        assert!(!info.coop_mode);
++        assert!(info.isolated_retry);
++        assert_eq!(info.attempt_epoch, 1);
++        // Any late epoch-0 packet fails the attempt_epoch == req_epoch check.
++        assert_ne!(info.attempt_epoch, epoch_0);
++
++        // If isolated_retry itself fails SHA-1, single-contributor => multi_contributor == false,
++        // epoch increments to 2, and isolated_retry_pieces is cleared so next round resumes coop.
++        for c in tracker.chunks().get_lengths().iter_chunk_infos(piece_0).collect::<Vec<_>>() {
++            let msg = Piece::from_data(piece_0.get(), c.offset, &buf[..]);
++            tracker.mark_chunk_downloaded_by(&msg, peer_good).unwrap();
++        }
++        let taken_retry = tracker.take_inflight(piece_0).unwrap();
++        assert!(!taken_retry.multi_contributor);
++        assert_eq!(taken_retry.attempt_epoch, 1);
++
++        tracker.mark_piece_hash_failed(piece_0, taken_retry.multi_contributor);
++        let next_round = tracker.acquire_piece(AcquireRequest {
++            peer: peer_bad,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(
++            next_round,
++            AcquireResult::CoopChunks { piece, epoch, .. } if piece == piece_0 && epoch == 2
++        ));
++    }
++
++    #[test]
++    fn test_contributors_preserved_across_disconnect_prevents_false_ban() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(2, 16384 * 4);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_poison = peer(1);
++        let peer_honest = peer(2);
++
++        // peer_poison leases piece_0, writes chunk 0, then disconnects (preserving chunk_status).
++        let res1 = tracker.acquire_piece(AcquireRequest {
++            peer: peer_poison,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res1, AcquireResult::CoopChunks { .. }));
++        let buf = vec![0u8; 16384];
++        let msg0 = Piece::from_data(piece_0.get(), 0, &buf[..]);
++        tracker.mark_chunk_downloaded_by(&msg0, peer_poison).unwrap();
++        assert!(tracker.release_pieces_owned_by(peer_poison) > 0);
++        assert!(!tracker.is_inflight(piece_0));
++
++        // peer_honest claims remaining chunks 1..4 and completes piece_0.
++        let batch = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_honest,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, .. } => chunks,
++            other => panic!("Expected CoopChunks for peer_honest, got {other:?}"),
++        };
++        assert_eq!(batch.len(), 3);
++        assert_eq!(batch[0].chunk_index, 1);
++
++        for c in &batch {
++            let msg = Piece::from_data(piece_0.get(), c.offset, &buf[..]);
++            tracker.mark_chunk_downloaded_by(&msg, peer_honest).unwrap();
++        }
++        let taken = tracker.take_inflight(piece_0).unwrap();
++        assert!(
++            taken.multi_contributor,
++            "peer_poison's earlier preserved chunk must keep multi_contributor == true so peer_honest is not falsely disconnected"
++        );
++    }
++
++    #[test]
++    fn test_native_download_unchanged_when_critical_pieces_empty() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(6, 16384 * 16);
++        let res_a = tracker.acquire_piece(AcquireRequest {
++            peer: peer(1),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        let piece_a = match res_a {
++            AcquireResult::Reserved { piece, epoch } => {
++                assert_eq!(epoch, 0);
++                piece
++            }
++            other => panic!("Expected native Reserved, got {other:?}"),
++        };
++        assert!(!tracker.get_inflight(piece_a).unwrap().coop_mode);
++
++        // Second peer gets a different full piece (1-piece-1-peer, never CoopChunks).
++        let res_b = tracker.acquire_piece(AcquireRequest {
++            peer: peer(2),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        match res_b {
++            AcquireResult::Reserved { piece, .. } => {
++                assert_ne!(piece, piece_a);
++                assert!(!tracker.get_inflight(piece).unwrap().coop_mode);
++            }
++            other => panic!("Expected native Reserved for peer 2, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn test_coop_evicted_original_peer_rejected_and_prev_owner_cleaned_from_coop_peers() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 6);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        // peer_a creates piece_0 in coop mode (inflight.peer == peer_a) and leases chunks 0..COOP_CHUNK_BATCH.
++        let (chunks_a, epoch) = match tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        }) {
++            AcquireResult::CoopChunks { chunks, epoch, .. } => (chunks, epoch),
++            other => panic!("Expected CoopChunks, got {other:?}"),
++        };
++        assert_eq!(chunks_a.len(), COOP_CHUNK_BATCH);
++        assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
++        assert!(
++            tracker
++                .get_inflight(piece_0)
++                .unwrap()
++                .is_authorized_for_chunk(peer_a, 0, epoch)
++        );
++
++        // Age peer_a's leases past COOP_CHUNK_LEASE_TIMEOUT so peer_a is evicted as stalled
++        // and peer_b takes over chunks including chunk 0.
++        let expired = Instant::now() - COOP_CHUNK_LEASE_TIMEOUT - Duration::from_millis(50);
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            for (_, ts) in info.chunk_owners.values_mut() {
++                *ts = expired;
++            }
++        }
++        let res_b = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_b, AcquireResult::CoopChunks { .. }));
++        // Fast peer_b can also top up the remaining 2 chunks (total 6 <= 8).
++        let res_b2 = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_b2, AcquireResult::CoopChunks { .. }));
++
++        // Even though inflight.peer is still peer_a and epoch matches, evicted peer_a MUST NOT
++        // be authorized for chunk 0 (neither when owned by peer_b nor when chunk_owners[0] is empty).
++        let info = tracker.get_inflight(piece_0).unwrap();
++        assert_eq!(info.peer, peer_a);
++        assert!(!info.is_authorized_for_chunk(peer_a, 0, epoch));
++        assert!(info.is_authorized_for_chunk(peer_b, 0, epoch));
++        assert!(!info.is_authorized_for_chunk(peer_b, 0, epoch + 1));
++
++        // If a chunk owned by peer_b is marked downloaded, prev_owner (peer_b) is cleaned
++        // from coop_peers once its last lease is removed (no stale coop_peers leak).
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            info.chunk_owners.retain(|&idx, _| idx == 0);
++            assert!(info.coop_peers.contains(&peer_b));
++        }
++        let buf = vec![0u8; 16384];
++        let msg0 = Piece::from_data(piece_0.get(), 0, &buf[..]);
++        tracker.mark_chunk_downloaded_by(&msg0, peer_a).unwrap();
++        let info = tracker.get_inflight(piece_0).unwrap();
++        assert!(!info.coop_peers.contains(&peer_b));
++        assert!(!info.is_authorized_for_chunk(peer_a, 0, epoch));
++        assert!(!info.is_authorized_for_chunk(peer_b, 0, epoch));
++
++        // Once piece_0 leaves critical_pieces with empty chunk_owners/coop_peers, it is cleanly requeued.
++        let _ = tracker.acquire_piece(AcquireRequest {
++            peer: peer(3),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| false,
++            can_steal: |_| true,
++        });
++        assert!(!tracker.is_inflight(piece_0));
++    }
++
++    #[test]
++    fn test_cleanup_stale_coop_pieces_respects_can_steal_before_eviction() {
++        let (mut tracker, file_infos, file_priorities) =
++            make_multi_chunk_tracker(4, 16384 * COOP_CHUNK_BATCH as u32);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        let res = tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res, AcquireResult::CoopChunks { .. }));
++
++        let expired = Instant::now() - COOP_CHUNK_LEASE_TIMEOUT - Duration::from_millis(50);
++        {
++            let info = tracker.inflight.get_mut(&piece_0).unwrap();
++            for (_, ts) in info.chunk_owners.values_mut() {
++                *ts = expired;
++            }
++        }
++
++        // When can_steal(piece_0) == false (peer_a is mid write_chunk), leases MUST NOT be evicted.
++        let blocked = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_0,
++            can_steal: |x| x != piece_0,
++        });
++        assert!(matches!(blocked, AcquireResult::NoneAvailable));
++        assert!(tracker.get_inflight(piece_0).unwrap().coop_peers.contains(&peer_a));
++        assert!(!tracker.peer_coop_cooldowns.contains_key(&peer_a));
++
++        // Once can_steal(piece_0) == true, expired leases are evicted and reassigned to peer_b.
++        let allowed = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(allowed, AcquireResult::CoopChunks { piece, .. } if piece == piece_0));
++        assert!(!tracker.get_inflight(piece_0).unwrap().coop_peers.contains(&peer_a));
++        assert!(tracker.get_inflight(piece_0).unwrap().coop_peers.contains(&peer_b));
++        assert!(tracker.peer_coop_cooldowns.contains_key(&peer_a));
++    }
++
++    #[test]
++    fn test_non_coop_inflight_piece_becoming_critical_stays_single_peer() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 6);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        // peer_a reserves piece_0 as non-coop (e.g. overflow/normal piece before it became critical).
++        let res = tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res, AcquireResult::Reserved { piece, .. } if piece == piece_0));
++        assert!(!tracker.get_inflight(piece_0).unwrap().coop_mode);
++
++        // Now piece_0 becomes critical while peer_a is actively downloading it.
++        // It MUST NOT be flipped to coop_mode unconditionally; peer_b gets NoneAvailable (not CoopChunks).
++        let res_b = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(512 * 1024),
++            critical_pieces: &[piece_0],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_0,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res_b, AcquireResult::NoneAvailable));
++        let info = tracker.get_inflight(piece_0).unwrap();
++        assert!(!info.coop_mode);
++        assert_eq!(info.peer, peer_a);
++    }
++
++    #[test]
++    fn test_stalled_non_coop_critical_piece_rescued_by_unproven_peer_via_coop() {
++        let (mut tracker, file_infos, file_priorities) =
++            make_multi_chunk_tracker(4, 16384 * COOP_CHUNK_BATCH as u32);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_3 = p(3);
++        let peer_bh = peer(1);
++        let peer_rescuer = peer(2);
++
++        // peer_bh reserves piece_3 in non-coop single-peer mode before tail Probe opens.
++        let res = tracker.acquire_piece(AcquireRequest {
++            peer: peer_bh,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_3,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res, AcquireResult::Reserved { piece, .. } if piece == piece_3));
++        assert!(!tracker.get_inflight(piece_3).unwrap().coop_mode);
++
++        // Even after piece_3 becomes critical, while peer_bh is NOT stalled (< 4s),
++        // an unproven rescuer must not disturb it.
++        let early = tracker.acquire_piece(AcquireRequest {
++            peer: peer_rescuer,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_3],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_3,
++            can_steal: |_| true,
++        });
++        assert!(matches!(early, AcquireResult::NoneAvailable));
++
++        // Once peer_bh stalls for >= CRITICAL_STALL_NO_PROGRESS (4s) with zero progress,
++        // even an unproven rescuer (peer_bps == None) evicts peer_bh into cooldown and
++        // rescues piece_3 via cooperative mode preserving downloaded chunks.
++        let buf = vec![0u8; 16384];
++        let msg0 = Piece::from_data(piece_3.get(), 0, &buf[..]);
++        assert!(tracker.mark_chunk_downloaded_by(&msg0, peer_bh).is_some());
++        {
++            let info = tracker.inflight.get_mut(&piece_3).unwrap();
++            let stalled = Instant::now() - CRITICAL_STALL_NO_PROGRESS - Duration::from_millis(50);
++            info.started = stalled;
++            info.last_progress = stalled;
++        }
++        let rescued = tracker.acquire_piece(AcquireRequest {
++            peer: peer_rescuer,
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[piece_3],
++            critical_prefix: &[],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |x| x == piece_3,
++            can_steal: |_| true,
++        });
++        match rescued {
++            AcquireResult::CoopChunks { piece, chunks, .. } => {
++                assert_eq!(piece, piece_3);
++                assert!(chunks.iter().all(|c| c.chunk_index != 0));
++            }
++            other => panic!("Expected CoopChunks rescue for unproven peer, got {other:?}"),
++        }
++        assert!(tracker.get_inflight(piece_3).unwrap().coop_mode);
++        assert!(tracker.peer_coop_cooldowns.contains_key(&peer_bh));
++    }
++
++    #[test]
++    fn test_isolated_retry_cleared_on_reserve_and_no_50ms_spin_after_grace_expires() {
++        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 4);
++        let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
++        let piece_0 = p(0);
++
++        // Simulate multi-contributor hash failure scheduling isolated_retry.
++        tracker.mark_piece_hash_failed(piece_0, true);
++        assert!(tracker.isolated_retry_pieces.contains_key(&piece_0));
++        // While within the 1s grace window, next_critical_wake_delay returns Some(_).
++        assert!(tracker.next_critical_wake_delay().is_some());
++
++        // Once the 1s grace window expires, next_critical_wake_delay MUST return None (no 50ms spin!).
++        *tracker.isolated_retry_pieces.get_mut(&piece_0).unwrap() =
++            Instant::now() - ISOLATED_RETRY_PROVEN_GRACE - Duration::from_millis(10);
++        assert_eq!(tracker.next_critical_wake_delay(), None);
++
++        // Even if within grace window, reserving piece_0 via normal (/download) path clears isolated_retry_pieces.
++        *tracker.isolated_retry_pieces.get_mut(&piece_0).unwrap() = Instant::now();
++        let res = tracker.acquire_piece(AcquireRequest {
++            peer: peer(1),
++            peer_avg_time: None,
++            peer_bps: None,
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            file_priorities: &file_priorities,
++            file_infos: &file_infos,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res, AcquireResult::Reserved { piece, .. } if piece == piece_0));
++        assert!(!tracker.isolated_retry_pieces.contains_key(&piece_0));
++        assert_eq!(tracker.next_critical_wake_delay(), None);
++    }
  }
 diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
-index 804ef26..35a26ed 100644
+index 804ef26..60212c7 100644
 --- a/crates/librqbit/src/torrent_state/live/mod.rs
 +++ b/crates/librqbit/src/torrent_state/live/mod.rs
+@@ -45,7 +45,7 @@ pub mod stats;
+ 
+ use std::{
+     borrow::Cow,
+-    collections::HashSet,
++    collections::{HashMap, HashSet},
+     net::{IpAddr, SocketAddr},
+     num::NonZeroU32,
+     sync::{
 @@ -217,6 +217,10 @@ pub struct TorrentStateLive {
  }
  
@@ -1331,7 +3772,7 @@ index 804ef26..35a26ed 100644
      fn max_request_window(&self) -> usize {
          self.shared
              .options
-@@ -479,9 +483,12 @@ impl TorrentStateLive {
+@@ -479,11 +483,16 @@ impl TorrentStateLive {
          rx: PeerRx,
          permit: OwnedSemaphorePermit,
      ) -> crate::Result<()> {
@@ -1342,9 +3783,13 @@ index 804ef26..35a26ed 100644
 +            connected_at: Instant::now(),
 +            connected_fetched_bytes,
              on_bitfield_notify: Default::default(),
++            coop_chunk_notify: Default::default(),
              flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
++            inflight_epochs: Mutex::new(HashMap::new()),
              state: self.clone(),
-@@ -543,9 +550,12 @@ impl TorrentStateLive {
+             tx,
+             counters,
+@@ -543,11 +552,16 @@ impl TorrentStateLive {
              .with_peer(addr, |p| p.stats.counters.clone())
              .ok_or(Error::BugPeerNotFound)?;
  
@@ -1355,9 +3800,13 @@ index 804ef26..35a26ed 100644
 +            connected_at: Instant::now(),
 +            connected_fetched_bytes,
              on_bitfield_notify: Default::default(),
++            coop_chunk_notify: Default::default(),
              flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
++            inflight_epochs: Mutex::new(HashMap::new()),
              state: state.clone(),
-@@ -1005,6 +1015,7 @@ impl TorrentStateLive {
+             tx,
+             counters,
+@@ -1005,12 +1019,30 @@ impl TorrentStateLive {
  }
  
  const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
@@ -1365,7 +3814,40 @@ index 804ef26..35a26ed 100644
  
  struct PeerFlowControl {
      i_am_choked: bool,
-@@ -1038,6 +1049,8 @@ struct PeerHandler {
+     request_window: usize,
+ }
+ 
++enum AcquiredWork {
++    WholePiece {
++        piece: ValidPieceIndex,
++        epoch: u64,
++    },
++    CoopChunks {
++        piece: ValidPieceIndex,
++        chunks: Vec<ChunkInfo>,
++        epoch: u64,
++    },
++}
++
++enum AcquireNextOutcome {
++    Work(AcquiredWork),
++    Wait(Option<Duration>),
++}
++
+ impl PeerFlowControl {
+     fn new(max_request_window: usize) -> Self {
+         Self {
+@@ -1031,13 +1063,18 @@ struct PeerHandler {
+     // However as PeerConnectionHandler takes &self everywhere, we need shared mutability.
+     // RefCell would do, but tokio is unhappy when we use it.
+     flow_control: Mutex<PeerFlowControl>,
++    inflight_epochs: Mutex<HashMap<ChunkInfo, u64>>,
+ 
+     // This is used to unpause chunk requester once the bitfield
+     // is received.
+     on_bitfield_notify: Notify,
++    // Wakes this peer's chunk requester when one of its coop chunks completes.
++    coop_chunk_notify: Notify,
  
      addr: SocketAddr,
      incoming: bool,
@@ -1374,10 +3856,33 @@ index 804ef26..35a26ed 100644
      tx: PeerTx,
  
      first_message_received: AtomicBool,
-@@ -1420,6 +1433,14 @@ impl PeerHandler {
+@@ -1283,14 +1320,15 @@ impl PeerHandler {
+         match prev {
+             PeerState::Connecting(_) => {}
+             PeerState::Live(live) => {
++                self.inflight_epochs.lock().clear();
+                 let mut g = self.state.lock_write("mark_chunk_requests_canceled");
+ 
+-                // Release all pieces owned by this peer (fixes the bug where pieces
+-                // could be in both queue_pieces AND inflight_pieces after peer death)
++                // Release all pieces and coop chunk leases owned by this peer
++                // while preserving downloaded chunk_status.
+                 let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
+                 if released > 0 {
+                     trace!(
+-                        "peer dead, released {} in-flight pieces back to queue",
++                        "peer dead, released {} in-flight pieces/leases back to pool",
+                         released
+                     );
+                 }
+@@ -1420,69 +1458,158 @@ impl PeerHandler {
          Ok(())
      }
  
+-    /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
+-    ///
+-    /// Returns the piece index to download, or None if no pieces are available.
+-    fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
 +    fn estimated_download_bps(&self) -> Option<u64> {
 +        estimate_connection_download_bps(
 +            self.counters.fetched_bytes.load(Ordering::Relaxed),
@@ -1386,31 +3891,257 @@ index 804ef26..35a26ed 100644
 +        )
 +    }
 +
-     /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
-     ///
-     /// Returns the piece index to download, or None if no pieces are available.
-@@ -1446,10 +1467,16 @@ impl PeerHandler {
-                     ..
-                 } = &mut **g;
-                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
-+                let plan = self
-+                    .state
++    /// Acquire a piece (or cooperative critical chunk batch) for this peer.
++    fn acquire_next_piece(&self) -> crate::Result<AcquireNextOutcome> {
+         if self.is_choked() {
+             debug!("we are choked, can't acquire piece");
+-            return Ok(None);
++            return Ok(AcquireNextOutcome::Wait(None));
+         }
+ 
+-        // Steal info to process after releasing the peer lock
+-        let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
++        for attempt in 0..2 {
++            // Compute critical pieces under a brief read lock, then check whether any live
++            // peer holds a critical piece WITHOUT holding state.lock_* or a peer shard lock.
++            let pre_plan_critical = {
++                let g = self.state.lock_read("plan_pieces_precheck");
++                let pieces = g.get_pieces()?;
++                self.state
 +                    .streams
-+                    .plan_pieces(&self.state.lengths, |p| pieces.chunks().is_piece_have(p));
-                 let result = pieces.acquire_piece(AcquireRequest {
-                     peer: self.addr,
-                     peer_avg_time: self.counters.average_piece_download_time(),
++                    .plan_pieces(&self.state.lengths, |p| pieces.chunks().is_piece_have(p))
++                    .critical_pieces
++            };
+ 
+-        let result = self
+-            .state
+-            .peers
+-            .with_live_mut(self.addr, "acquire_next_piece", |live| {
+-                let mut g = self.state.lock_write("acquire_next_piece");
+-
+-                let bf = &live.bitfield;
+-                // Extract references to disjoint fields
+-                let TorrentStateLocked {
+-                    pieces,
+-                    file_priorities,
+-                    ..
+-                } = &mut **g;
+-                let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+-                let result = pieces.acquire_piece(AcquireRequest {
+-                    peer: self.addr,
+-                    peer_avg_time: self.counters.average_piece_download_time(),
 -                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
-+                    peer_bps: self.estimated_download_bps(),
-+                    critical_pieces: &plan.critical_pieces,
-+                    priority_pieces: plan.priority_pieces.into_iter(),
-                     file_priorities,
-                     file_infos: &self.state.metadata.file_infos,
-                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
-@@ -1698,6 +1725,30 @@ impl PeerHandler {
+-                    file_priorities,
+-                    file_infos: &self.state.metadata.file_infos,
+-                    peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+-                    can_steal: |p| {
+-                        self.state.per_piece_locks[p.get_usize()]
+-                            .try_write()
+-                            .is_some()
+-                    },
++            let any_live_peer_has_critical = !pre_plan_critical.is_empty()
++                && self.state.peers.states.iter().any(|entry| {
++                    entry.value().get_live().is_some_and(|live| {
++                        pre_plan_critical.iter().any(|&p| {
++                            live.bitfield.get(p.get() as usize).map(|v| *v) == Some(true)
++                        })
++                    })
+                 });
+ 
+-                match result {
+-                    AcquireResult::Reserved(piece) => {
+-                        trace!("reserved piece {}", piece);
+-                        Ok(Some(piece))
++            // Steal info to process after releasing the peer lock
++            let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
++            let mut retry_for_fresh_plan = false;
++
++            let result = self
++                .state
++                .peers
++                .with_live(self.addr, |live| -> crate::Result<AcquireNextOutcome> {
++                    let mut g = self.state.lock_write("acquire_next_piece");
++
++                    let bf = &live.bitfield;
++                    // Extract references to disjoint fields
++                    let TorrentStateLocked {
++                        pieces,
++                        file_priorities,
++                        ..
++                    } = &mut **g;
++                    let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
++                    let plan = self
++                        .state
++                        .streams
++                        .plan_pieces(&self.state.lengths, |p| pieces.chunks().is_piece_have(p));
++
++                    if attempt == 0
++                        && !plan.critical_pieces.is_empty()
++                        && plan.critical_pieces != pre_plan_critical
++                    {
++                        retry_for_fresh_plan = true;
++                        return Ok(AcquireNextOutcome::Wait(None));
+                     }
+-                    AcquireResult::Stolen { piece, from_peer } => {
+-                        debug!("stole piece {} from {}", piece, from_peer);
+-                        // Store steal info to process after releasing peer lock to avoid deadlock
+-                        steal_info = Some((from_peer, piece));
+-                        Ok(Some(piece))
++
++                    let any_live_has_critical = if plan.critical_pieces == pre_plan_critical {
++                        any_live_peer_has_critical
++                    } else {
++                        plan.critical_pieces
++                            .iter()
++                            .any(|&p| bf.get(p.get() as usize).map(|v| *v) == Some(true))
++                    };
++
++                    let result = pieces.acquire_piece(AcquireRequest {
++                        peer: self.addr,
++                        peer_avg_time: self.counters.average_piece_download_time(),
++                        peer_bps: self.estimated_download_bps(),
++                        critical_pieces: &plan.critical_pieces,
++                        critical_prefix: &plan.critical_prefix,
++                        any_live_peer_has_critical: any_live_has_critical,
++                        priority_pieces: plan.priority_pieces.into_iter(),
++                        file_priorities,
++                        file_infos: &self.state.metadata.file_infos,
++                        peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
++                        can_steal: |p| {
++                            self.state.per_piece_locks[p.get_usize()]
++                                .try_write()
++                                .is_some()
++                        },
++                    });
++
++                    match result {
++                        AcquireResult::Reserved { piece, epoch } => {
++                            trace!("reserved piece {} (epoch={})", piece, epoch);
++                            Ok(AcquireNextOutcome::Work(AcquiredWork::WholePiece {
++                                piece,
++                                epoch,
++                            }))
++                        }
++                        AcquireResult::Stolen {
++                            piece,
++                            from_peer,
++                            epoch,
++                        } => {
++                            debug!("stole piece {} from {} (epoch={})", piece, from_peer, epoch);
++                            // Store steal info to process after releasing peer lock to avoid deadlock
++                            steal_info = Some((from_peer, piece));
++                            Ok(AcquireNextOutcome::Work(AcquiredWork::WholePiece {
++                                piece,
++                                epoch,
++                            }))
++                        }
++                        AcquireResult::CoopChunks {
++                            piece,
++                            chunks,
++                            epoch,
++                        } => {
++                            trace!(
++                                piece = piece.get(),
++                                count = chunks.len(),
++                                epoch,
++                                "leased cooperative chunks"
++                            );
++                            Ok(AcquireNextOutcome::Work(AcquiredWork::CoopChunks {
++                                piece,
++                                chunks,
++                                epoch,
++                            }))
++                        }
++                        AcquireResult::NoneAvailable => {
++                            Ok(AcquireNextOutcome::Wait(pieces.next_critical_wake_delay()))
++                        }
+                     }
+-                    AcquireResult::NoneAvailable => Ok(None),
+-                }
+-            })
+-            .transpose()
+-            .map(|r| r.flatten());
++                })
++                .transpose()?
++                .unwrap_or(AcquireNextOutcome::Wait(None));
+ 
+-        // Process steal notification outside the peer lock to avoid deadlock
+-        if let Some((from_peer, piece)) = steal_info {
+-            self.state.peers.on_steal(from_peer, self.addr, piece);
++            if retry_for_fresh_plan {
++                continue;
++            }
++
++            // Process steal notification outside the peer lock to avoid deadlock
++            if let Some((from_peer, piece)) = steal_info {
++                self.state.peers.on_steal(from_peer, self.addr, piece);
++            }
++
++            return Ok(result);
+         }
+ 
+-        result
++        Ok(AcquireNextOutcome::Wait(None))
+     }
+ 
+     fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
+@@ -1677,27 +1804,84 @@ impl PeerHandler {
+             update_interest(self, true)?;
+             aframe!(self.wait_for_request_slot()).await;
+ 
+-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
++            // Acquire a piece (or cooperative critical chunk batch).
+             let new_piece_notify = self.state.new_pieces_notify.notified();
+-            let next = match self.acquire_next_piece()? {
+-                Some(next) => next,
+-                None => {
++            let coop_chunk_notify = self.coop_chunk_notify.notified();
++            let work = match self.acquire_next_piece()? {
++                AcquireNextOutcome::Work(work) => work,
++                AcquireNextOutcome::Wait(wake_hint) => {
+                     debug!("no pieces to request");
+-                    match aframe!(tokio::time::timeout(
+-                        // Half of default rw timeout not to race with it.
+-                        Duration::from_secs(5),
+-                        new_piece_notify
+-                    ))
+-                    .await
+-                    {
+-                        Ok(()) => debug!("woken up, new pieces might be available"),
+-                        Err(_) => debug!("woken up by sleep timer"),
++                    let wait_dur = wake_hint
++                        .map(|d| d.min(Duration::from_secs(5)))
++                        .unwrap_or(Duration::from_secs(5));
++                    tokio::select! {
++                        _ = new_piece_notify => debug!("woken up, new pieces might be available"),
++                        _ = coop_chunk_notify => debug!("woken up, coop chunk completed"),
++                        _ = tokio::time::sleep(wait_dur) => debug!("woken up by sleep timer"),
+                     }
+                     continue;
+                 }
              };
  
-             for chunk in self.state.lengths.iter_chunk_infos(next) {
+-            for chunk in self.state.lengths.iter_chunk_infos(next) {
++            let (next, epoch, is_coop, chunks_to_request): (
++                ValidPieceIndex,
++                u64,
++                bool,
++                Vec<ChunkInfo>,
++            ) = match work {
++                AcquiredWork::WholePiece { piece, epoch } => (
++                    piece,
++                    epoch,
++                    false,
++                    self.state.lengths.iter_chunk_infos(piece).collect(),
++                ),
++                AcquiredWork::CoopChunks {
++                    piece,
++                    chunks,
++                    epoch,
++                } => (piece, epoch, true, chunks),
++            };
++
++            for chunk in chunks_to_request {
 +                enum ChunkLoopAction {
 +                    Proceed,
 +                    SkipChunk,
@@ -1420,7 +4151,22 @@ index 804ef26..35a26ed 100644
 +                let check_piece_ownership_and_chunk = || -> crate::Result<ChunkLoopAction> {
 +                    let g = self.state.lock_read("check_piece_ownership_and_chunk");
 +                    let pieces = g.get_pieces()?;
-+                    if pieces.get_inflight(next).is_none_or(|info| info.peer != handle) {
++                    let Some(info) = pieces.get_inflight(next) else {
++                        return Ok(ChunkLoopAction::AbortPiece);
++                    };
++                    if info.attempt_epoch != epoch {
++                        return Ok(ChunkLoopAction::AbortPiece);
++                    }
++                    if is_coop {
++                        if !info.coop_mode
++                            || info
++                                .chunk_owners
++                                .get(&chunk.chunk_index)
++                                .is_none_or(|(owner, _)| *owner != handle)
++                        {
++                            return Ok(ChunkLoopAction::SkipChunk);
++                        }
++                    } else if info.coop_mode || info.peer != handle {
 +                        return Ok(ChunkLoopAction::AbortPiece);
 +                    }
 +                    if pieces.chunks().is_chunk_downloaded(&chunk) {
@@ -1438,7 +4184,7 @@ index 804ef26..35a26ed 100644
                  let request = Request {
                      index: next.get(),
                      begin: chunk.offset,
-@@ -1720,6 +1771,12 @@ impl PeerHandler {
+@@ -1720,13 +1904,21 @@ impl PeerHandler {
  
                  aframe!(self.wait_for_request_slot()).await;
  
@@ -1451,7 +4197,351 @@ index 804ef26..35a26ed 100644
                  match self
                      .state
                      .peers
-@@ -2073,8 +2130,13 @@ impl PeerHandler {
+                     .with_live_mut(handle, "add chunk request", |live| {
+                         live.add_inflight_request(chunk)
+                     }) {
+-                    Some(true) => {}
++                    Some(true) => {
++                        self.inflight_epochs.lock().insert(chunk, epoch);
++                    }
+                     Some(false) => {
+                         // This request was already in-flight for this peer for this chunk.
+                         // This might happen in theory, but not very likely.
+@@ -1760,6 +1952,29 @@ impl PeerHandler {
+ 
+     fn on_i_am_choked(&self) {
+         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
++        self.state
++            .peers
++            .with_live_mut(self.addr, "choke_cancel_inflight", |live| {
++                let pieces: Vec<ValidPieceIndex> = live
++                    .inflight_requests()
++                    .map(|r| r.piece_index)
++                    .collect::<HashSet<_>>()
++                    .into_iter()
++                    .collect();
++                for piece in pieces {
++                    live.cancel_inflight_requests_for_piece(piece);
++                }
++            });
++        self.inflight_epochs.lock().clear();
++        let released = self
++            .state
++            .lock_write("on_i_am_choked")
++            .get_pieces_mut()
++            .map(|p| p.release_peer_chunks(self.addr))
++            .unwrap_or(0);
++        if released > 0 {
++            self.state.new_pieces_notify.notify_waiters();
++        }
+         self.notify_request_slots_changed();
+     }
+ 
+@@ -1816,10 +2031,17 @@ impl PeerHandler {
+             })
+             .context("peer not found")??;
+ 
++        let req_epoch = self.inflight_epochs.lock().remove(&chunk_info);
++
+         if !should_process {
+             return Ok(());
+         }
+ 
++        let Some(req_epoch) = req_epoch else {
++            trace!(?piece, "missing attempt_epoch for late/canceled chunk, ignoring");
++            return Ok(());
++        };
++
+         // This one is used to calculate download speed.
+         self.state
+             .stats
+@@ -1837,47 +2059,70 @@ impl PeerHandler {
+             counters: &AtomicPeerCounters,
+             piece: &Piece<ByteBuf<'_>>,
+             chunk_info: &ChunkInfo,
+-        ) -> anyhow::Result<()> {
++            req_epoch: u64,
++        ) -> anyhow::Result<bool> {
+             let index = piece.index;
+ 
+-            // If someone stole the piece by now, ignore it.
+-            // However if they didn't, don't let them steal it while we are writing.
+-            // So that by the time we are done writing AND if it was the last piece,
+-            // we can actually checksum etc.
+-            // Otherwise it might get into some weird state.
+-            let ppl_guard = {
+-                let g = state.lock_read("check_steal");
+-
+-                let ppl = state
+-                    .per_piece_locks
+-                    .get(piece.index as usize)
+-                    .map(|l| l.read());
++            // Strict lock order: per_piece_locks[index] BEFORE state.lock_* so that
++            // per_piece_locks[index].write() during check_piece can never deadlock with readers.
++            let ppl_guard = state
++                .per_piece_locks
++                .get(piece.index as usize)
++                .map(|l| l.read());
+ 
+-                match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
+-                    Some(inflight) if inflight.peer == addr => {}
++            {
++                let g = state.lock_read("check_steal");
++                let pieces = g.get_pieces()?;
++
++                match pieces.get_inflight(chunk_info.piece_index) {
++                    Some(inflight)
++                        if inflight.is_authorized_for_chunk(
++                            addr,
++                            chunk_info.chunk_index,
++                            req_epoch,
++                        ) => {}
++                    Some(inflight) if inflight.attempt_epoch != req_epoch => {
++                        debug!(
++                            piece = chunk_info.piece_index.get(),
++                            req_epoch,
++                            current_epoch = inflight.attempt_epoch,
++                            "dropping chunk from stale attempt_epoch"
++                        );
++                        return Ok(false);
++                    }
++                    Some(inflight) if inflight.coop_mode => {
++                        debug!(
++                            piece = chunk_info.piece_index.get(),
++                            chunk = chunk_info.chunk_index,
++                            "dropping unauthorized/evicted coop chunk"
++                        );
++                        return Ok(false);
++                    }
+                     Some(inflight) => {
+                         debug!(
+                             "in-flight piece {} was stolen by {}, ignoring",
+                             chunk_info.piece_index, inflight.peer
+                         );
+-                        return Ok(());
++                        return Ok(false);
+                     }
+                     None => {
+                         debug!(
+                             "in-flight piece {} not found. it was probably completed by someone else",
+                             chunk_info.piece_index
+                         );
+-                        return Ok(());
++                        return Ok(false);
+                     }
+-                };
+-
+-                ppl
+-            };
++                }
+ 
+-            // While we hold per piece lock, noone can steal it.
+-            // So we can proceed writing knowing that the piece is ours now and will still be by the time
+-            // the write is finished.
+-            //
++                if pieces.chunks().is_chunk_downloaded(chunk_info) {
++                    trace!(
++                        piece = chunk_info.piece_index.get(),
++                        chunk = chunk_info.chunk_index,
++                        "chunk already downloaded, skipping duplicate write"
++                    );
++                    return Ok(false);
++                }
++            }
+ 
+             if !cfg!(feature = "_disable_disk_write_net_benchmark") {
+                 match state.file_ops().write_chunk(addr, piece, chunk_info) {
+@@ -1888,46 +2133,67 @@ impl PeerHandler {
+                             info_hash = ?state.shared.info_hash,
+                             "FATAL: error writing chunk to disk: {e:#}"
+                         );
+-                        return state.on_fatal_error(e);
++                        return state.on_fatal_error(e).map(|()| false);
+                     }
+                 };
+             }
+ 
+-            let full_piece_download_time = {
++            let (taken, was_coop) = {
+                 let mut g = state.lock_write("mark_chunk_downloaded");
+-                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
++                let pieces = g.get_pieces_mut()?;
++                match pieces.get_inflight(chunk_info.piece_index) {
++                    Some(inflight)
++                        if inflight.is_authorized_for_chunk(
++                            addr,
++                            chunk_info.chunk_index,
++                            req_epoch,
++                        ) => {}
++                    _ => {
++                        debug!(
++                            piece = chunk_info.piece_index.get(),
++                            req_epoch,
++                            "in-flight piece changed or completed while writing chunk, ignoring"
++                        );
++                        return Ok(false);
++                    }
++                }
++
++                let Some((chunk_marking_result, was_coop)) =
++                    pieces.mark_chunk_downloaded_by(piece, addr)
++                else {
++                    anyhow::bail!(
++                        "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
++                        piece
++                    );
++                };
+                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
+ 
+                 match chunk_marking_result {
+-                    Some(ChunkMarkingResult::Completed) => {
++                    ChunkMarkingResult::Completed => {
+                         trace!("piece={} done, will write and checksum", piece.index);
+-                        // Remove from inflight to prevent others from stealing it during hash check.
+-                        g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
++                        // Atomically remove from inflight to prevent others from taking it during hash check.
++                        (pieces.take_inflight(chunk_info.piece_index), was_coop)
+                     }
+-                    Some(ChunkMarkingResult::PreviouslyCompleted) => {
+-                        // TODO: we might need to send cancellations here.
++                    ChunkMarkingResult::PreviouslyCompleted => {
+                         debug!("piece={} was done by someone else, ignoring", piece.index);
+-                        return Ok(());
+-                    }
+-                    Some(ChunkMarkingResult::NotCompleted) => None,
+-                    None => {
+-                        anyhow::bail!(
+-                            "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
+-                            piece
+-                        );
++                        return Ok(was_coop);
+                     }
++                    ChunkMarkingResult::NotCompleted => (None, was_coop),
+                 }
+             };
+ 
+-            // We don't care about per piece lock anymore, as it's removed from inflight pieces.
+-            // It shouldn't impact perf anyway, but dropping just in case.
++            // Release read lock BEFORE acquiring exclusive write lock for SHA-1 verification.
+             drop(ppl_guard);
+ 
+-            let full_piece_download_time = match full_piece_download_time {
+-                Some(t) => t,
+-                None => return Ok(()),
++            let Some(taken) = taken else {
++                return Ok(was_coop);
+             };
+ 
++            let _write_guard = state
++                .per_piece_locks
++                .get(piece.index as usize)
++                .map(|l| l.write());
++
+             match state
+                 .file_ops()
+                 .check_piece(chunk_info.piece_index)
+@@ -1939,6 +2205,7 @@ impl PeerHandler {
+                         g.get_pieces_mut()?
+                             .mark_piece_hash_ok(chunk_info.piece_index);
+                     }
++                    drop(_write_guard);
+ 
+                     // Global piece counters.
+                     let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
+@@ -1960,12 +2227,12 @@ impl PeerHandler {
+                         .fetch_add(piece_len, Ordering::Relaxed);
+                     #[allow(clippy::cast_possible_truncation)]
+                     state.stats.total_piece_download_ms.fetch_add(
+-                        full_piece_download_time.as_millis() as u64,
++                        taken.duration.as_millis() as u64,
+                         Ordering::Relaxed,
+                     );
+ 
+                     // Per-peer piece counters.
+-                    counters.on_piece_completed(piece_len, full_piece_download_time);
++                    counters.on_piece_completed(piece_len, taken.duration);
+                     state.peers.reset_peer_backoff(addr);
+ 
+                     trace!(piece = index, "successfully downloaded and verified");
+@@ -1975,32 +2242,63 @@ impl PeerHandler {
+                     state.transmit_haves(chunk_info.piece_index);
+                 }
+                 false => {
+-                    warn!(
+-                        id = state.shared.id,
+-                        info_hash = ?state.shared.info_hash,
+-                        ?addr,
+-                        "checksum for piece={} did not validate. disconnecting peer.", index
+-                    );
+-                    state
+-                        .lock_write("mark_piece_broken")
+-                        .get_pieces_mut()?
+-                        .mark_piece_hash_failed(chunk_info.piece_index);
++                    {
++                        let mut g = state.lock_write("mark_piece_broken");
++                        g.get_pieces_mut()?.mark_piece_hash_failed(
++                            chunk_info.piece_index,
++                            taken.multi_contributor,
++                        );
++                    }
++                    drop(_write_guard);
+                     state.new_pieces_notify.notify_waiters();
+-                    anyhow::bail!("i am probably a bogus peer. dying.")
++
++                    if taken.multi_contributor {
++                        warn!(
++                            id = state.shared.id,
++                            info_hash = ?state.shared.info_hash,
++                            ?addr,
++                            epoch = taken.attempt_epoch,
++                            "checksum for multi-contributor piece={} did not validate; scheduling isolated retry without disconnecting peer",
++                            index
++                        );
++                        return Ok(false);
++                    } else {
++                        warn!(
++                            id = state.shared.id,
++                            info_hash = ?state.shared.info_hash,
++                            ?addr,
++                            epoch = taken.attempt_epoch,
++                            "checksum for piece={} did not validate. disconnecting peer.",
++                            index
++                        );
++                        anyhow::bail!("i am probably a bogus peer. dying.")
++                    }
+                 }
+             };
+-            Ok(())
++            Ok(was_coop)
+         }
+ 
+-        self.state
++        let was_coop = self
++            .state
+             .shared
+             .spawner
+             .block_in_place_with_semaphore(|| {
+-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
++                write_to_disk(
++                    &self.state,
++                    self.addr,
++                    &self.counters,
++                    &piece,
++                    &chunk_info,
++                    req_epoch,
++                )
+             })
+             .await
+             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
+ 
++        if was_coop {
++            self.coop_chunk_notify.notify_one();
++        }
++
+         Ok(())
+     }
+ 
+@@ -2073,8 +2371,13 @@ impl PeerHandler {
              return false;
          }
  
@@ -1466,7 +4556,7 @@ index 804ef26..35a26ed 100644
      }
  
      fn lock_flow_control(
-@@ -2105,3 +2167,61 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
+@@ -2105,3 +2408,61 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
  
      Some(client_name)
  }
@@ -1529,10 +4619,10 @@ index 804ef26..35a26ed 100644
 +    }
 +}
 diff --git a/crates/librqbit/src/torrent_state/streaming.rs b/crates/librqbit/src/torrent_state/streaming.rs
-index 5326170..266438d 100644
+index 5326170..c1f1566 100644
 --- a/crates/librqbit/src/torrent_state/streaming.rs
 +++ b/crates/librqbit/src/torrent_state/streaming.rs
-@@ -1,9 +1,9 @@
+@@ -1,12 +1,12 @@
  use std::{
 -    collections::VecDeque,
 +    collections::{HashSet, VecDeque},
@@ -1543,8 +4633,12 @@ index 5326170..266438d 100644
 +        atomic::{AtomicBool, AtomicUsize, Ordering},
      },
      task::{Poll, Waker},
-     time::Instant,
-@@ -25,29 +25,207 @@ use super::{ManagedTorrentHandle, TorrentMetadata};
+-    time::Instant,
++    time::{Duration, Instant},
+ };
+ 
+ use anyhow::Context;
+@@ -25,29 +25,219 @@ use super::{ManagedTorrentHandle, TorrentMetadata};
  
  type StreamId = usize;
  
@@ -1560,6 +4654,8 @@ index 5326170..266438d 100644
 +#[cfg(any(feature = "http-api", test))]
 +const CONTAINER_PROBE_BYTES: u64 = 2 * 1024 * 1024;
 +const CRITICAL_SECOND_PIECE_MAX_LEN: u64 = 1024 * 1024;
++const PROBE_CRITICAL_TTL: Duration = Duration::from_secs(12);
++const MAX_CRITICAL_OVERFLOW_PIECES: usize = 3;
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +#[allow(dead_code)]
@@ -1597,6 +4693,7 @@ index 5326170..266438d 100644
 +
 +pub(crate) struct StreamPlan {
 +    pub critical_pieces: Vec<ValidPieceIndex>,
++    pub critical_prefix: Vec<ValidPieceIndex>,
 +    pub priority_pieces: Vec<ValidPieceIndex>,
 +}
  
@@ -1608,6 +4705,7 @@ index 5326170..266438d 100644
 +    end: u64,
 +    priority: StreamPriority,
 +    active: bool,
++    activated_at: Option<Instant>,
      waker: Option<Waker>,
  }
  
@@ -1662,6 +4760,7 @@ index 5326170..266438d 100644
 +    starved: bool,
 +    critical_pieces: Vec<ValidPieceIndex>,
 +    critical_prefix: Vec<ValidPieceIndex>,
++    overflow_candidates: Vec<ValidPieceIndex>,
 +    lookahead: Vec<ValidPieceIndex>,
 +}
 +
@@ -1742,11 +4841,18 @@ index 5326170..266438d 100644
 +        }
 +    }
 +
++    let overflow_candidates: Vec<ValidPieceIndex> =
++        pieces_in_abs_range(lengths, fm_abs_start, abs_end)
++            .filter(|&p| !is_have(p))
++            .take(critical_pieces.len() + MAX_CRITICAL_OVERFLOW_PIECES + 2)
++            .collect();
++
 +    Some(PrimaryPlan {
 +        first_missing,
 +        starved,
 +        critical_pieces,
 +        critical_prefix,
++        overflow_candidates,
 +        lookahead,
 +    })
 +}
@@ -1761,7 +4867,7 @@ index 5326170..266438d 100644
      }
  }
  
-@@ -55,6 +233,7 @@ impl StreamState {
+@@ -55,6 +245,7 @@ impl StreamState {
  pub(crate) struct TorrentStreams {
      next_stream_id: AtomicUsize,
      streams: DashMap<StreamId, StreamState>,
@@ -1769,7 +4875,7 @@ index 5326170..266438d 100644
  }
  
  impl TorrentStreams {
-@@ -69,36 +248,146 @@ impl TorrentStreams {
+@@ -69,36 +260,188 @@ impl TorrentStreams {
          }
      }
  
@@ -1786,6 +4892,17 @@ index 5326170..266438d 100644
 +        lengths: &Lengths,
 +        is_have: impl Fn(ValidPieceIndex) -> bool,
 +    ) -> StreamPlan {
++        self.plan_pieces_at(lengths, is_have, Instant::now())
++    }
+ 
+-        impl<I: Iterator<Item = ValidPieceIndex>> Iterator for Interleave<I> {
+-            type Item = ValidPieceIndex;
++    fn plan_pieces_at(
++        &self,
++        lengths: &Lengths,
++        is_have: impl Fn(ValidPieceIndex) -> bool,
++        now: Instant,
++    ) -> StreamPlan {
 +        let primary_id = self
 +            .streams
 +            .iter()
@@ -1801,10 +4918,9 @@ index 5326170..266438d 100644
 +                    .map(|s| *s.key())
 +                    .max()
 +            });
- 
--        impl<I: Iterator<Item = ValidPieceIndex>> Iterator for Interleave<I> {
--            type Item = ValidPieceIndex;
++
 +        let mut primary_plan = None;
++        let mut probe_critical = Vec::new();
 +        let mut probe_immediate = Vec::new();
 +        let mut demoted_playback_immediate = Vec::new();
 +        let mut others: Vec<VecDeque<ValidPieceIndex>> = Vec::new();
@@ -1829,6 +4945,12 @@ index 5326170..266438d 100644
 +                    if let Some(first) = stream.queue_bounded(lengths, u64::MAX).find(|&p| !is_have(p))
 +                    {
 +                        probe_immediate.push(first);
++                        let within_ttl = stream
++                            .activated_at
++                            .is_none_or(|t| now.saturating_duration_since(t) < PROBE_CRITICAL_TTL);
++                        if within_ttl {
++                            probe_critical.push(first);
++                        }
 +                    }
 +                }
 +                StreamPriority::Playback => {
@@ -1879,18 +5001,43 @@ index 5326170..266438d 100644
          use rand::seq::SliceRandom;
 -        all.shuffle(&mut rand::rng());
 +        let mut rng = rand::rng();
++        probe_critical.shuffle(&mut rng);
 +        probe_immediate.shuffle(&mut rng);
 +        demoted_playback_immediate.shuffle(&mut rng);
 +        others.shuffle(&mut rng);
 +
 +        let mut critical_pieces = Vec::new();
++        let mut critical_seen = HashSet::new();
 +        let mut priority_pieces = Vec::new();
 +        let mut seen = HashSet::new();
 +
 +        if let Some(ref primary) = primary_plan {
-+            critical_pieces = primary.critical_pieces.clone();
++            for &p in &primary.critical_pieces {
++                push_unique(&mut critical_pieces, &mut critical_seen, p);
++            }
 +            // 1) primary's first_missing
 +            push_unique(&mut priority_pieces, &mut seen, primary.first_missing);
++        }
++
++        // Active, non-expired Probe streams enter critical_pieces after primary's critical
++        // pieces (or first if primary is warm/idle).
++        for p in probe_critical {
++            push_unique(&mut critical_pieces, &mut critical_seen, p);
++        }
++
++        // 1-3 adjacent sequential overflow pieces right after primary's first_missing
++        // (excluding pieces already in critical_pieces) so overflow/cooldown peers can
++        // keep advancing playback buffer and measure peer_bps during starvation.
++        let mut critical_prefix = Vec::new();
++        if let Some(ref primary) = primary_plan {
++            for &p in &primary.overflow_candidates {
++                if !critical_seen.contains(&p) {
++                    critical_prefix.push(p);
++                    if critical_prefix.len() >= MAX_CRITICAL_OVERFLOW_PIECES {
++                        break;
++                    }
++                }
++            }
 +        }
 +
 +        // 2) active Probe streams' first missing piece (shuffled)
@@ -1909,8 +5056,7 @@ index 5326170..266438d 100644
 +        for p in demoted_playback_immediate {
 +            push_unique(&mut priority_pieces, &mut seen, p);
 +        }
- 
--        Interleave { all: all.into() }
++
 +        // 5) remainder of primary's dynamic lookahead window (sequential)
 +        if let Some(ref primary) = primary_plan {
 +            for &p in &primary.lookahead {
@@ -1928,15 +5074,17 @@ index 5326170..266438d 100644
 +                }
 +            }
 +        }
-+
+ 
+-        Interleave { all: all.into() }
 +        StreamPlan {
 +            critical_pieces,
++            critical_prefix,
 +            priority_pieces,
 +        }
      }
  
      pub(crate) fn wake_streams_on_piece_completed(
-@@ -120,9 +409,49 @@ impl TorrentStreams {
+@@ -120,9 +463,53 @@ impl TorrentStreams {
          }
      }
  
@@ -1966,7 +5114,11 @@ index 5326170..266438d 100644
 +
 +    fn activate_stream(&self, stream_id: StreamId) -> bool {
 +        self.streams.get_mut(&stream_id).is_some_and(|mut s| {
++            let was_active = s.active;
 +            s.active = true;
++            if !was_active || s.activated_at.is_none() {
++                s.activated_at = Some(Instant::now());
++            }
 +            if matches!(s.priority, StreamPriority::Playback | StreamPriority::Startup) {
 +                self.primary_starved.store(true, Ordering::Relaxed);
 +            }
@@ -1987,7 +5139,7 @@ index 5326170..266438d 100644
      }
  
      pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
-@@ -137,6 +466,7 @@ pub struct FileStream {
+@@ -137,6 +524,7 @@ pub struct FileStream {
      stream_id: usize,
      file_id: usize,
      position: u64,
@@ -1995,7 +5147,7 @@ index 5326170..266438d 100644
  
      // file params
      file_len: u64,
-@@ -170,8 +500,7 @@ impl AsyncRead for FileStream {
+@@ -170,8 +558,7 @@ impl AsyncRead for FileStream {
          cx: &mut std::task::Context<'_>,
          tbuf: &mut tokio::io::ReadBuf<'_>,
      ) -> Poll<std::io::Result<()>> {
@@ -2005,7 +5157,7 @@ index 5326170..266438d 100644
              debug!(
                  stream_id = self.stream_id,
                  file_id = self.file_id,
-@@ -180,6 +509,10 @@ impl AsyncRead for FileStream {
+@@ -180,6 +567,10 @@ impl AsyncRead for FileStream {
              return Poll::Ready(Ok(()));
          }
  
@@ -2016,7 +5168,23 @@ index 5326170..266438d 100644
          let current = poll_try_io!(
              self.metadata
                  .lengths()
-@@ -354,6 +687,7 @@ impl ManagedTorrent {
+@@ -277,7 +668,14 @@ impl AsyncSeek for FileStream {
+ 
+ impl Drop for FileStream {
+     fn drop(&mut self) {
+-        self.streams.drop_stream(self.stream_id);
++        let removed = self.streams.drop_stream(self.stream_id);
++        if removed.is_some_and(|s| s.active && s.priority != StreamPriority::Default) {
++            self.torrent.with_state(|state| {
++                if let crate::ManagedTorrentState::Live(live) = state {
++                    live.notify_stream_read();
++                }
++            });
++        }
+     }
+ }
+ 
+@@ -354,6 +752,7 @@ impl ManagedTorrent {
              streams: streams.clone(),
              file_id,
              position: 0,
@@ -2024,18 +5192,19 @@ index 5326170..266438d 100644
  
              file_len: fd_len,
              file_torrent_abs_offset: fd_offset,
-@@ -368,7 +702,9 @@ impl ManagedTorrent {
+@@ -368,7 +767,10 @@ impl ManagedTorrent {
                  file_id,
                  position: 0,
                  waker: None,
 -                file_len: fd_len,
 +                active: false,
++                activated_at: None,
 +                priority: StreamPriority::Default,
 +                end: fd_len,
                  file_abs_offset: fd_offset,
              },
          );
-@@ -398,7 +734,437 @@ impl FileStream {
+@@ -398,7 +800,507 @@ impl FileStream {
              .position = new_pos;
      }
  
@@ -2104,6 +5273,7 @@ index 5326170..266438d 100644
 +                end,
 +                priority,
 +                active,
++                activated_at: if active { Some(Instant::now()) } else { None },
 +                waker: None,
 +            },
 +        );
@@ -2309,7 +5479,10 @@ index 5326170..266438d 100644
 +        insert_stream(&streams, 0, 70 * MIB, 73 * MIB, StreamPriority::Default, true);
 +
 +        let plan = streams.plan_pieces(&lengths, |_| false);
-+        assert_eq!(plan.critical_pieces, vec![p(&lengths, 10), p(&lengths, 11)]);
++        assert_eq!(&plan.critical_pieces[..2], &[p(&lengths, 10), p(&lengths, 11)]);
++        let mut probe_crit: Vec<u32> = plan.critical_pieces[2..].iter().map(|x| x.get()).collect();
++        probe_crit.sort();
++        assert_eq!(probe_crit, vec![12, 50]);
 +
 +        let prio: Vec<u32> = plan.priority_pieces.iter().map(|x| x.get()).collect();
 +        // Verify uniqueness (no duplicates).
@@ -2471,5 +5644,71 @@ index 5326170..266438d 100644
 +            plan.priority_pieces,
 +            (0..4).map(|i| p(&lengths, i)).collect::<Vec<_>>()
 +        );
++    }
++
++    #[test]
++    fn test_probe_critical_ordering_drop_and_ttl_demotion() {
++        let lengths = make_lengths(64, MIB_U32);
++        let streams = TorrentStreams::default();
++
++        // Empty streams => empty critical_pieces (native /download behavior).
++        let empty_plan = streams.plan_pieces(&lengths, |_| false);
++        assert!(empty_plan.critical_pieces.is_empty());
++        assert!(empty_plan.critical_prefix.is_empty());
++
++        // Active primary (starved at piece 0) + active Probe (tail piece 63):
++        // primary's critical pieces come first, then Probe's first_missing.
++        let primary_id = insert_stream(&streams, 0, 0, 64 * MIB, StreamPriority::Playback, true);
++        let probe_id = insert_stream(
++            &streams,
++            0,
++            63 * MIB,
++            64 * MIB,
++            StreamPriority::Probe,
++            true,
++        );
++        let now = Instant::now();
++        let plan = streams.plan_pieces_at(&lengths, |_| false, now);
++        assert_eq!(
++            plan.critical_pieces,
++            vec![p(&lengths, 0), p(&lengths, 1), p(&lengths, 63)]
++        );
++        // Overflow prefix exposes adjacent sequential pieces after critical pieces.
++        assert_eq!(
++            plan.critical_prefix,
++            vec![p(&lengths, 2), p(&lengths, 3), p(&lengths, 4)]
++        );
++
++        // Once primary is warm (>= 4 MiB buffered), Probe becomes FIRST in critical_pieces!
++        let warm_plan = streams.plan_pieces_at(&lengths, |idx| idx.get() < 4, now);
++        assert_eq!(warm_plan.critical_pieces, vec![p(&lengths, 63)]);
++        assert_eq!(
++            warm_plan.critical_prefix,
++            vec![p(&lengths, 4), p(&lengths, 5), p(&lengths, 6)]
++        );
++
++        // After PROBE_CRITICAL_TTL (12s), stalled Probe is demoted out of critical_pieces
++        // back into ordinary priority_pieces.
++        let expired_now = now + PROBE_CRITICAL_TTL + Duration::from_millis(1);
++        let expired_plan = streams.plan_pieces_at(&lengths, |idx| idx.get() < 4, expired_now);
++        assert!(
++            expired_plan.critical_pieces.is_empty(),
++            "expired Probe must be demoted out of critical_pieces"
++        );
++        assert!(
++            expired_plan.priority_pieces.contains(&p(&lengths, 63)),
++            "expired Probe must remain in ordinary priority_pieces"
++        );
++
++        // Dropping Probe immediately removes it from both critical_pieces and priority_pieces.
++        streams.drop_stream(probe_id);
++        let dropped_plan = streams.plan_pieces_at(&lengths, |idx| idx.get() < 4, now);
++        assert!(dropped_plan.critical_pieces.is_empty());
++        assert!(!dropped_plan.priority_pieces.contains(&p(&lengths, 63)));
++
++        // Dropping primary too leaves critical_pieces completely empty.
++        streams.drop_stream(primary_id);
++        let final_plan = streams.plan_pieces_at(&lengths, |_| false, now);
++        assert!(final_plan.critical_pieces.is_empty());
 +    }
 +}

@@ -69,12 +69,13 @@ func fullNonZeroData() Data {
 			Root:       "/opt/sources",
 		},
 		Torrent: &TorrentConfig{
-			Seeding:                true,
-			Trackers:               []string{"udp://tracker.example:6969"},
-			DisableDefaultTrackers: true,
-			PortForwarding:         false,
-			ListenPort:             51413,
-			DownloadDir:            "/downloads",
+			Seeding:                  true,
+			DisableSeedAfterDownload: true,
+			Trackers:                 []string{"udp://tracker.example:6969"},
+			DisableDefaultTrackers:   true,
+			PortForwarding:           false,
+			ListenPort:               51413,
+			DownloadDir:              "/downloads",
 		},
 		Associations: map[string]Association{
 			"cluster-1": {

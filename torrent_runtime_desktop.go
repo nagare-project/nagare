@@ -137,6 +137,7 @@ func newDesktopDownloadService(
 	includeDownloadsAndWait func(ctx context.Context, root string) error,
 	trackersFn func() []string,
 	closeTrackers func(),
+	seedAfterDownloadFn func() bool,
 ) downloadService {
 	// Always protect any private rqbit-v2 data/staging directory from library scanning
 	// regardless of active BT mode (covers dual, stream, and legacy rollback).
@@ -189,6 +190,9 @@ func newDesktopDownloadService(
 			StagingBaseDir:          v2Host.DownloadDir(),
 			RateLimitArbiter:        arbiter,
 			Trackers:                trackersFn,
+			SeedAfterDownload:       seedAfterDownloadFn,
+			MaxActiveSeeding:        transfer.DefaultDesktopMaxActiveSeeding,
+			DirtyBootDropSeeding:    false,
 			OnClose: func() {
 				v2Host.SetOnStartReconcile(nil)
 				if closeTrackers != nil {
@@ -235,29 +239,7 @@ func newDesktopDownloadService(
 						legacyHashes[strings.ToLower(strings.TrimSpace(lv.ID))] = struct{}{}
 					}
 				}
-				permits := make([]rqbit.V2ReconcilePermit, 0, len(jobs))
-				for _, j := range jobs {
-					if j.Phase == transfer.PhaseDone || j.Phase == transfer.PhaseRemoving {
-						continue
-					}
-					ih := strings.ToLower(strings.TrimSpace(j.InfoHash))
-					if ih == "" {
-						continue
-					}
-					if _, dup := legacyHashes[ih]; dup {
-						continue
-					}
-					wanted := transfer.WantedPause
-					if j.Wanted == transfer.WantedRun && (j.Phase == transfer.PhaseDownloading || j.Phase == transfer.PhaseChecking) {
-						wanted = transfer.WantedRun
-					}
-					permits = append(permits, rqbit.V2ReconcilePermit{
-						JobID:      j.ID,
-						InfoHash:   ih,
-						Generation: j.Generation,
-						Wanted:     wanted,
-					})
-				}
+				permits := transfer.BuildReconcilePermits(jobs, legacyHashes)
 				_, err = client.Reconcile(ctx, baseURL, rqbit.V2ReconcileRequest{
 					Instance: instance,
 					Permits:  permits,

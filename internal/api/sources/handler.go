@@ -75,6 +75,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/downloads/{id}/files", h.downloadsFiles)
 	mux.HandleFunc("POST /api/downloads/{id}/pause", h.downloadsPause)
 	mux.HandleFunc("POST /api/downloads/{id}/resume", h.downloadsResume)
+	mux.HandleFunc("POST /api/downloads/{id}/stop-seeding", h.downloadsStopSeeding)
 	mux.HandleFunc("PUT /api/downloads/{id}/selection", h.downloadsSelection)
 }
 

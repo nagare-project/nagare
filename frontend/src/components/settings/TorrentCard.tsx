@@ -40,7 +40,7 @@ export interface TorrentCardProps {
 }
 
 /**
- * 设置页「磁力」卡：持续做种 · 自动端口映射 · 监听端口 · tracker 列表 · 下载目录 · 缓存占用。
+ * 设置页「磁力」卡：下载完成后持续做种 · 自动端口映射 · 监听端口 · tracker 列表 · 下载目录 · 缓存占用。
  *
  * 四项配置一起保存（一次 POST /api/torrent/config）：端口类改动后端会回
  * restartRequired，界面据此提示重启。表单脏了会显式提示「有未保存的改动」，
@@ -49,7 +49,7 @@ export interface TorrentCardProps {
 export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
   // saved = 后端已生效的值，用来判断表单是否脏
   const [saved, setSaved] = useState<TorrentSettings>(torrent)
-  const [seeding, setSeeding] = useState(torrent.seeding)
+  const [seedAfterDownload, setSeedAfterDownload] = useState(torrent.seedAfterDownload)
   const [portForwarding, setPortForwarding] = useState(torrent.portForwarding)
   const [listenPort, setListenPort] = useState(String(torrent.listenPort))
   const [trackersText, setTrackersText] = useState(torrent.trackers.join('\n'))
@@ -133,7 +133,7 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
   }
   const trackers = parseTrackers(trackersText)
   const dirty =
-    seeding !== saved.seeding ||
+    seedAfterDownload !== saved.seedAfterDownload ||
     portForwarding !== saved.portForwarding ||
     listenPort.trim() !== String(saved.listenPort) ||
     useDefaultTrackers !== saved.useDefaultTrackers ||
@@ -160,7 +160,7 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
     void (async () => {
       try {
         const next = await updateTorrentConfig({
-          seeding,
+          seedAfterDownload,
           portForwarding,
           listenPort: port,
           trackers,
@@ -171,7 +171,7 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
         })
         // 以后端返回值为准回填：后端可能规范化端口 / 去重 tracker
         setSaved(next)
-        setSeeding(next.seeding)
+        setSeedAfterDownload(next.seedAfterDownload)
         setPortForwarding(next.portForwarding)
         setListenPort(String(next.listenPort))
         setTrackersText(next.trackers.join('\n'))
@@ -242,11 +242,20 @@ export function TorrentCard({ torrent, onReload }: TorrentCardProps) {
 
       <form className="torrent-form" onSubmit={handleSave} noValidate>
         <label className="toggle-row">
-          <span id="torrent-seeding-label" className="toggle-row-label">持续做种</span>
-          <span id="torrent-seeding-note" className="toggle-row-note">
-            播放期间的分片交换是 BT 协议必需的，这个开关不影响它；它只决定<b>停止播放之后是否继续上传</b>。默认关闭。
+          <span id="torrent-seed-after-download-label" className="toggle-row-label">下载完成后持续做种</span>
+          <span id="torrent-seed-after-download-note" className="toggle-row-note">
+            下载完成并加入媒体库后继续向其他节点分享；同磁盘下通过硬链接共享文件，不额外占用空间。关闭后会立即停止所有正在做种的任务（不影响已入库文件）。默认开启。
           </span>
-          <button type="button" role="switch" className="switch" aria-checked={seeding} aria-labelledby="torrent-seeding-label" aria-describedby="torrent-seeding-note" disabled={engineDown} {...inFlight(busy, () => setSeeding(!seeding))}>
+          <button
+            type="button"
+            role="switch"
+            className="switch"
+            aria-checked={seedAfterDownload}
+            aria-labelledby="torrent-seed-after-download-label"
+            aria-describedby="torrent-seed-after-download-note"
+            disabled={engineDown}
+            {...inFlight(busy, () => setSeedAfterDownload(!seedAfterDownload))}
+          >
             <span className="switch-knob" aria-hidden="true" />
           </button>
         </label>

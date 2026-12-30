@@ -79,6 +79,8 @@ type LiveProgress struct {
 	ConnectingPeers int
 	QueuedPeers     int
 	DownRate        int64
+	UpRate          int64
+	UploadedBytes   int64
 	Finished        bool
 	PendingAction   string
 	Error           string
@@ -116,6 +118,15 @@ func ProjectJobView(j Job, live LiveProgress, quarantined bool) torrentstream.Do
 	if phase == PhaseDone && totalBytes > 0 && bytesDone == 0 {
 		bytesDone = totalBytes
 	}
+	isSeeding := phase == PhaseDone && j.Seeding
+	uploadedBytes := j.UploadedBytes
+	if live.UploadedBytes > uploadedBytes {
+		uploadedBytes = live.UploadedBytes
+	}
+	var upRate int64
+	if isSeeding && !quarantined {
+		upRate = live.UpRate
+	}
 
 	return torrentstream.DownloadView{
 		Download: store.Download{
@@ -129,18 +140,22 @@ func ProjectJobView(j Job, live LiveProgress, quarantined bool) torrentstream.Do
 			AddedAt:     j.AddedMS,
 			CompletedAt: completedAt,
 		},
-		BytesDone:     bytesDone,
-		Peers:         live.Peers,
-		Seeders:       live.Seeders,
-		DownRate:      live.DownRate,
-		Phase:         phase,
-		ErrorCode:     errorCode,
-		PendingAction: live.PendingAction,
-		CanPause:      canPause,
-		CanResume:     canResume,
-		CanSelect:     canSelect,
-		SelectionRev:  j.SelectionRev,
-		Exported:      j.DestinationKind == DestSAF && phase == PhaseDone,
+		BytesDone:      bytesDone,
+		Peers:          live.Peers,
+		Seeders:        live.Seeders,
+		DownRate:       live.DownRate,
+		Phase:          phase,
+		ErrorCode:      errorCode,
+		PendingAction:  live.PendingAction,
+		CanPause:       canPause,
+		CanResume:      canResume,
+		CanSelect:      canSelect,
+		SelectionRev:   j.SelectionRev,
+		Exported:       j.DestinationKind == DestSAF && phase == PhaseDone,
+		Seeding:        isSeeding,
+		UpRate:         upRate,
+		UploadedBytes:  uploadedBytes,
+		CanStopSeeding: isSeeding && !quarantined,
 	}
 }
 
@@ -166,6 +181,7 @@ func mergeViews(legacy []torrentstream.DownloadView, v2 []Job, live map[string]L
 		lv.CanPause = false
 		lv.CanResume = false
 		lv.CanSelect = false
+		lv.CanStopSeeding = false
 		out = append(out, lv)
 	}
 	return out

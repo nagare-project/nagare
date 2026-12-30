@@ -1,0 +1,2751 @@
+diff --git a/crates/librqbit/src/chunk_tracker.rs b/crates/librqbit/src/chunk_tracker.rs
+index 6d09742..164ff21 100644
+--- a/crates/librqbit/src/chunk_tracker.rs
++++ b/crates/librqbit/src/chunk_tracker.rs
+@@ -12,7 +12,7 @@ use tracing::{debug, trace};
+ use crate::{
+     bitv::{BitV, BoxBitV},
+     file_info::FileInfo,
+-    type_aliases::{BF, BS, FileInfos, FilePriorities},
++    type_aliases::{BF, BS, FileInfos},
+ };
+ 
+ pub struct ChunkTracker {
+@@ -236,19 +236,9 @@ impl ChunkTracker {
+         hns
+     }
+ 
+-    pub(crate) fn iter_queued_pieces<'a>(
+-        &'a self,
+-        file_priorities: &'a FilePriorities,
+-        file_infos: &'a FileInfos,
+-    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+-        file_priorities
+-            .iter()
+-            .filter_map(|p| Some((*p, file_infos.get(*p)?)))
+-            .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
+-            .flat_map(|(_id, f)| f.iter_piece_priorities())
+-            .filter(|id| self.queue_pieces[*id])
+-            .filter_map(|id| id.try_into().ok())
+-            .filter_map(|id| self.lengths.validate_piece_index(id))
++    /// Pieces to download next: selected, not had, not in flight.
++    pub(crate) fn queued_pieces(&self) -> &BS {
++        &self.queue_pieces
+     }
+ 
+     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
+diff --git a/crates/librqbit/src/file_info.rs b/crates/librqbit/src/file_info.rs
+index fe13b8c..5562f76 100644
+--- a/crates/librqbit/src/file_info.rs
++++ b/crates/librqbit/src/file_info.rs
+@@ -11,42 +11,8 @@ pub struct FileInfo {
+     pub len: u64,
+ }
+ 
+-// Iterate file pieces in the following order: first, last, everything else from start to end.
+-fn iter_piece_priorities(range: std::ops::Range<usize>) -> impl Iterator<Item = usize> {
+-    // First and last of each file first, then the rest of pieces in that file.
+-    let r = range;
+-    use std::iter::once;
+-
+-    let first = once(r.start);
+-    let last = once(r.start + r.len().overflowing_sub(1).0); // it's ok if it repeats, doesn't matter
+-    let mid = r.clone().skip(1).take(r.len().overflowing_sub(2).0);
+-
+-    // The take(r.len()) is to not yield start/end pieces in case of 0 and 1 lengths.
+-    first.chain(last).chain(mid).take(r.len())
+-}
+-
+ impl FileInfo {
+     pub fn piece_range_usize(&self) -> std::ops::Range<usize> {
+         self.piece_range.start as usize..self.piece_range.end as usize
+     }
+-
+-    pub fn iter_piece_priorities(&self) -> impl Iterator<Item = usize> {
+-        iter_piece_priorities(self.piece_range_usize())
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::iter_piece_priorities;
+-
+-    #[test]
+-    fn test_iter_piece_priorities() {
+-        let it = |r: std::ops::Range<usize>| -> Vec<usize> { iter_piece_priorities(r).collect() };
+-        assert_eq!(it(0..0), Vec::<usize>::new());
+-
+-        assert_eq!(it(0..1), vec![0]);
+-        assert_eq!(it(0..2), vec![0, 1]);
+-        assert_eq!(it(0..3), vec![0, 2, 1]);
+-        assert_eq!(it(0..4), vec![0, 3, 1, 2]);
+-    }
+ }
+diff --git a/crates/librqbit/src/lib.rs b/crates/librqbit/src/lib.rs
+index ce24e87..23f5e69 100644
+--- a/crates/librqbit/src/lib.rs
++++ b/crates/librqbit/src/lib.rs
+@@ -64,6 +64,7 @@ mod listen;
+ mod merge_streams;
+ mod peer_connection;
+ mod peer_info_reader;
++mod piece_picker;
+ mod piece_tracker;
+ mod read_buf;
+ mod session;
+@@ -92,6 +93,7 @@ pub use dht;
+ pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
+ pub use listen::{ListenerMode, ListenerOptions};
+ pub use peer_connection::PeerConnectionOptions;
++pub use piece_picker::PiecePicking;
+ pub use session::{
+     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
+     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
+diff --git a/crates/librqbit/src/piece_picker.rs b/crates/librqbit/src/piece_picker.rs
+new file mode 100644
+index 0000000..91a06a7
+--- /dev/null
++++ b/crates/librqbit/src/piece_picker.rs
+@@ -0,0 +1,464 @@
++//! Which queued piece a peer is asked for next.
++//!
++//! Follows libtorrent's piece picker (the one qBittorrent uses):
++//!
++//! - **Rarest first** by default: among the queued pieces the peer has, take the one the fewest
++//!   connected peers have, ties broken at random. Rare pieces spread through the swarm before
++//!   their holders leave, and peers downloading together ask each other for different pieces.
++//! - The first few pieces are picked at random instead (libtorrent's `initial_picker_threshold`),
++//!   so a fresh peer quickly has whole pieces to trade.
++//! - **Sequential** (opt-in per torrent): pieces in file order, for playing while downloading.
++//! - **First and last pieces first** (opt-in per torrent): the first and last 1% of every selected
++//!   file go ahead of everything else, whatever the mode. Media players read a file's header and
++//!   index from there (qBittorrent's `applyFirstLastPiecePriority`).
++//!
++//! Streams (`TorrentStreams`) and steals from slow peers are decided by the caller before and
++//! after this; this module only orders the queue.
++
++use std::{
++    collections::HashSet,
++    ops::Range,
++    sync::atomic::{AtomicU32, Ordering},
++};
++
++use librqbit_core::lengths::Lengths;
++use rand::RngExt;
++use serde::{Deserialize, Serialize};
++
++use crate::type_aliases::{BF, BS, FileInfos};
++
++/// How a torrent orders the pieces it downloads.
++///
++/// The default (both off) is rarest first.
++///
++/// ```
++/// let picking = librqbit::PiecePicking {
++///     sequential: true,
++///     ..Default::default()
++/// };
++/// assert!(!picking.first_last_pieces_first);
++/// ```
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub struct PiecePicking {
++    /// Download pieces in file order (files sorted by name) instead of rarest first.
++    ///
++    /// Lets a file be played while it downloads, at the cost of the swarm: everyone asks for the
++    /// same pieces, and rare ones are not saved before their holders leave.
++    #[serde(default)]
++    pub sequential: bool,
++    /// Download the first and last 1% of every selected file (at least one piece each) before
++    /// anything else, so media players can open the file early.
++    #[serde(default)]
++    pub first_last_pieces_first: bool,
++}
++
++/// How many pieces are picked at random before rarest first takes over.
++const INITIAL_RANDOM_PIECES: u64 = 4;
++
++/// How many connected peers have each piece.
++///
++/// Peers that had the whole torrent when their bitfield arrived are counted once in `seeds`
++/// instead of once per piece. Updated from the peer table without the torrent lock, so a read
++/// may be a few messages behind; the picker only needs it to be roughly right.
++pub(crate) struct PieceAvailability {
++    counts: Box<[AtomicU32]>,
++    seeds: AtomicU32,
++}
++
++fn decrement(counter: &AtomicU32) {
++    let mut current = counter.load(Ordering::Relaxed);
++    while current > 0 {
++        match counter.compare_exchange_weak(
++            current,
++            current - 1,
++            Ordering::Relaxed,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => return,
++            Err(actual) => current = actual,
++        }
++    }
++    debug_assert!(false, "bug: piece availability went below zero");
++}
++
++impl PieceAvailability {
++    pub fn new(total_pieces: u32) -> Self {
++        Self {
++            counts: (0..total_pieces).map(|_| AtomicU32::new(0)).collect(),
++            seeds: AtomicU32::new(0),
++        }
++    }
++
++    pub fn add_seed(&self) {
++        self.seeds.fetch_add(1, Ordering::Relaxed);
++    }
++
++    pub fn remove_seed(&self) {
++        decrement(&self.seeds);
++    }
++
++    pub fn add_piece(&self, piece: usize) {
++        if let Some(c) = self.counts.get(piece) {
++            c.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    /// Count every piece set in `bits`. Bits past the last piece are ignored.
++    pub fn add_pieces(&self, bits: &BS) {
++        for piece in bits.iter_ones() {
++            self.add_piece(piece);
++        }
++    }
++
++    /// Undo [`Self::add_pieces`] for the same bits.
++    pub fn remove_pieces(&self, bits: &BS) {
++        for piece in bits.iter_ones() {
++            if let Some(c) = self.counts.get(piece) {
++                decrement(c);
++            }
++        }
++    }
++
++    pub fn get(&self, piece: usize) -> u32 {
++        let count = self
++            .counts
++            .get(piece)
++            .map(|c| c.load(Ordering::Relaxed))
++            .unwrap_or_default();
++        count.saturating_add(self.seeds.load(Ordering::Relaxed))
++    }
++}
++
++struct SelectedFile {
++    pieces: Range<usize>,
++    len: u64,
++}
++
++/// Picks the next piece for a peer, per the torrent's [`PiecePicking`] and selected files.
++pub(crate) struct PiecePicker {
++    options: PiecePicking,
++    lengths: Lengths,
++    // Selected, non-padding files sorted by name: the order sequential mode downloads them in.
++    files: Vec<SelectedFile>,
++    // The pieces "first and last pieces first" puts ahead of the rest. None when it's off.
++    edge_pieces: Option<BF>,
++    // Breaks availability ties. Differs per torrent start, so clients don't all agree on an order.
++    salt: u64,
++}
++
++// splitmix64 finalizer: a cheap, well-spread hash for random-looking tie breaks.
++fn mix(mut x: u64) -> u64 {
++    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++    x ^ (x >> 31)
++}
++
++impl PiecePicker {
++    /// `only_files` None means every file is selected.
++    pub fn new(
++        options: PiecePicking,
++        lengths: Lengths,
++        file_infos: &FileInfos,
++        only_files: Option<&HashSet<usize>>,
++    ) -> Self {
++        let mut picker = Self {
++            options,
++            lengths,
++            files: Vec::new(),
++            edge_pieces: None,
++            salt: rand::rng().random(),
++        };
++        picker.update_only_files(file_infos, only_files);
++        picker
++    }
++
++    pub fn set_options(&mut self, options: PiecePicking) {
++        self.options = options;
++        self.edge_pieces = self.compute_edge_pieces();
++    }
++
++    pub fn update_only_files(
++        &mut self,
++        file_infos: &FileInfos,
++        only_files: Option<&HashSet<usize>>,
++    ) {
++        let mut selected: Vec<(usize, &crate::file_info::FileInfo)> = file_infos
++            .iter()
++            .enumerate()
++            .filter(|(_, fi)| !fi.attrs.padding)
++            .filter(|(id, _)| only_files.is_none_or(|o| o.contains(id)))
++            .collect();
++        // By name, as many torrents list their files in no particular order.
++        selected.sort_by(|a, b| a.1.relative_filename.cmp(&b.1.relative_filename));
++        self.files = selected
++            .into_iter()
++            .map(|(_, fi)| SelectedFile {
++                pieces: fi.piece_range_usize(),
++                len: fi.len,
++            })
++            .collect();
++        self.edge_pieces = self.compute_edge_pieces();
++    }
++
++    fn compute_edge_pieces(&self) -> Option<BF> {
++        if !self.options.first_last_pieces_first {
++            return None;
++        }
++        let mut edge =
++            BF::from_boxed_slice(vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice());
++        // qBittorrent: ceil(file size * 1% / piece length) at each end. The 1% covers an AVI
++        // index at the end of the file in the worst case.
++        let per_end = u64::from(self.lengths.default_piece_length()).saturating_mul(100);
++        for f in &self.files {
++            let n = usize::try_from(f.len.div_ceil(per_end))
++                .unwrap_or(usize::MAX)
++                .min(f.pieces.len());
++            let head = f.pieces.start..f.pieces.start + n;
++            let tail = f.pieces.end - n..f.pieces.end;
++            for r in [head, tail] {
++                if let Some(bits) = edge.get_mut(r) {
++                    bits.fill(true);
++                }
++            }
++        }
++        Some(edge)
++    }
++
++    /// The next piece to ask this peer for, out of `queue` (queued: selected, not had, not in
++    /// flight). `have_bytes` is how much of the torrent is verified.
++    pub fn pick(
++        &self,
++        queue: &BS,
++        have_bytes: u64,
++        availability: &PieceAvailability,
++        peer_has_piece: impl Fn(usize) -> bool,
++    ) -> Option<usize> {
++        let wanted = |p: usize| queue.get(p).is_some_and(|b| *b) && peer_has_piece(p);
++
++        // libtorrent's top priority disregards availability, and these are few: lowest index wins.
++        if let Some(edge) = &self.edge_pieces
++            && let Some(p) = edge.iter_ones().find(|p| wanted(*p))
++        {
++            return Some(p);
++        }
++
++        if self.options.sequential {
++            return self.files.iter().find_map(|f| {
++                let start = f.pieces.start;
++                queue
++                    .get(f.pieces.clone())?
++                    .iter_ones()
++                    .map(|i| start + i)
++                    .find(|p| peer_has_piece(*p))
++            });
++        }
++
++        let random =
++            have_bytes < INITIAL_RANDOM_PIECES * u64::from(self.lengths.default_piece_length());
++        queue
++            .iter_ones()
++            .filter(|p| peer_has_piece(*p))
++            .min_by_key(|p| {
++                let rarity = if random { 0 } else { availability.get(*p) };
++                (rarity, mix(self.salt ^ *p as u64))
++            })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::collections::HashSet;
++
++    use librqbit_core::lengths::Lengths;
++
++    use super::{PieceAvailability, PiecePicker, PiecePicking};
++    use crate::{
++        file_info::FileInfo,
++        type_aliases::{BF, FileInfos},
++    };
++
++    const PIECE: u32 = 16384;
++
++    fn file(name: &str, first_piece: u32, pieces: u32) -> FileInfo {
++        FileInfo {
++            relative_filename: name.into(),
++            offset_in_torrent: u64::from(first_piece) * u64::from(PIECE),
++            piece_range: first_piece..first_piece + pieces,
++            attrs: Default::default(),
++            len: u64::from(pieces) * u64::from(PIECE),
++        }
++    }
++
++    fn lengths(pieces: u32) -> Lengths {
++        Lengths::new(u64::from(pieces) * u64::from(PIECE), PIECE).unwrap()
++    }
++
++    fn all_queued(pieces: u32) -> BF {
++        let mut bf = BF::from_boxed_slice(
++            vec![0u8; lengths(pieces).piece_bitfield_bytes()].into_boxed_slice(),
++        );
++        bf[..pieces as usize].fill(true);
++        bf
++    }
++
++    // Past the initial random phase.
++    fn settled(pieces: u32) -> u64 {
++        u64::from(pieces) * u64::from(PIECE)
++    }
++
++    #[test]
++    fn rarest_piece_the_peer_has_wins() {
++        let files: FileInfos = vec![file("a", 0, 8)];
++        let picker = PiecePicker::new(PiecePicking::default(), lengths(8), &files, None);
++        let avail = PieceAvailability::new(8);
++        for p in 0..8 {
++            for _ in 0..(10 - p) {
++                avail.add_piece(p);
++            }
++        }
++        let queue = all_queued(8);
++        // Piece 7 is the rarest overall.
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |_| true), Some(7));
++        // The peer doesn't have 7 or 6: 5 is the rarest it has.
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |p| p < 6), Some(5));
++        // Not queued (in flight / had) pieces are skipped.
++        let mut queue = queue;
++        queue.set(7, false);
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |_| true), Some(6));
++    }
++
++    #[test]
++    fn seeds_count_toward_every_piece() {
++        let avail = PieceAvailability::new(4);
++        avail.add_seed();
++        avail.add_seed();
++        avail.add_piece(1);
++        assert_eq!(avail.get(0), 2);
++        assert_eq!(avail.get(1), 3);
++        avail.remove_seed();
++        assert_eq!(avail.get(1), 2);
++    }
++
++    #[test]
++    fn ties_are_broken_differently_per_picker() {
++        let files: FileInfos = vec![file("a", 0, 64)];
++        let avail = PieceAvailability::new(64);
++        let queue = all_queued(64);
++        let firsts: HashSet<usize> = (0..32)
++            .filter_map(|_| {
++                PiecePicker::new(PiecePicking::default(), lengths(64), &files, None).pick(
++                    &queue,
++                    settled(64),
++                    &avail,
++                    |_| true,
++                )
++            })
++            .collect();
++        assert!(firsts.len() > 1, "every picker started on the same piece");
++    }
++
++    #[test]
++    fn first_pieces_ignore_availability() {
++        let files: FileInfos = vec![file("a", 0, 64)];
++        let avail = PieceAvailability::new(64);
++        // Piece 10 is the only rare one; once settled, rarest first takes it.
++        for p in 0..64 {
++            if p != 10 {
++                avail.add_piece(p);
++            }
++        }
++        let queue = all_queued(64);
++        let picked: HashSet<usize> = (0..32)
++            .filter_map(|_| {
++                PiecePicker::new(PiecePicking::default(), lengths(64), &files, None).pick(
++                    &queue,
++                    0,
++                    &avail,
++                    |_| true,
++                )
++            })
++            .collect();
++        assert!(picked.len() > 1, "initial picks followed availability");
++        let picker = PiecePicker::new(PiecePicking::default(), lengths(64), &files, None);
++        assert_eq!(picker.pick(&queue, settled(64), &avail, |_| true), Some(10));
++    }
++
++    #[test]
++    fn sequential_walks_files_by_name() {
++        // Torrent order b, a; by name a (pieces 4..8) comes first.
++        let files: FileInfos = vec![file("b", 0, 4), file("a", 4, 4)];
++        let picking = PiecePicking {
++            sequential: true,
++            ..Default::default()
++        };
++        let picker = PiecePicker::new(picking, lengths(8), &files, None);
++        let avail = PieceAvailability::new(8);
++        let mut queue = all_queued(8);
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |_| true), Some(4));
++        queue.set(4, false);
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |_| true), Some(5));
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |p| p < 4), Some(0));
++        queue[4..8].fill(false);
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |_| true), Some(0));
++    }
++
++    #[test]
++    fn deselected_files_are_not_walked() {
++        let files: FileInfos = vec![file("a", 0, 4), file("b", 4, 4)];
++        let picking = PiecePicking {
++            sequential: true,
++            first_last_pieces_first: true,
++        };
++        let only: HashSet<usize> = [1].into();
++        let picker = PiecePicker::new(picking, lengths(8), &files, Some(&only));
++        let avail = PieceAvailability::new(8);
++        // Even if the queue still holds a piece of "a" (shared boundary pieces do), it's not
++        // an edge piece and not walked.
++        let queue = all_queued(8);
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |_| true), Some(4));
++        assert_eq!(picker.pick(&queue, settled(8), &avail, |p| p < 4), None);
++    }
++
++    #[test]
++    fn first_and_last_pieces_go_first() {
++        // 250 pieces: 1% of the file is 2.5 pieces, so 3 at each end.
++        let files: FileInfos = vec![file("a", 0, 250)];
++        let picking = PiecePicking {
++            first_last_pieces_first: true,
++            ..Default::default()
++        };
++        let picker = PiecePicker::new(picking, lengths(250), &files, None);
++        let avail = PieceAvailability::new(250);
++        // The middle is rarer, yet the ends go first.
++        for p in [0, 1, 2, 247, 248, 249] {
++            avail.add_piece(p);
++        }
++        let mut queue = all_queued(250);
++        let mut order = Vec::new();
++        while let Some(p) = picker.pick(&queue, settled(250), &avail, |_| true) {
++            if order.len() == 6 {
++                break;
++            }
++            order.push(p);
++            queue.set(p, false);
++        }
++        assert_eq!(order, vec![0, 1, 2, 247, 248, 249]);
++        // Then back to rarest first, i.e. not piece 3 just because it's next.
++        let next = picker.pick(&queue, settled(250), &avail, |_| true).unwrap();
++        assert!((3..247).contains(&next));
++    }
++
++    #[test]
++    fn small_files_get_at_least_one_edge_piece() {
++        let files: FileInfos = vec![file("a", 0, 1), file("b", 1, 10)];
++        let mut picker = PiecePicker::new(PiecePicking::default(), lengths(11), &files, None);
++        picker.set_options(PiecePicking {
++            first_last_pieces_first: true,
++            ..Default::default()
++        });
++        let edge = picker.compute_edge_pieces().unwrap();
++        assert_eq!(edge.iter_ones().collect::<Vec<_>>(), vec![0, 1, 10]);
++        picker.set_options(PiecePicking::default());
++        assert!(picker.compute_edge_pieces().is_none());
++    }
++}
+diff --git a/crates/librqbit/src/piece_tracker.rs b/crates/librqbit/src/piece_tracker.rs
+index 71fffdd..fceb728 100644
+--- a/crates/librqbit/src/piece_tracker.rs
++++ b/crates/librqbit/src/piece_tracker.rs
+@@ -24,7 +24,8 @@ use peer_binary_protocol::Piece;
+ use crate::{
+     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
+     file_info::FileInfo,
+-    type_aliases::{FileInfos, FilePriorities, PeerHandle},
++    piece_picker::{PieceAvailability, PiecePicker},
++    type_aliases::{FileInfos, PeerHandle},
+ };
+ 
+ const CRITICAL_STALL_NO_PROGRESS: Duration = Duration::from_secs(4);
+@@ -156,10 +157,10 @@ where
+     pub any_live_peer_has_critical: bool,
+     /// Priority pieces to check first (e.g., for streaming).
+     pub priority_pieces: I,
+-    /// File download priority ordering.
+-    pub file_priorities: &'a FilePriorities,
+-    /// File metadata for iterating pieces.
+-    pub file_infos: &'a FileInfos,
++    /// Orders the queued pieces (rarest first, sequential, first and last pieces first).
++    pub picker: &'a PiecePicker,
++    /// How many connected peers have each piece.
++    pub availability: &'a PieceAvailability,
+     /// Returns true if the peer has the given piece.
+     pub peer_has_piece: P,
+     /// Returns true if the piece can be stolen (e.g., not locked for writing).
+@@ -309,17 +310,25 @@ impl PieceTracker {
+             }
+         }
+ 
+-        // Then check naturally ordered queued pieces
+-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
+-        let queued: Vec<_> = self
+-            .chunks
+-            .iter_queued_pieces(req.file_priorities, req.file_infos)
+-            .collect();
+-
+-        for piece in queued {
+-            if (req.peer_has_piece)(piece) {
+-                return self.reserve_piece(piece, req.peer, false);
+-            }
++        // Then the queue (it holds no in-flight pieces), in the picker's order.
++        let lengths = *self.chunks.get_lengths();
++        let picked = req
++            .picker
++            .pick(
++                self.chunks.queued_pieces(),
++                self.chunks.get_hns().have_bytes,
++                req.availability,
++                |p| {
++                    u32::try_from(p)
++                        .ok()
++                        .and_then(|p| lengths.validate_piece_index(p))
++                        .is_some_and(|p| (req.peer_has_piece)(p))
++                },
++            )
++            .and_then(|p| u32::try_from(p).ok())
++            .and_then(|p| lengths.validate_piece_index(p));
++        if let Some(piece) = picked {
++            return self.reserve_piece(piece, req.peer, false);
+         }
+ 
+         // 3. Try steal with 3x threshold (moderately slow peer)
+@@ -1228,8 +1237,27 @@ mod tests {
+         }]
+     }
+ 
+-    fn make_default_file_priorities(file_infos: &FileInfos) -> FilePriorities {
+-        (0..file_infos.len()).collect()
++    /// A picker that hands out pieces in index order, so tests can predict them.
++    fn make_sequential_picker(file_infos: &FileInfos) -> (PiecePicker, PieceAvailability) {
++        let total: u32 = file_infos
++            .iter()
++            .map(|f| f.piece_range.end)
++            .max()
++            .unwrap_or(0);
++        let piece_len = file_infos
++            .first()
++            .filter(|f| f.piece_range.end > f.piece_range.start)
++            .map(|f| (f.len / u64::from(f.piece_range.end - f.piece_range.start)) as u32)
++            .unwrap_or(16384);
++        let lengths = Lengths::new(u64::from(total) * u64::from(piece_len), piece_len).unwrap();
++        let picking = crate::PiecePicking {
++            sequential: true,
++            first_last_pieces_first: false,
++        };
++        (
++            PiecePicker::new(picking, lengths, file_infos, None),
++            PieceAvailability::new(total),
++        )
+     }
+ 
+     #[test]
+@@ -1245,7 +1273,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         let result = tracker.acquire_piece(AcquireRequest {
+             peer: peer(1),
+@@ -1255,8 +1283,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true, // Peer has all pieces
+             can_steal: |_| true,
+         });
+@@ -1279,10 +1307,10 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         // Peer only has piece 2 and later
+-        // Note: iter_queued_pieces iterates in order: first, last, middle
++        // Note: sequential picker iterates in index order: 0, 1, 2, 3
+         // So for 0..5: 0, 4, 1, 2, 3
+         // With filter >= 2, we get 4 first (skips 0, takes 4)
+         let result = tracker.acquire_piece(AcquireRequest {
+@@ -1293,8 +1321,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p.get() >= 2,
+             can_steal: |_| true,
+         });
+@@ -1314,7 +1342,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         // Reserve a piece first
+         let result = tracker.acquire_piece(AcquireRequest {
+@@ -1325,8 +1353,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1351,7 +1379,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         // Reserve piece 0
+         let result = tracker.acquire_piece(AcquireRequest {
+@@ -1362,8 +1390,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1394,8 +1422,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece, // Only has the failed piece
+             can_steal: |_| true,
+         });
+@@ -1415,7 +1443,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+@@ -1430,8 +1458,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1446,8 +1474,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1464,8 +1492,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1496,7 +1524,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         // Reserve pieces 0 and 1
+         tracker.acquire_piece(AcquireRequest {
+@@ -1507,8 +1535,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1520,8 +1548,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1541,8 +1569,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1560,7 +1588,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         // Priority pieces: piece 3, then piece 2
+         let piece3 = tracker
+@@ -1583,8 +1611,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: priority.into_iter(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1602,7 +1630,7 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         // Peer has no pieces
+         let result = tracker.acquire_piece(AcquireRequest {
+@@ -1613,8 +1641,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| false, // Peer has nothing
+             can_steal: |_| true,
+         });
+@@ -1651,12 +1679,12 @@ mod tests {
+         let mut tracker = PieceTracker::new(chunks);
+ 
+         let file_infos = make_test_file_infos(5);
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+ 
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+ 
+-        // Peer A reserves pieces 0 and 4 (first two in iteration order)
++        // Peer A reserves pieces 0 and 1 (first two in iteration order)
+         let piece_0 = match tracker.acquire_piece(AcquireRequest {
+             peer: peer_a,
+             peer_avg_time: None,
+@@ -1665,8 +1693,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1677,7 +1705,7 @@ mod tests {
+             _ => panic!("Expected Reserved"),
+         };
+ 
+-        let piece_4 = match tracker.acquire_piece(AcquireRequest {
++        let piece_1 = match tracker.acquire_piece(AcquireRequest {
+             peer: peer_a,
+             peer_avg_time: None,
+             peer_bps: None,
+@@ -1685,13 +1713,13 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+             AcquireResult::Reserved { piece: p, .. } => {
+-                assert_eq!(p.get(), 4);
++                assert_eq!(p.get(), 1);
+                 p
+             }
+             _ => panic!("Expected Reserved"),
+@@ -1702,7 +1730,7 @@ mod tests {
+ 
+         // Peer B tries to acquire with:
+         // - Very short avg_time (1ms) so 3x threshold = 3ms < 5ms elapsed
+-        // - peer_has_piece returns true ONLY for piece 4, NOT piece 0
++        // - peer_has_piece returns true ONLY for piece 1, NOT piece 0
+         let result = tracker.acquire_piece(AcquireRequest {
+             peer: peer_b,
+             peer_avg_time: Some(Duration::from_millis(1)),
+@@ -1711,18 +1739,18 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
+-            peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
++            picker: &picker,
++            availability: &availability,
++            peer_has_piece: |p| p.get() == 1, // Peer B only has piece 1
+             can_steal: |_| true,
+         });
+ 
+-        // Should steal piece 4 (which peer B has), NOT piece 0 (which peer B doesn't have)
++        // Should steal piece 1 (which peer B has), NOT piece 0 (which peer B doesn't have)
+         match result {
+             AcquireResult::Stolen {
+                 piece, from_peer, ..
+             } => {
+-                assert_eq!(piece, piece_4, "Should steal piece 4 (the one peer B has)");
++                assert_eq!(piece, piece_1, "Should steal piece 1 (the one peer B has)");
+                 assert_eq!(from_peer, peer_a);
+                 // Verify piece 0 is still owned by peer A (wasn't stolen)
+                 assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
+@@ -1734,7 +1762,7 @@ mod tests {
+     fn make_multi_chunk_tracker(
+         num_pieces: u32,
+         piece_length: u32,
+-    ) -> (PieceTracker, FileInfos, FilePriorities) {
++    ) -> (PieceTracker, PiecePicker, PieceAvailability) {
+         let total_length = piece_length as u64 * num_pieces as u64;
+         let lengths = Lengths::new(total_length, piece_length).unwrap();
+         let bf_len = lengths.piece_bitfield_bytes();
+@@ -1750,16 +1778,16 @@ mod tests {
+             piece_range: 0..num_pieces,
+             attrs: Default::default(),
+         }];
+-        let file_priorities = make_default_file_priorities(&file_infos);
++        let (picker, availability) = make_sequential_picker(&file_infos);
+         let tracker = PieceTracker::new(
+             ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap(),
+         );
+-        (tracker, file_infos, file_priorities)
++        (tracker, picker, availability)
+     }
+ 
+     #[test]
+     fn test_critical_steal_on_no_progress_stall() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 32768);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 32768);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+ 
+@@ -1771,8 +1799,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1797,8 +1825,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -1820,8 +1848,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1838,8 +1866,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1861,7 +1889,7 @@ mod tests {
+ 
+     #[test]
+     fn test_mark_chunk_downloaded_refreshes_last_progress_and_blocks_critical_steal() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 32768);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 32768);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+ 
+@@ -1873,8 +1901,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1912,8 +1940,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1929,7 +1957,7 @@ mod tests {
+ 
+     #[test]
+     fn test_critical_steal_on_slow_multiplier_with_fresh_progress() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 32768);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 32768);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+ 
+@@ -1941,8 +1969,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -1976,8 +2004,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -1999,8 +2027,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2016,8 +2044,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2029,7 +2057,7 @@ mod tests {
+ 
+     #[test]
+     fn test_critical_steal_cooldown_and_precedence_over_10x() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(5, 16384);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(5, 16384);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+         let peer_c = peer(3);
+@@ -2043,8 +2071,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2059,8 +2087,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2092,8 +2120,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2120,8 +2148,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |p| p != piece_0,
+         });
+@@ -2145,8 +2173,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2158,7 +2186,7 @@ mod tests {
+ 
+     #[test]
+     fn test_critical_steal_slow_trickle_rescued_by_fast_peer() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 16);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 16);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+ 
+@@ -2170,8 +2198,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2203,8 +2231,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2225,8 +2253,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2247,7 +2275,7 @@ mod tests {
+ 
+     #[test]
+     fn test_critical_steal_slow_trickle_guards() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 32);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 32);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+ 
+@@ -2259,8 +2287,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2295,8 +2323,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2311,8 +2339,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2327,8 +2355,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2357,8 +2385,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2369,7 +2397,7 @@ mod tests {
+     #[test]
+     fn test_critical_steal_low_per_peer_swarm() {
+         // 1 MiB piece (64 chunks of 16 KiB) simulates 05:1056 swarm.
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(2, 16384 * 64);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(2, 16384 * 64);
+         let peer_a = peer(1);
+         let peer_low = peer(2);
+         let peer_rescuer = peer(3);
+@@ -2382,8 +2410,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2416,8 +2444,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2432,8 +2460,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2449,7 +2477,7 @@ mod tests {
+ 
+     #[test]
+     fn test_critical_steal_prevents_ping_pong_and_escalates_cooldown() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(2, 16384 * 16);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(2, 16384 * 16);
+         let peer_a = peer(1);
+         let peer_b = peer(2);
+         let peer_c = peer(3);
+@@ -2463,8 +2491,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2487,8 +2515,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2514,8 +2542,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2530,8 +2558,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2557,8 +2585,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2579,8 +2607,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |p| p == piece_0,
+             can_steal: |_| true,
+         });
+@@ -2594,7 +2622,7 @@ mod tests {
+     #[test]
+     fn test_coop_multi_peer_batch_allocation_and_max_coop_peers_cap() {
+         // 10 pieces of 1 MiB (64 chunks each).
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(10, 16384 * 64);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(10, 16384 * 64);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let piece_1 = p(1);
+@@ -2611,8 +2639,8 @@ mod tests {
+                 critical_prefix: &[piece_1, piece_2],
+                 any_live_peer_has_critical: true,
+                 priority_pieces: std::iter::empty(),
+-                file_priorities: &file_priorities,
+-                file_infos: &file_infos,
++                picker: &picker,
++                availability: &availability,
+                 peer_has_piece: |_| true,
+                 can_steal: |_| true,
+             });
+@@ -2646,8 +2674,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2663,8 +2691,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2682,8 +2710,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2700,8 +2728,8 @@ mod tests {
+             critical_prefix: &[piece_1, piece_2],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2710,7 +2738,7 @@ mod tests {
+ 
+     #[test]
+     fn test_coop_lease_timeout_eviction_cooldown_and_early_lift() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(6, 16384 * 16);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(6, 16384 * 16);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let piece_1 = p(1);
+@@ -2726,8 +2754,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2755,8 +2783,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2777,8 +2805,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2800,8 +2828,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2814,7 +2842,7 @@ mod tests {
+ 
+     #[test]
+     fn test_coop_per_peer_lease_cap_dynamic_by_bps_and_across_pieces() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 16);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 16);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let piece_1 = p(1);
+@@ -2830,8 +2858,8 @@ mod tests {
+                 critical_prefix: &[],
+                 any_live_peer_has_critical: true,
+                 priority_pieces: std::iter::empty(),
+-                file_priorities: &file_priorities,
+-                file_infos: &file_infos,
++                picker: &picker,
++                availability: &availability,
+                 peer_has_piece: |_| true,
+                 can_steal: |_| true,
+             }) {
+@@ -2861,7 +2889,7 @@ mod tests {
+ 
+     #[test]
+     fn test_coop_high_rtt_steady_peer_not_cooled_down_and_block_redispatch() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 4);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 4);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let peer_steady = peer(1);
+@@ -2875,8 +2903,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2911,8 +2939,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -2957,8 +2985,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -2970,7 +2998,7 @@ mod tests {
+ 
+     #[test]
+     fn test_dead_piece_backoff_falls_back_when_no_live_peer_has_critical() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(8, 16384 * 4);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(8, 16384 * 4);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let piece_1 = p(1);
+@@ -2985,8 +3013,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_5,
+             can_steal: |_| true,
+         });
+@@ -3002,8 +3030,8 @@ mod tests {
+             critical_prefix: &[piece_1],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_5,
+             can_steal: |_| true,
+         });
+@@ -3015,7 +3043,7 @@ mod tests {
+ 
+     #[test]
+     fn test_choke_and_disconnect_preserve_chunk_status_and_reclaim_on_zero_owners() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 12);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 12);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let peer_a = peer(1);
+@@ -3031,8 +3059,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3065,8 +3093,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3096,8 +3124,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3109,7 +3137,7 @@ mod tests {
+ 
+     #[test]
+     fn test_coop_mode_strict_mutual_exclusion_with_native_steal() {
+-        let (mut tracker, file_infos, file_priorities) =
++        let (mut tracker, picker, availability) =
+             make_multi_chunk_tracker(4, 16384 * COOP_CHUNK_BATCH as u32);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+@@ -3125,8 +3153,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3148,8 +3176,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_0,
+             can_steal: |_| true,
+         });
+@@ -3164,8 +3192,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_0,
+             can_steal: |_| true,
+         });
+@@ -3175,7 +3203,7 @@ mod tests {
+ 
+     #[test]
+     fn test_attempt_epoch_monotonic_and_multi_contributor_hash_fail_isolated_retry() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 8);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 8);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let peer_good = peer(1);
+@@ -3190,8 +3218,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3208,8 +3236,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3259,8 +3287,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3275,8 +3303,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3313,8 +3341,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3326,7 +3354,7 @@ mod tests {
+ 
+     #[test]
+     fn test_contributors_preserved_across_disconnect_prevents_false_ban() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(2, 16384 * 4);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(2, 16384 * 4);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let peer_poison = peer(1);
+@@ -3341,8 +3369,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3362,8 +3390,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3386,7 +3414,7 @@ mod tests {
+ 
+     #[test]
+     fn test_native_download_unchanged_when_critical_pieces_empty() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(6, 16384 * 16);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(6, 16384 * 16);
+         let res_a = tracker.acquire_piece(AcquireRequest {
+             peer: peer(1),
+             peer_avg_time: None,
+@@ -3395,8 +3423,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3418,8 +3446,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3434,7 +3462,7 @@ mod tests {
+ 
+     #[test]
+     fn test_coop_evicted_original_peer_rejected_and_prev_owner_cleaned_from_coop_peers() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 6);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 6);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let peer_a = peer(1);
+@@ -3449,8 +3477,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         }) {
+@@ -3483,8 +3511,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3498,8 +3526,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3537,8 +3565,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| false,
+             can_steal: |_| true,
+         });
+@@ -3547,7 +3575,7 @@ mod tests {
+ 
+     #[test]
+     fn test_cleanup_stale_coop_pieces_respects_can_steal_before_eviction() {
+-        let (mut tracker, file_infos, file_priorities) =
++        let (mut tracker, picker, availability) =
+             make_multi_chunk_tracker(4, 16384 * COOP_CHUNK_BATCH as u32);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+@@ -3562,8 +3590,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3586,8 +3614,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_0,
+             can_steal: |x| x != piece_0,
+         });
+@@ -3604,8 +3632,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_0,
+             can_steal: |_| true,
+         });
+@@ -3617,7 +3645,7 @@ mod tests {
+ 
+     #[test]
+     fn test_non_coop_inflight_piece_becoming_critical_stays_single_peer() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 6);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 6);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+         let peer_a = peer(1);
+@@ -3632,8 +3660,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3650,8 +3678,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_0,
+             can_steal: |_| true,
+         });
+@@ -3663,7 +3691,7 @@ mod tests {
+ 
+     #[test]
+     fn test_stalled_non_coop_critical_piece_rescued_by_unproven_peer_via_coop() {
+-        let (mut tracker, file_infos, file_priorities) =
++        let (mut tracker, picker, availability) =
+             make_multi_chunk_tracker(4, 16384 * COOP_CHUNK_BATCH as u32);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_3 = p(3);
+@@ -3679,8 +3707,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_3,
+             can_steal: |_| true,
+         });
+@@ -3697,8 +3725,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_3,
+             can_steal: |_| true,
+         });
+@@ -3724,8 +3752,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: true,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |x| x == piece_3,
+             can_steal: |_| true,
+         });
+@@ -3742,7 +3770,7 @@ mod tests {
+ 
+     #[test]
+     fn test_isolated_retry_cleared_on_reserve_and_no_50ms_spin_after_grace_expires() {
+-        let (mut tracker, file_infos, file_priorities) = make_multi_chunk_tracker(4, 16384 * 4);
++        let (mut tracker, picker, availability) = make_multi_chunk_tracker(4, 16384 * 4);
+         let p = |idx| tracker.chunks().get_lengths().validate_piece_index(idx).unwrap();
+         let piece_0 = p(0);
+ 
+@@ -3767,8 +3795,8 @@ mod tests {
+             critical_prefix: &[],
+             any_live_peer_has_critical: false,
+             priority_pieces: std::iter::empty(),
+-            file_priorities: &file_priorities,
+-            file_infos: &file_infos,
++            picker: &picker,
++            availability: &availability,
+             peer_has_piece: |_| true,
+             can_steal: |_| true,
+         });
+@@ -3776,4 +3804,166 @@ mod tests {
+         assert!(!tracker.isolated_retry_pieces.contains_key(&piece_0));
+         assert_eq!(tracker.next_critical_wake_delay(), None);
+     }
++
++    #[test]
++    fn test_coop_completed_piece_cleared_from_picker() {
++        let piece_len = 16384u32;
++        let total_pieces = 6u32;
++        let total_bytes = u64::from(total_pieces) * u64::from(piece_len);
++        let lengths = Lengths::new(total_bytes, piece_len).unwrap();
++        let file_infos = vec![crate::file_info::FileInfo {
++            relative_filename: "video.mkv".into(),
++            offset_in_torrent: 0,
++            piece_range: 0..total_pieces,
++            attrs: Default::default(),
++            len: total_bytes,
++        }];
++        let have = BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
++        let selected = BF::from_boxed_slice(vec![0xffu8; lengths.piece_bitfield_bytes()].into_boxed_slice());
++        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
++        let mut tracker = PieceTracker::new(chunks);
++        let picker = PiecePicker::new(crate::PiecePicking::default(), lengths, &file_infos, None);
++        let availability = PieceAvailability::new(total_pieces);
++        availability.add_piece(0);
++        for p in 1..total_pieces as usize {
++            for _ in 0..5 {
++                availability.add_piece(p);
++            }
++        }
++        let p0 = lengths.validate_piece_index(0).unwrap();
++        let peer_a = peer(1);
++        let peer_b = peer(2);
++
++        let res = tracker.acquire_piece(AcquireRequest {
++            peer: peer_a,
++            peer_avg_time: None,
++            peer_bps: Some(1_000_000),
++            critical_pieces: &[p0],
++            critical_prefix: &[p0],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            picker: &picker,
++            availability: &availability,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        let (chunks_leased, epoch) = match res {
++            AcquireResult::CoopChunks { piece, chunks, epoch } => {
++                assert_eq!(piece, p0);
++                (chunks, epoch)
++            }
++            other => panic!("expected CoopChunks, got {other:?}"),
++        };
++        let block = vec![0u8; piece_len as usize];
++        let _ = epoch;
++        let last_idx = chunks_leased.len() - 1;
++        for (i, c) in chunks_leased.iter().enumerate() {
++            let msg = Piece::from_data(p0.get(), c.offset, &block[..c.size as usize]);
++            let res = tracker.mark_chunk_downloaded(&msg);
++            if i == last_idx {
++                assert!(matches!(res, Some(ChunkMarkingResult::Completed)));
++            } else {
++                assert!(matches!(res, Some(ChunkMarkingResult::NotCompleted)));
++            }
++        }
++        let _ = tracker.take_inflight(p0).unwrap();
++        tracker.mark_piece_hash_ok(p0);
++
++        assert!(!tracker.chunks().queued_pieces()[0]);
++        let next = tracker.acquire_piece(AcquireRequest {
++            peer: peer_b,
++            peer_avg_time: None,
++            peer_bps: Some(1_000_000),
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            picker: &picker,
++            availability: &availability,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        match next {
++            AcquireResult::Reserved { piece, .. } => assert_ne!(piece, p0),
++            other => panic!("expected Reserved != p0, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn test_critical_and_priority_preempt_rarest_first_picker() {
++        let piece_len = 16384u32;
++        let total_pieces = 8u32;
++        let total_bytes = u64::from(total_pieces) * u64::from(piece_len);
++        let lengths = Lengths::new(total_bytes, piece_len).unwrap();
++        let file_infos = vec![crate::file_info::FileInfo {
++            relative_filename: "video.mkv".into(),
++            offset_in_torrent: 0,
++            piece_range: 0..total_pieces,
++            attrs: Default::default(),
++            len: total_bytes,
++        }];
++        let mut have = BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
++        for i in 0..4 {
++            have.set(i, true);
++        }
++        let selected = BF::from_boxed_slice(vec![0xffu8; lengths.piece_bitfield_bytes()].into_boxed_slice());
++        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
++        let mut tracker = PieceTracker::new(chunks);
++        let picker = PiecePicker::new(crate::PiecePicking::default(), lengths, &file_infos, None);
++        let availability = PieceAvailability::new(total_pieces);
++        availability.add_piece(7);
++        for p in 4..7 {
++            for _ in 0..10 {
++                availability.add_piece(p);
++            }
++        }
++        let p4 = lengths.validate_piece_index(4).unwrap();
++        let p5 = lengths.validate_piece_index(5).unwrap();
++        let p7 = lengths.validate_piece_index(7).unwrap();
++
++        let res1 = tracker.acquire_piece(AcquireRequest {
++            peer: peer(1),
++            peer_avg_time: None,
++            peer_bps: Some(1_000_000),
++            critical_pieces: &[p4],
++            critical_prefix: &[p4],
++            any_live_peer_has_critical: true,
++            priority_pieces: std::iter::empty(),
++            picker: &picker,
++            availability: &availability,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res1, AcquireResult::CoopChunks { piece, .. } if piece == p4));
++
++        let res2 = tracker.acquire_piece(AcquireRequest {
++            peer: peer(2),
++            peer_avg_time: None,
++            peer_bps: Some(1_000_000),
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::once(p5),
++            picker: &picker,
++            availability: &availability,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res2, AcquireResult::Reserved { piece, .. } if piece == p5));
++
++        let res3 = tracker.acquire_piece(AcquireRequest {
++            peer: peer(3),
++            peer_avg_time: None,
++            peer_bps: Some(1_000_000),
++            critical_pieces: &[],
++            critical_prefix: &[],
++            any_live_peer_has_critical: false,
++            priority_pieces: std::iter::empty(),
++            picker: &picker,
++            availability: &availability,
++            peer_has_piece: |_| true,
++            can_steal: |_| true,
++        });
++        assert!(matches!(res3, AcquireResult::Reserved { piece, .. } if piece == p7));
++    }
+ }
+diff --git a/crates/librqbit/src/session.rs b/crates/librqbit/src/session.rs
+index d3858d3..0bc5c0b 100644
+--- a/crates/librqbit/src/session.rs
++++ b/crates/librqbit/src/session.rs
+@@ -12,7 +12,7 @@ use std::{
+ };
+ 
+ use crate::{
+-    ApiError, CreateTorrentOptions, FileInfos, ManagedTorrent, ManagedTorrentShared,
++    ApiError, CreateTorrentOptions, FileInfos, ManagedTorrent, ManagedTorrentShared, PiecePicking,
+     api::TorrentIdOrHash,
+     api_error::WithStatus,
+     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
+@@ -155,6 +155,7 @@ pub struct Session {
+     _disable_upload: bool,
+     pub ipv4_only: bool,
+     pub peer_limit: Option<usize>,
++    pub piece_picking: PiecePicking,
+     pub(crate) global_peer_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+     client_name_and_version: String,
+ }
+@@ -304,6 +305,11 @@ pub struct AddTorrentOptions {
+ 
+     // Custom trackers
+     pub trackers: Option<Vec<String>>,
++
++    /// Optional per-torrent piece picking override. When `None`, inherits
++    /// [`SessionOptions::piece_picking`]. Can be changed later with [`Session::set_piece_picking`].
++    #[serde(default)]
++    pub piece_picking: Option<PiecePicking>,
+ }
+ 
+ pub struct ListOnlyResponse {
+@@ -483,6 +489,9 @@ pub struct SessionOptions {
+     /// Optional session-wide cap on live peer connections across all torrents.
+     pub global_peer_limit: Option<usize>,
+ 
++    /// Default piece picking strategy for torrents added to this session (default: rarest first).
++    pub piece_picking: PiecePicking,
++
+     #[cfg(feature = "disable-upload")]
+     pub disable_upload: bool,
+ 
+@@ -530,6 +539,7 @@ impl Default for SessionOptions {
+             trackers: HashSet::new(),
+             peer_limit: None,
+             global_peer_limit: None,
++            piece_picking: PiecePicking::default(),
+             #[cfg(feature = "disable-upload")]
+             disable_upload: false,
+             disable_local_service_discovery: false,
+@@ -843,6 +853,7 @@ impl Session {
+                 trackers: opts.trackers,
+                 disable_trackers: opts.disable_trackers,
+                 peer_limit: opts.peer_limit,
++                piece_picking: opts.piece_picking,
+                 global_peer_semaphore: opts
+                     .global_peer_limit
+                     .map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.max(1)))),
+@@ -1462,6 +1473,7 @@ impl Session {
+                     paused: opts.paused,
+                     state: ManagedTorrentState::Initializing(initializing),
+                     only_files,
++                    piece_picking: opts.piece_picking.unwrap_or(self.piece_picking),
+                 }),
+                 state_change_notify: Notify::new(),
+                 shared: minfo,
+@@ -1812,6 +1824,17 @@ impl Session {
+         Ok(())
+     }
+ 
++    /// Change how a torrent orders the pieces it downloads, in any state.
++    pub async fn set_piece_picking(
++        self: &Arc<Self>,
++        handle: &ManagedTorrentHandle,
++        piece_picking: PiecePicking,
++    ) -> anyhow::Result<()> {
++        handle.set_piece_picking(piece_picking);
++        self.try_update_persistence_metadata(handle).await?;
++        Ok(())
++    }
++
+     pub fn listen_addr(&self) -> Option<SocketAddr> {
+         self.listen_addr
+     }
+diff --git a/crates/librqbit/src/session_persistence/json.rs b/crates/librqbit/src/session_persistence/json.rs
+index 10ca357..c19820f 100644
+--- a/crates/librqbit/src/session_persistence/json.rs
++++ b/crates/librqbit/src/session_persistence/json.rs
+@@ -135,6 +135,7 @@ impl JsonSessionPersistenceStore {
+             torrent_bytes: Default::default(),
+             only_files: torrent.only_files().clone(),
+             is_paused: torrent.is_paused(),
++            piece_picking: Some(torrent.piece_picking()),
+             output_folder: torrent.shared().options.output_folder.clone(),
+         };
+ 
+diff --git a/crates/librqbit/src/session_persistence/mod.rs b/crates/librqbit/src/session_persistence/mod.rs
+index fa63192..9d2a5d1 100644
+--- a/crates/librqbit/src/session_persistence/mod.rs
++++ b/crates/librqbit/src/session_persistence/mod.rs
+@@ -13,7 +13,7 @@ use librqbit_core::magnet::Magnet;
+ use serde::{Deserialize, Deserializer, Serialize, Serializer};
+ 
+ use crate::{
+-    AddTorrent, AddTorrentOptions, bitv_factory::BitVFactory, session::TorrentId,
++    AddTorrent, AddTorrentOptions, PiecePicking, bitv_factory::BitVFactory, session::TorrentId,
+     torrent_state::ManagedTorrentHandle,
+ };
+ 
+@@ -30,6 +30,8 @@ pub struct SerializedTorrent {
+     output_folder: PathBuf,
+     only_files: Option<Vec<usize>>,
+     pub(crate) is_paused: bool,
++    #[serde(default)]
++    piece_picking: Option<PiecePicking>,
+ }
+ 
+ impl SerializedTorrent {
+@@ -58,6 +60,7 @@ impl SerializedTorrent {
+                     .to_owned(),
+             ),
+             only_files: self.only_files,
++            piece_picking: self.piece_picking,
+             overwrite: true,
+             ..Default::default()
+         };
+diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
+index 7882ae8..de67472 100644
+--- a/crates/librqbit/src/torrent_state/live/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/mod.rs
+@@ -91,12 +91,13 @@ use crate::{
+     peer_connection::{
+         PeerConnection, PeerConnectionHandler, PeerConnectionOptions, WriterRequest,
+     },
++    piece_picker::{PieceAvailability, PiecePicker, PiecePicking},
+     piece_tracker::{AcquireRequest, AcquireResult, PieceTracker},
+     session::CheckedIncomingConnection,
+     session_stats::SessionStats,
+     stream_connect::ConnectionKind,
+     torrent_state::{peer::Peer, utils::atomic_inc},
+-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
++    type_aliases::{BF, FileStorage, PeerHandle},
+ };
+ 
+ use self::{
+@@ -127,8 +128,8 @@ pub(crate) struct TorrentStateLocked {
+     // If this is None, the torrent was paused, and this live state is useless, and needs to be dropped.
+     pub(crate) pieces: Option<PieceTracker>,
+ 
+-    // The sorted file list in which order to download them.
+-    file_priorities: FilePriorities,
++    // Orders the queue: rarest first, sequential, first and last pieces first.
++    picker: PiecePicker,
+ 
+     // If this is None, then it was already used
+     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
+@@ -236,6 +237,8 @@ impl TorrentStateLive {
+ 
+     pub(crate) fn new(
+         paused: TorrentStatePaused,
++        piece_picking: PiecePicking,
++        only_files: Option<&HashSet<usize>>,
+         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
+         cancellation_token: CancellationToken,
+     ) -> anyhow::Result<Arc<Self>> {
+@@ -252,19 +255,12 @@ impl TorrentStateLive {
+         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
+         let lengths = *paused.chunk_tracker.get_lengths();
+ 
+-        // TODO: make it configurable
+-        let file_priorities = {
+-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
+-            // sort by filename, cause many torrents have random sort order.
+-            pri.sort_unstable_by_key(|id| {
+-                paused
+-                    .metadata
+-                    .file_infos
+-                    .get(*id)
+-                    .map(|fi| fi.relative_filename.as_path())
+-            });
+-            pri
+-        };
++        let picker = PiecePicker::new(
++            piece_picking,
++            lengths,
++            &paused.metadata.file_infos,
++            only_files,
++        );
+ 
+         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
+ 
+@@ -281,11 +277,12 @@ impl TorrentStateLive {
+                 session_stats: session_stats.peers.clone(),
+                 stats: Default::default(),
+                 states: Default::default(),
++                availability: PieceAvailability::new(lengths.total_pieces()),
+                 live_outgoing_peers: Default::default(),
+             },
+             _locked: RwLock::new(TorrentStateLocked {
+                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
+-                file_priorities,
++                picker,
+                 fatal_errors_tx: Some(fatal_errors_tx),
+                 unflushed_bitv_bytes: 0,
+             }),
+@@ -894,10 +891,15 @@ impl TorrentStateLive {
+     }
+ 
+     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
+-        let hns = self
+-            .lock_write("update_only_files")
+-            .get_pieces_mut()?
+-            .update_only_files(&self.metadata.file_infos, only_files)?;
++        let hns = {
++            let mut g = self.lock_write("update_only_files");
++            let hns = g
++                .get_pieces_mut()?
++                .update_only_files(&self.metadata.file_infos, only_files)?;
++            g.picker
++                .update_only_files(&self.metadata.file_infos, Some(only_files));
++            hns
++        };
+         // With the state lock released. A dying peer holds its shard of the peer table
+         // while it asks whether the torrent is finished (on_peer_died), so touching the
+         // table under the state lock is the reverse order, and the two deadlock.
+@@ -907,6 +909,13 @@ impl TorrentStateLive {
+         Ok(())
+     }
+ 
++    /// Change how the next pieces are picked. Pieces already in flight are not affected.
++    pub(crate) fn set_piece_picking(&self, piece_picking: PiecePicking) {
++        self.lock_write("set_piece_picking")
++            .picker
++            .set_options(piece_picking);
++    }
++
+     // If we have all selected pieces but not necessarily all pieces.
+     pub(crate) fn is_finished(&self) -> bool {
+         self.get_hns().map(|h| h.finished()).unwrap_or_default()
+@@ -1613,11 +1622,7 @@ impl PeerHandler {
+ 
+                     let bf = &live.bitfield;
+                     // Extract references to disjoint fields
+-                    let TorrentStateLocked {
+-                        pieces,
+-                        file_priorities,
+-                        ..
+-                    } = &mut **g;
++                    let TorrentStateLocked { pieces, picker, .. } = &mut **g;
+                     let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
+                     let plan = self
+                         .state
+@@ -1648,8 +1653,8 @@ impl PeerHandler {
+                         critical_prefix: &plan.critical_prefix,
+                         any_live_peer_has_critical: any_live_has_critical,
+                         priority_pieces: plan.priority_pieces.into_iter(),
+-                        file_priorities,
+-                        file_infos: &self.state.metadata.file_infos,
++                        picker,
++                        availability: &self.state.peers.availability,
+                         peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+                         can_steal: |p| {
+                             self.state.per_piece_locks[p.get_usize()]
+@@ -1775,8 +1780,8 @@ impl PeerHandler {
+                 if live.bitfield.is_empty() {
+                     live.bitfield = make_piece_bitfield(&self.state.lengths);
+                 }
+-                match live.bitfield.get_mut(have as usize) {
+-                    Some(mut v) => *v = true,
++                let newly_had = match live.bitfield.get_mut(have as usize) {
++                    Some(mut v) => !v.replace(true),
+                     None => {
+                         warn!(
+                             id = self.state.shared.id,
+@@ -1788,6 +1793,9 @@ impl PeerHandler {
+                         return;
+                     }
+                 };
++                if newly_had {
++                    self.state.peers.on_new_peer_piece(live, have as usize);
++                }
+                 trace!("updated bitfield with have={}", have);
+                 self.state
+                     .peers
+diff --git a/crates/librqbit/src/torrent_state/live/peer/mod.rs b/crates/librqbit/src/torrent_state/live/peer/mod.rs
+index 93f3d01..d43daee 100644
+--- a/crates/librqbit/src/torrent_state/live/peer/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/peer/mod.rs
+@@ -146,6 +146,9 @@ impl Peer {
+         for counter in [&counters.session_stats, &counters.stats] {
+             counter.dec(&self.state);
+         }
++        if let PeerState::Live(l) = &self.state {
++            counters.forget_availability(l);
++        }
+         if let (Some(addr), PeerState::Live(..)) = (self.outgoing_address, &self.state) {
+             counters.live_outgoing_peers.write().remove(&addr);
+         }
+@@ -155,6 +158,10 @@ impl Peer {
+         for counter in [&counters.session_stats, &counters.stats] {
+             counter.incdec(&self.state, &new);
+         }
++        // A live peer only enters with an empty bitfield, so only leaving changes availability.
++        if let PeerState::Live(l) = &self.state {
++            counters.forget_availability(l);
++        }
+         if let Some(addr) = self.outgoing_address {
+             if matches!(&self.state, PeerState::Live(..)) {
+                 counters.live_outgoing_peers.write().remove(&addr);
+@@ -266,6 +273,10 @@ pub(crate) struct LivePeerState {
+     // with the bitfield by PeerStates::update_seeder_flag.
+     pub seeder: bool,
+ 
++    // How the bitfield above is counted in the torrent's piece availability: as one seed
++    // (it was full when it arrived) or piece by piece. Uncounting must match.
++    pub counted_as_seed: bool,
++
+     // When the peer sends us data this is used to track if we asked for it.
+     inflight_requests: HashSet<InflightRequest>,
+ 
+@@ -295,6 +306,7 @@ impl LivePeerState {
+             peer_interested: initial_interested,
+             bitfield: BF::default(),
+             seeder: false,
++            counted_as_seed: false,
+             inflight_requests: Default::default(),
+             late_cancelled_request_tolerance: 0,
+             request_slots_changed: Default::default(),
+diff --git a/crates/librqbit/src/torrent_state/live/peers/mod.rs b/crates/librqbit/src/torrent_state/live/peers/mod.rs
+index 3cd3477..d3bd8b6 100644
+--- a/crates/librqbit/src/torrent_state/live/peers/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/peers/mod.rs
+@@ -6,6 +6,7 @@ use parking_lot::RwLock;
+ 
+ use crate::{
+     Error,
++    piece_picker::PieceAvailability,
+     torrent_state::utils::{TimedExistence, atomic_inc},
+     type_aliases::{BF, PeerHandle},
+ };
+@@ -23,6 +24,9 @@ pub(crate) struct PeerStates {
+     pub live_outgoing_peers: RwLock<HashSet<PeerHandle>>,
+     pub stats: AggregatePeerStatsAtomic,
+     pub states: DashMap<PeerHandle, Peer>,
++    // How many live peers have each piece, kept in sync with their bitfields: counted when a
++    // bitfield arrives or grows, forgotten when the peer leaves the live state.
++    pub availability: PieceAvailability,
+ }
+ 
+ impl Drop for PeerStates {
+@@ -88,6 +92,9 @@ impl PeerStates {
+         let s = p.get_state();
+         self.stats.dec(s);
+         self.session_stats.dec(s);
++        if let PeerState::Live(l) = s {
++            self.forget_availability(l);
++        }
+ 
+         Some(p)
+     }
+@@ -118,11 +125,39 @@ impl PeerStates {
+         total_pieces: usize,
+     ) -> Option<()> {
+         self.with_live_mut(handle, "update_bitfield", |live| {
++            self.forget_availability(live);
+             live.bitfield = bitfield;
++            self.count_availability(live, total_pieces);
+             self.update_seeder_flag(live, total_pieces);
+         })
+     }
+ 
++    fn count_availability(&self, live: &mut LivePeerState, total_pieces: usize) {
++        live.counted_as_seed = live.has_full_torrent(total_pieces);
++        if live.counted_as_seed {
++            self.availability.add_seed();
++        } else {
++            self.availability.add_pieces(&live.bitfield);
++        }
++    }
++
++    /// Undo what this live peer's bitfield added to the availability.
++    pub(crate) fn forget_availability(&self, live: &LivePeerState) {
++        if live.counted_as_seed {
++            self.availability.remove_seed();
++        } else {
++            self.availability.remove_pieces(&live.bitfield);
++        }
++    }
++
++    /// The peer announced `piece`, which its bitfield didn't have.
++    pub fn on_new_peer_piece(&self, live: &LivePeerState, piece: usize) {
++        // A seed already counts for every piece.
++        if !live.counted_as_seed {
++            self.availability.add_piece(piece);
++        }
++    }
++
+     // Recompute the cached "this peer has the full torrent" flag after its bitfield
+     // changed, keeping the aggregate seeder counters in sync. Must be called on every
+     // bitfield change of a live peer.
+@@ -203,6 +238,7 @@ mod tests {
+             live_outgoing_peers: Default::default(),
+             stats: Default::default(),
+             states: Default::default(),
++            availability: PieceAvailability::new(u32::try_from(TOTAL_PIECES).unwrap()),
+         }
+     }
+ 
+@@ -264,7 +300,9 @@ mod tests {
+         for piece in 0..TOTAL_PIECES {
+             peers
+                 .with_live_mut(addr, "test", |live| {
++                    // As on_have does.
+                     *live.bitfield.get_mut(piece).unwrap() = true;
++                    peers.on_new_peer_piece(live, piece);
+                     peers.update_seeder_flag(live, TOTAL_PIECES);
+                 })
+                 .unwrap();
+@@ -308,4 +346,67 @@ mod tests {
+         peers.drop_peer(a).unwrap();
+         assert_eq!(live_seeders(&peers), (1, 1));
+     }
++
++    fn availability(peers: &PeerStates) -> Vec<u32> {
++        (0..TOTAL_PIECES)
++            .map(|p| peers.availability.get(p))
++            .collect()
++    }
++
++    fn bitfield(bits: u8) -> BF {
++        BF::from_boxed_slice(vec![bits].into_boxed_slice())
++    }
++
++    #[test]
++    fn availability_tracks_bitfield_haves_and_peer_departure() {
++        let peers = make_peer_states();
++        let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
++        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.1:1235");
++
++        // bitfield bit 0 is piece 0 (MSB first).
++        peers
++            .update_bitfield(a, bitfield(0b1100_0000), TOTAL_PIECES)
++            .unwrap();
++        peers
++            .with_live_mut(a, "test", |live| {
++                *live.bitfield.get_mut(4).unwrap() = true;
++                peers.on_new_peer_piece(live, 4);
++            })
++            .unwrap();
++        peers
++            .update_bitfield(b, bitfield(0b0000_0001), TOTAL_PIECES)
++            .unwrap();
++        assert_eq!(availability(&peers), vec![1, 1, 0, 0, 1, 0, 0, 1]);
++
++        peers.mark_peer_not_needed(a).unwrap();
++        assert_eq!(availability(&peers), vec![0, 0, 0, 0, 0, 0, 0, 1]);
++        peers.drop_peer(b).unwrap();
++        assert_eq!(availability(&peers), vec![0; TOTAL_PIECES]);
++    }
++
++    #[test]
++    fn seed_availability_is_counted_once_and_undone_as_a_seed() {
++        let peers = make_peer_states();
++        let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
++        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.1:1235");
++        peers
++            .update_bitfield(a, full_bitfield(), TOTAL_PIECES)
++            .unwrap();
++        peers
++            .update_bitfield(b, bitfield(0b0111_1111), TOTAL_PIECES)
++            .unwrap();
++        assert_eq!(availability(&peers), vec![1, 2, 2, 2, 2, 2, 2, 2]);
++
++        peers
++            .with_live_mut(b, "test", |live| {
++                *live.bitfield.get_mut(0).unwrap() = true;
++                peers.on_new_peer_piece(live, 0);
++            })
++            .unwrap();
++        assert_eq!(availability(&peers), vec![2; TOTAL_PIECES]);
++        peers.drop_peer(b).unwrap();
++        assert_eq!(availability(&peers), vec![1; TOTAL_PIECES]);
++        peers.drop_peer(a).unwrap();
++        assert_eq!(availability(&peers), vec![0; TOTAL_PIECES]);
++    }
+ }
+diff --git a/crates/librqbit/src/torrent_state/mod.rs b/crates/librqbit/src/torrent_state/mod.rs
+index e7935a4..233c382 100644
+--- a/crates/librqbit/src/torrent_state/mod.rs
++++ b/crates/librqbit/src/torrent_state/mod.rs
+@@ -41,6 +41,7 @@ use crate::Session;
+ use crate::chunk_tracker::ChunkTracker;
+ use crate::file_info::FileInfo;
+ use crate::limits::LimitsConfig;
++use crate::piece_picker::PiecePicking;
+ use crate::session::TorrentId;
+ use crate::spawn_utils::BlockingSpawner;
+ use crate::storage::BoxStorageFactory;
+@@ -105,6 +106,8 @@ pub(crate) struct ManagedTorrentLocked {
+     pub(crate) paused: bool,
+     pub(crate) state: ManagedTorrentState,
+     pub(crate) only_files: Option<Vec<usize>>,
++    // Kept here, not in the live state, so it survives pause / resume.
++    pub(crate) piece_picking: PiecePicking,
+ }
+ 
+ #[derive(Default)]
+@@ -255,6 +258,21 @@ impl ManagedTorrent {
+         self.locked.read().only_files.clone()
+     }
+ 
++    /// How the torrent orders the pieces it downloads.
++    pub fn piece_picking(&self) -> PiecePicking {
++        self.locked.read().piece_picking
++    }
++
++    /// Change how the torrent orders the pieces it downloads, in any state. Applies to the
++    /// pieces requested from then on.
++    pub fn set_piece_picking(&self, piece_picking: PiecePicking) {
++        let mut g = self.locked.write();
++        g.piece_picking = piece_picking;
++        if let ManagedTorrentState::Live(live) = &g.state {
++            live.set_piece_picking(piece_picking);
++        }
++    }
++
+     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
+         f(&self.locked.read().state)
+     }
+@@ -457,7 +475,15 @@ impl ManagedTorrent {
+                     let mut paused = g.state.take().assert_paused();
+                     let cached_peers = std::mem::take(&mut paused.cached_peers);
+                     let (tx, rx) = tokio::sync::oneshot::channel();
+-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
++                    let only_files: Option<HashSet<usize>> =
++                        g.only_files.as_ref().map(|f| f.iter().copied().collect());
++                    let live = TorrentStateLive::new(
++                        paused,
++                        g.piece_picking,
++                        only_files.as_ref(),
++                        tx,
++                        token.clone(),
++                    )?;
+                     for addr in cached_peers {
+                         let _ = live.add_peer_if_not_seen(addr);
+                     }
+diff --git a/crates/librqbit/src/type_aliases.rs b/crates/librqbit/src/type_aliases.rs
+index 2c6b8a2..d5d3f22 100644
+--- a/crates/librqbit/src/type_aliases.rs
++++ b/crates/librqbit/src/type_aliases.rs
+@@ -14,7 +14,6 @@ pub type PeerHandle = SocketAddr;
+ pub type PeerStream = BoxStream<'static, SocketAddr>;
+ pub type FileInfos = Vec<FileInfo>;
+ pub(crate) type FileStorage = Box<dyn TorrentStorage>;
+-pub(crate) type FilePriorities = Vec<usize>;
+ 
+ pub(crate) type BoxAsyncReadVectored = Box<dyn AsyncReadVectored + Unpin + Send + 'static>;
+ pub(crate) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send + 'static>;

@@ -28,6 +28,12 @@ type DownloadsControlAPI interface {
 	UpdateSelection(ctx context.Context, id string, expectedRev int, onlyFiles []int) (torrentstream.DownloadView, error)
 }
 
+// DownloadsSeedingAPI is an optional extension for stopping completed seeding jobs.
+type DownloadsSeedingAPI interface {
+	StopSeedingJob(ctx context.Context, id string) (torrentstream.DownloadView, error)
+	StopAllSeeding(ctx context.Context) error
+}
+
 // DownloadDir 是实际生效的下载目录：设置里填了就用它，否则用默认目录。
 func DownloadDir(c store.TorrentConfig, fallback string) string {
 	if dir := strings.TrimSpace(c.DownloadDir); dir != "" {
@@ -211,6 +217,28 @@ func (h *Handler) downloadsSelection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view, err := ctrl.UpdateSelection(r.Context(), id, *req.SelectionRev, req.OnlyFiles)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	httpserver.WriteJSON(w, http.StatusOK, map[string]any{"download": view})
+}
+
+func (h *Handler) downloadsStopSeeding(w http.ResponseWriter, r *http.Request) {
+	if h.downloadsUnavailable(w) {
+		return
+	}
+	seeding, ok := h.deps.Downloads.(DownloadsSeedingAPI)
+	if !ok {
+		httpserver.WriteError(w, http.StatusConflict, "当前下载引擎不支持此操作")
+		return
+	}
+	id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+	if !isValidInfoHashHex(id) {
+		httpserver.WriteError(w, http.StatusBadRequest, "下载任务 ID 格式无效")
+		return
+	}
+	view, err := seeding.StopSeedingJob(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return

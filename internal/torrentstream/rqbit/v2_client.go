@@ -512,6 +512,41 @@ func (c *V2Client) ForgetDownload(ctx context.Context, baseURL string, id int, m
 	return c.doJSON(req, nil)
 }
 
+func isValidV2InfoHashHex(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ForgetDownloadByHash calls POST /download/torrents/{infohash}/forget to remove
+// persisted download entries that may not be loaded in memory. HTTP 404 is treated
+// as already absent (nil); 409, 5xx, and network errors are returned.
+func (c *V2Client) ForgetDownloadByHash(ctx context.Context, baseURL, infohash string, meta V2MutationMeta) error {
+	h := strings.ToLower(strings.TrimSpace(infohash))
+	if !isValidV2InfoHashHex(h) {
+		return fmt.Errorf("invalid infohash for forget")
+	}
+	req, err := c.newRequest(ctx, http.MethodPost, baseURL, "/download/torrents/"+h+"/forget", nil, nil, &meta)
+	if err != nil {
+		return err
+	}
+	if err := c.doJSON(req, nil); err != nil {
+		var statusErr *V2APIStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // OpenStream opens a GET or HEAD playback stream against /stream/torrents/{id}/stream/{fileID}.
 func (c *V2Client) OpenStream(ctx context.Context, method, baseURL string, id, fileID int, rangeHeader, role string) (*http.Response, error) {
 	if method != http.MethodGet && method != http.MethodHead {

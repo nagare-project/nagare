@@ -102,7 +102,7 @@ const torrentDiagnostics = exact<TorrentDiagnostics>()(obj({
   ipv6Available: bool, proxyDetected: bool, proxyBypassHint: str,
 }))
 const torrentSettings = exact<TorrentSettings>()(obj({
-  enabled: bool, seeding: bool, trackers: arr(str), useDefaultTrackers: bool, defaultTrackers: arr(str),
+  enabled: bool, seeding: bool, seedAfterDownload: bool, trackers: arr(str), useDefaultTrackers: bool, defaultTrackers: arr(str),
   autoUpdateTrackers: bool, peerFilterRuleUrl: str,
   portForwarding: bool, listenPort: int, cacheDir: str, cacheBytes: int, downloadDir: str, downloadDirIsDefault: bool,
   restartRequired: bool, engine: lit('rqbit', 'anacrolix', ''), engineFallbackReason: str, diagnostics: torrentDiagnostics,
@@ -240,6 +240,10 @@ const downloadTask = exact<DownloadTask>()(obj(
     canSelect: bool,
     selectionRev: int,
     exported: bool,
+    seeding: bool,
+    upRate: int,
+    uploadedBytes: int,
+    canStopSeeding: bool,
   },
 ))
 export const downloadsData = exact<DownloadsData>()(obj({ downloads: arr(downloadTask), dir: str }))

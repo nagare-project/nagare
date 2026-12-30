@@ -255,6 +255,7 @@ async fn h_admin_reconcile(
         .iter()
         .map(|p| p.infohash.trim().to_ascii_lowercase())
         .collect();
+    let permitted_for_runtime = permitted_hashes.clone();
     let rt = Arc::clone(&state.runtime);
     let inspect = tokio::task::spawn_blocking(move || {
         rt.ensure_download_state_locked()?;
@@ -283,6 +284,7 @@ async fn h_admin_reconcile(
         let mut rec = state.runtime.recovery.lock();
         let res = rec.apply_reconcile(req);
         if res.is_ok() {
+            state.runtime.set_permitted_hashes(permitted_for_runtime);
             state.runtime.set_quarantined_count(quarantined);
         }
         res
@@ -383,6 +385,14 @@ async fn h_stream_add(State(state): State<AppState>, req: Request) -> Response {
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let req = if !is_list_only_query(&req) {
+        match append_internal_query_params(req, &[("overwrite", "true")]) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    } else {
+        req
+    };
     let api = match state.runtime.ensure_stream_api().await {
         Ok(a) => a,
         Err(_) => {
@@ -436,7 +446,13 @@ async fn h_download_add(State(state): State<AppState>, req: Request) -> Response
                 );
             }
         }
-        match append_internal_download_params(req, &format!("{jid}/payload")) {
+        match append_internal_query_params(
+            req,
+            &[
+                ("sub_folder", &format!("{jid}/payload")),
+                ("overwrite", "true"),
+            ],
+        ) {
             Ok(r) => r,
             Err(resp) => return resp,
         }
@@ -496,14 +512,22 @@ fn is_list_only_query(req: &Request) -> bool {
 }
 
 #[allow(clippy::result_large_err)]
-fn append_internal_download_params(
+fn append_internal_query_params(
     mut req: Request,
-    sub_folder: &str,
+    params: &[(&str, &str)],
 ) -> Result<Request, Response> {
+    if params.is_empty() {
+        return Ok(req);
+    }
     let path = req.uri().path().to_string();
+    let extra = params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
     let new_pq = match req.uri().query() {
-        Some(q) if !q.is_empty() => format!("{path}?{q}&sub_folder={sub_folder}&overwrite=true"),
-        _ => format!("{path}?sub_folder={sub_folder}&overwrite=true"),
+        Some(q) if !q.is_empty() => format!("{path}?{q}&{extra}"),
+        _ => format!("{path}?{extra}"),
     };
     let uri = http::Uri::builder()
         .path_and_query(new_pq)
@@ -677,18 +701,117 @@ async fn dispatch_mutation(
         RestrictedApiScope::Stream => state.runtime.stream_api_if_ready().await,
         RestrictedApiScope::Download => state.runtime.download_api_if_ready().await,
     };
+    let is_download_forget = api_scope == RestrictedApiScope::Download && operation == "forget";
+    let loaded_details = api.as_ref().and_then(|a| {
+        let tid = librqbit::api::TorrentIdOrHash::parse(id_str).ok()?;
+        a.api_torrent_details(tid).ok()
+    });
+
+    // Unloaded download forget (including when the download session has not yet opened):
+    // clean matching persisted entries directly by canonical 40-hex infohash so dirty-boot
+    // clean_marker recovery and quarantined_count stay consistent.
+    if is_download_forget && loaded_details.is_none() {
+        if !crate::recovery::is_valid_infohash(id_str) {
+            return if api.is_none() {
+                json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found")
+            } else if librqbit::api::TorrentIdOrHash::parse(id_str).is_err() {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "ERR_BAD_REQUEST",
+                    "invalid torrent id",
+                )
+            } else {
+                json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found")
+            };
+        }
+        let canonical_hash = id_str.to_ascii_lowercase();
+        if let Some(expected) = expected_hash.as_deref()
+            && canonical_hash != expected
+        {
+            return json_error(
+                StatusCode::CONFLICT,
+                "ERR_CONFLICT",
+                "target torrent infohash does not match expected hash",
+            );
+        }
+        let begin_res = state.runtime.recovery.lock().begin_mutation(
+            scope,
+            &canonical_hash,
+            generation,
+            op_id.as_deref(),
+            operation,
+        );
+        match begin_res {
+            Ok(true) => {
+                return (StatusCode::OK, Json(serde_json::json!({}))).into_response();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let msg = match err {
+                    crate::recovery::RecoveryError::OpInFlight => "operation already in flight",
+                    _ => "stale generation",
+                };
+                return json_error(StatusCode::CONFLICT, err.code(), msg);
+            }
+        }
+        let forget_res = state
+            .runtime
+            .forget_persisted_download_by_hash(&canonical_hash)
+            .await;
+        return match forget_res {
+            Ok(n) if n > 0 => {
+                state.runtime.recovery.lock().finish_mutation(
+                    scope,
+                    &canonical_hash,
+                    generation,
+                    op_id.as_deref(),
+                    operation,
+                    true,
+                );
+                (StatusCode::OK, Json(serde_json::json!({}))).into_response()
+            }
+            Ok(_) => {
+                state.runtime.recovery.lock().finish_mutation(
+                    scope,
+                    &canonical_hash,
+                    generation,
+                    op_id.as_deref(),
+                    operation,
+                    false,
+                );
+                json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found")
+            }
+            Err(err) => {
+                tracing::warn!(info_hash = %canonical_hash, "failed to forget persisted download: {err:#}");
+                state.runtime.recovery.lock().finish_mutation(
+                    scope,
+                    &canonical_hash,
+                    generation,
+                    op_id.as_deref(),
+                    operation,
+                    false,
+                );
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ERR_PERSISTENCE",
+                    "failed to delete persisted download entry",
+                )
+            }
+        };
+    }
+
     let Some(api) = api else {
         return json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found");
     };
 
-    let Ok(torrent_id) = librqbit::api::TorrentIdOrHash::parse(id_str) else {
+    if librqbit::api::TorrentIdOrHash::parse(id_str).is_err() {
         return json_error(
             StatusCode::BAD_REQUEST,
             "ERR_BAD_REQUEST",
             "invalid torrent id",
         );
-    };
-    let Ok(details) = api.api_torrent_details(torrent_id) else {
+    }
+    let Some(details) = loaded_details else {
         return json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found");
     };
     let canonical_hash = details.info_hash.to_ascii_lowercase();
@@ -743,6 +866,29 @@ async fn dispatch_mutation(
     let canonical_path = format!("/torrents/{canonical_hash}/{operation}");
     let resp = forward_to_librqbit(api, api_scope, &canonical_path, checked_req, true).await;
     let succeeded = resp.status().is_success();
+    if succeeded && is_download_forget {
+        // Also remove any duplicate orphaned persisted records for the same infohash.
+        if let Err(err) = state
+            .runtime
+            .forget_persisted_download_by_hash(&canonical_hash)
+            .await
+        {
+            tracing::warn!(info_hash = %canonical_hash, "failed to clean duplicate persisted download entries: {err:#}");
+            state.runtime.recovery.lock().finish_mutation(
+                scope,
+                &canonical_hash,
+                generation,
+                op_id.as_deref(),
+                operation,
+                false,
+            );
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_PERSISTENCE",
+                "failed to delete persisted download entry",
+            );
+        }
+    }
     state.runtime.recovery.lock().finish_mutation(
         scope,
         &canonical_hash,
@@ -1888,6 +2034,389 @@ mod tests {
         assert_eq!(r_readd.status(), StatusCode::OK);
 
         task2.abort();
+        let _ = task2.await;
         rt2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_add_overwrites_residual_file_and_handles_readd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, base, task) = spawn_server(tmp.path()).await;
+        let client = reqwest::Client::new();
+        let tok = rt.token.clone();
+
+        // Pre-populate a residual file in stream_dir matching the torrent's target filename.
+        let residual_name = "residual_stream.bin";
+        let residual_path = rt.paths.stream_dir.join(residual_name);
+        std::fs::create_dir_all(&rt.paths.stream_dir).unwrap();
+        std::fs::write(&residual_path, b"stale partial data").unwrap();
+
+        let torrent_bytes = make_torrent_bytes(residual_name, 0x33);
+        let r_add = client
+            .post(format!("{base}/stream/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        let add_status = r_add.status();
+        let add_text = r_add.text().await.unwrap();
+        assert_eq!(
+            add_status,
+            StatusCode::OK,
+            "stream add must overwrite residual file, body={add_text:?}"
+        );
+        let added: serde_json::Value = serde_json::from_str(&add_text).unwrap();
+        let info_hash = added["details"]["info_hash"].as_str().unwrap().to_string();
+
+        // Re-adding the same infohash while active in memory must return 200 cleanly.
+        let r_readd_active = client
+            .post(format!("{base}/stream/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        let active_status = r_readd_active.status();
+        let active_text = r_readd_active.text().await.unwrap();
+        assert_eq!(
+            active_status,
+            StatusCode::OK,
+            "re-adding active stream torrent must return 200, body={active_text:?}"
+        );
+        let readded_active: serde_json::Value = serde_json::from_str(&active_text).unwrap();
+        assert_eq!(readded_active["details"]["info_hash"], info_hash);
+
+        // Pause the managed torrent, then re-add again and verify 200 cleanly.
+        let r_pause = client
+            .post(format!("{base}/stream/torrents/{info_hash}/pause"))
+            .header(HEADER_TOKEN, &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pause.status(), StatusCode::OK);
+
+        let r_readd_paused = client
+            .post(format!("{base}/stream/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        let paused_status = r_readd_paused.status();
+        let paused_text = r_readd_paused.text().await.unwrap();
+        assert_eq!(
+            paused_status,
+            StatusCode::OK,
+            "re-adding paused stream torrent must return 200, body={paused_text:?}"
+        );
+        let readded_paused: serde_json::Value = serde_json::from_str(&paused_text).unwrap();
+        assert_eq!(readded_paused["details"]["info_hash"], info_hash);
+
+        task.abort();
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn add_query_param_guards_and_list_only_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, base, task) = spawn_server(tmp.path()).await;
+        let client = reqwest::Client::new();
+        let tok = rt.token.clone();
+
+        // Unlock download scope.
+        let r_rec = client
+            .post(format!("{base}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok)
+            .json(&serde_json::json!({ "instance": rt.instance, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec.status(), StatusCode::OK);
+
+        let torrent_bytes = make_torrent_bytes("query_guard.bin", 0x44);
+
+        // External overwrite=true and sub_folder=foo must be rejected on BOTH scopes.
+        for path in ["/stream/torrents", "/download/torrents"] {
+            for qs in ["overwrite=true", "sub_folder=foo"] {
+                let mut req = client
+                    .post(format!("{base}{path}?{qs}"))
+                    .header(HEADER_TOKEN, &tok)
+                    .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+                    .body(torrent_bytes.clone());
+                if path == "/download/torrents" {
+                    req = req.header(HEADER_JOB_ID, "job-guard-test");
+                }
+                let r = req.send().await.unwrap();
+                assert_eq!(
+                    r.status(),
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 for {path}?{qs}"
+                );
+            }
+        }
+
+        // Verify internal query helper appends params cleanly without touching empty param lists.
+        let req_dl = Request::builder()
+            .uri("/download/torrents?is_url=false")
+            .body(Body::empty())
+            .unwrap();
+        let req_dl = append_internal_query_params(
+            req_dl,
+            &[("sub_folder", "job-1/payload"), ("overwrite", "true")],
+        )
+        .unwrap();
+        assert_eq!(
+            req_dl.uri().query(),
+            Some("is_url=false&sub_folder=job-1/payload&overwrite=true")
+        );
+
+        let req_stream = Request::builder()
+            .uri("/stream/torrents")
+            .body(Body::empty())
+            .unwrap();
+        let req_stream =
+            append_internal_query_params(req_stream, &[("overwrite", "true")]).unwrap();
+        assert_eq!(req_stream.uri().query(), Some("overwrite=true"));
+
+        let req_noop = Request::builder()
+            .uri("/stream/torrents?list_only=true")
+            .body(Body::empty())
+            .unwrap();
+        let req_noop = append_internal_query_params(req_noop, &[]).unwrap();
+        assert_eq!(req_noop.uri().query(), Some("list_only=true"));
+
+        // Verify is_list_only_query gates both scopes (neither overwrite nor sub_folder appended).
+        let req_list_only = Request::builder()
+            .uri("/stream/torrents?list_only=true")
+            .body(Body::empty())
+            .unwrap();
+        assert!(is_list_only_query(&req_list_only));
+        let req_not_list_only = Request::builder()
+            .uri("/stream/torrents?is_url=false")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!is_list_only_query(&req_not_list_only));
+
+        // list_only=true on /stream/torrents succeeds without materializing files in stream_dir.
+        let r_s_list = client
+            .post(format!("{base}/stream/torrents?list_only=true"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_s_list.status(), StatusCode::OK);
+        assert!(
+            !rt.paths.stream_dir.join("query_guard.bin").exists(),
+            "list_only=true on stream must not write payload files"
+        );
+
+        // list_only=true on /download/torrents succeeds without X-Nagare-Job-Id or job dir.
+        let r_d_list = client
+            .post(format!("{base}/download/torrents?list_only=true"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_d_list.status(), StatusCode::OK);
+        assert!(
+            !rt.paths.download_dir.join("query_guard.bin").exists(),
+            "list_only=true on download must not write payload files"
+        );
+
+        // Non-list_only /download/torrents still enforces sub_folder={jid}/payload.
+        let jid = "job-sub-enforce";
+        let r_d_add = client
+            .post(format!("{base}/download/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(HEADER_JOB_ID, jid)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_d_add.status(), StatusCode::OK);
+        assert!(rt.paths.download_dir.join(jid).join("payload").is_dir());
+
+        task.abort();
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn download_forget_cleans_unloaded_persisted_entries_and_resolves_dirty_boot() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let job_id = "job-forget-unloaded";
+
+        let torrent_bytes = make_torrent_bytes("persisted_forget.bin", 0x44);
+        let infohash: String;
+        {
+            let (rt1, base1, task1) = spawn_server(tmp.path()).await;
+            let tok1 = rt1.token.clone();
+            let inst1 = rt1.instance.clone();
+            let r_rec = client
+                .post(format!("{base1}/admin/download/reconcile"))
+                .header(HEADER_TOKEN, &tok1)
+                .json(&serde_json::json!({ "instance": inst1, "permits": [] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_rec.status(), StatusCode::OK);
+            let r_add = client
+                .post(format!("{base1}/download/torrents"))
+                .header(HEADER_TOKEN, &tok1)
+                .header(HEADER_JOB_ID, job_id)
+                .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+                .body(torrent_bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_add.status(), StatusCode::OK);
+            let added: serde_json::Value = r_add.json().await.unwrap();
+            infohash = added["details"]["info_hash"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            // Simulate dirty crash (abort server task without graceful shutdown so clean.marker stays false).
+            task1.abort();
+            let _ = task1.await;
+            drop(rt1);
+        }
+
+        // Restart: dirty boot leaves persisted entry unloaded in session.json.
+        let (rt2, base2, task2) = spawn_server(tmp.path()).await;
+        assert!(rt2.dirty_boot.load(Ordering::Acquire));
+        let tok2 = rt2.token.clone();
+        let inst2 = rt2.instance.clone();
+        let r_rec2 = client
+            .post(format!("{base2}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok2)
+            .json(&serde_json::json!({ "instance": inst2, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec2.status(), StatusCode::OK);
+        assert_eq!(rt2.quarantined_count.load(Ordering::Acquire), 1);
+
+        // 1) Unknown 40-hex hash returns 404 WITHOUT lazily opening the download session.
+        let unknown_hash = "0000000000000000000000000000000000000000";
+        let r_unk = client
+            .post(format!("{base2}/download/torrents/{unknown_hash}/forget"))
+            .header(HEADER_TOKEN, &tok2)
+            .header(HEADER_INSTANCE, &inst2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unk.status(), StatusCode::NOT_FOUND);
+        assert!(!rt2.download_opened.load(Ordering::Acquire));
+
+        // 2) expected_hash mismatch returns 409 without deleting.
+        let r_mismatch = client
+            .post(format!("{base2}/download/torrents/{infohash}/forget"))
+            .header(HEADER_TOKEN, &tok2)
+            .header(HEADER_INSTANCE, &inst2)
+            .header(HEADER_EXPECTED_HASH, unknown_hash)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_mismatch.status(), StatusCode::CONFLICT);
+        assert!(!rt2.download_opened.load(Ordering::Acquire));
+
+        // 3) Matching unloaded hash deletes persisted entry, clears quarantined_count,
+        //    and lets graceful shutdown write clean: true!
+        let r_forget = client
+            .post(format!("{base2}/download/torrents/{infohash}/forget"))
+            .header(HEADER_TOKEN, &tok2)
+            .header(HEADER_INSTANCE, &inst2)
+            .header(HEADER_EXPECTED_HASH, &infohash)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_forget.status(), StatusCode::OK);
+        assert_eq!(rt2.quarantined_count.load(Ordering::Acquire), 0);
+
+        task2.abort();
+        let _ = task2.await;
+        rt2.shutdown().await;
+        let marker =
+            std::fs::read_to_string(rt2.paths.download_state_dir.join("clean.marker")).unwrap();
+        assert!(
+            marker.contains("\"clean\":true"),
+            "expected clean:true marker after forgetting unloaded persisted entry, got {marker}"
+        );
+
+        // 4) Live forget also cleans duplicate orphaned persisted entries for the same infohash.
+        let (rt3, base3, task3) = spawn_server(tmp.path()).await;
+        let tok3 = rt3.token.clone();
+        let inst3 = rt3.instance.clone();
+        let r_rec3 = client
+            .post(format!("{base3}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok3)
+            .json(&serde_json::json!({ "instance": inst3, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec3.status(), StatusCode::OK);
+        let r_add3 = client
+            .post(format!("{base3}/download/torrents"))
+            .header(HEADER_TOKEN, &tok3)
+            .header(HEADER_JOB_ID, job_id)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_add3.status(), StatusCode::OK);
+
+        // Inject a duplicate orphan record (id=99) with the same infohash into session.json.
+        let session_json_path = rt3.paths.download_state_dir.join("session.json");
+        let mut sj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&session_json_path).unwrap()).unwrap();
+        let sample = sj["torrents"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        sj["torrents"]
+            .as_object_mut()
+            .unwrap()
+            .insert("99".to_string(), sample);
+        std::fs::write(&session_json_path, serde_json::to_vec(&sj).unwrap()).unwrap();
+
+        let r_live_forget = client
+            .post(format!("{base3}/download/torrents/{infohash}/forget"))
+            .header(HEADER_TOKEN, &tok3)
+            .header(HEADER_INSTANCE, &inst3)
+            .header(HEADER_EXPECTED_HASH, &infohash)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_live_forget.status(), StatusCode::OK);
+        let remaining = rt3
+            .ensure_download_api()
+            .await
+            .unwrap()
+            .session()
+            .persisted_torrents()
+            .await
+            .unwrap();
+        assert!(
+            remaining.is_empty(),
+            "live forget must remove duplicate orphan persisted entries too, got {} remaining",
+            remaining.len()
+        );
+
+        task3.abort();
+        rt3.shutdown().await;
     }
 }

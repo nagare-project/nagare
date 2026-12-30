@@ -298,6 +298,11 @@
   white-space: nowrap;
 }
 
+.task-pill--seeding {
+  background: var(--accent-dim);
+  color: var(--accent-on-elevated);
+}
+
 .task-pill--recent {
   background: var(--teal-dim);
   color: var(--teal);

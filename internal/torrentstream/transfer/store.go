@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	sqliteSchemaVersion = 2
-	sqliteBusyTimeoutMS = 5000
-	transferLockFile    = ".transfer.lock"
+	sqliteSchemaVersion    = 3
+	maxCompatSchemaVersion = 3
+	sqliteBusyTimeoutMS    = 5000
+	transferLockFile       = ".transfer.lock"
 
 	// Job wanted intents.
 	WantedRun    = "run"
@@ -98,6 +99,8 @@ type Job struct {
 	ScanPending     bool
 	BytesDone       int64
 	TotalBytes      int64
+	Seeding         bool
+	UploadedBytes   int64
 }
 
 // JobFile mirrors a row in `job_files`.
@@ -128,6 +131,7 @@ type Store struct {
 	lockPath        string
 	readOnly        bool
 	hasProgressCols bool
+	hasSeedingCols  bool
 
 	mu       sync.Mutex
 	db       *sql.DB
@@ -213,7 +217,14 @@ func OpenStore(dataDir string, readOnly bool) (*Store, error) {
 			_ = db.Close()
 			return nil, err
 		}
-		return &Store{dbPath: dbPath, lockPath: lockPath, readOnly: true, hasProgressCols: ver >= 2, db: db}, nil
+		return &Store{
+			dbPath:          dbPath,
+			lockPath:        lockPath,
+			readOnly:        true,
+			hasProgressCols: ver >= 2,
+			hasSeedingCols:  ver >= 3,
+			db:              db,
+		}, nil
 	}
 
 	if err := os.MkdirAll(v2Dir, 0o700); err != nil {
@@ -258,7 +269,8 @@ func OpenStore(dataDir string, readOnly bool) (*Store, error) {
 		return nil, errs.Wrap(errs.CategoryStorage, "transfer.store.pragma",
 			"下载任务数据库校验失败", "检查磁盘状态后重启重试", err)
 	}
-	if err := migrateSchema(db, v2Dir); err != nil {
+	ver, err := migrateSchema(db, v2Dir)
+	if err != nil {
 		_ = db.Close()
 		releaseTransferLock(lockFile)
 		return nil, errs.Wrap(errs.CategoryStorage, "transfer.store.migrate",
@@ -269,7 +281,8 @@ func OpenStore(dataDir string, readOnly bool) (*Store, error) {
 		dbPath:          dbPath,
 		lockPath:        lockPath,
 		readOnly:        false,
-		hasProgressCols: true,
+		hasProgressCols: ver >= 2,
+		hasSeedingCols:  ver >= 3,
 		db:              db,
 		lockFile:        lockFile,
 	}, nil
@@ -318,8 +331,8 @@ func verifyReadOnlyPragmas(db *sql.DB) (int, error) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
 		return 0, fmt.Errorf("read user_version: %w", err)
 	}
-	if ver > sqliteSchemaVersion {
-		return 0, fmt.Errorf("unsupported transfer schema version %d (max %d)", ver, sqliteSchemaVersion)
+	if ver > maxCompatSchemaVersion {
+		return 0, fmt.Errorf("unsupported transfer schema version %d (max %d)", ver, maxCompatSchemaVersion)
 	}
 	return ver, nil
 }
@@ -353,45 +366,46 @@ func configureAndVerifyPragmas(db *sql.DB) error {
 	return nil
 }
 
-func migrateSchema(db *sql.DB, v2Dir string) error {
+func migrateSchema(db *sql.DB, v2Dir string) (int, error) {
 	var ver int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
-		return fmt.Errorf("read user_version: %w", err)
+		return 0, fmt.Errorf("read user_version: %w", err)
 	}
-	if ver > sqliteSchemaVersion {
-		return fmt.Errorf("unsupported transfer schema version %d (max %d)", ver, sqliteSchemaVersion)
+	if ver > maxCompatSchemaVersion {
+		return 0, fmt.Errorf("unsupported transfer schema version %d (max %d)", ver, maxCompatSchemaVersion)
 	}
 	if ver == sqliteSchemaVersion {
-		return nil
+		return ver, nil
 	}
 
 	// If upgrading an existing non-zero schema in the future, take a consistent VACUUM INTO backup first.
 	if ver > 0 {
 		var rnd [6]byte
 		if _, err := rand.Read(rnd[:]); err != nil {
-			return fmt.Errorf("generate backup suffix: %w", err)
+			return 0, fmt.Errorf("generate backup suffix: %w", err)
 		}
 		backupPath := filepath.Join(v2Dir, fmt.Sprintf("tasks.sqlite.bak-v%d-%d-%s", ver, time.Now().Unix(), hex.EncodeToString(rnd[:])))
 		if err := checkNoSymlinkFile(backupPath); err != nil {
-			return fmt.Errorf("backup path rejected: %w", err)
+			return 0, fmt.Errorf("backup path rejected: %w", err)
 		}
 		if _, err := db.Exec("VACUUM INTO ?", backupPath); err != nil {
-			return fmt.Errorf("backup transfer sqlite before migration: %w", err)
+			return 0, fmt.Errorf("backup transfer sqlite before migration: %w", err)
 		}
 		if err := os.Chmod(backupPath, 0o600); err != nil {
 			_ = os.Remove(backupPath)
-			return fmt.Errorf("restrict backup file permissions: %w", err)
+			return 0, fmt.Errorf("restrict backup file permissions: %w", err)
 		}
 	}
 
 	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var stmts []string
-	if ver == 0 {
+	switch ver {
+	case 0:
 		stmts = []string{
 			`CREATE TABLE IF NOT EXISTS jobs (
 				id TEXT PRIMARY KEY,
@@ -414,7 +428,9 @@ func migrateSchema(db *sql.DB, v2Dir string) error {
 				completed_ms INTEGER,
 				scan_pending INTEGER NOT NULL DEFAULT 0,
 				bytes_done INTEGER NOT NULL DEFAULT 0,
-				total_bytes INTEGER NOT NULL DEFAULT 0
+				total_bytes INTEGER NOT NULL DEFAULT 0,
+				seeding INTEGER NOT NULL DEFAULT 0,
+				uploaded_bytes INTEGER NOT NULL DEFAULT 0
 			)`,
 			`CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(wanted, phase, added_ms)`,
 			`CREATE TABLE IF NOT EXISTS job_files (
@@ -442,20 +458,32 @@ func migrateSchema(db *sql.DB, v2Dir string) error {
 			)`,
 			fmt.Sprintf("PRAGMA user_version = %d", sqliteSchemaVersion),
 		}
-	} else {
-		// ver == 1 -> 2: persist last observed transfer progress bytes for paused/queued restart display.
+	case 1:
+		// ver == 1 -> 3: persist last observed transfer progress bytes and seeding state.
 		stmts = []string{
 			`ALTER TABLE jobs ADD COLUMN bytes_done INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE jobs ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE jobs ADD COLUMN seeding INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0`,
+			fmt.Sprintf("PRAGMA user_version = %d", sqliteSchemaVersion),
+		}
+	default:
+		// ver == 2 -> 3: persist seed-after-download flag and cumulative uploaded bytes.
+		stmts = []string{
+			`ALTER TABLE jobs ADD COLUMN seeding INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0`,
 			fmt.Sprintf("PRAGMA user_version = %d", sqliteSchemaVersion),
 		}
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate transfer sqlite: %w", err)
+			return 0, fmt.Errorf("migrate transfer sqlite: %w", err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return sqliteSchemaVersion, nil
 }
 
 // Close closes the SQLite connection and releases the single-instance lock.
@@ -549,15 +577,20 @@ func (s *Store) CreateJob(ctx context.Context, j Job, files []JobFile) (Job, err
 	if j.TotalBytes < 0 {
 		j.TotalBytes = 0
 	}
+	if j.UploadedBytes < 0 {
+		j.UploadedBytes = 0
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO jobs (
 			id, infohash, generation, wanted, phase, source_kind, source_ref,
 			title, root, staging, destination_kind, selection_rev, error_code,
-			added_ms, updated_ms, completed_ms, scan_pending, bytes_done, total_bytes
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			added_ms, updated_ms, completed_ms, scan_pending, bytes_done, total_bytes,
+			seeding, uploaded_bytes
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		j.ID, j.InfoHash, j.Generation, j.Wanted, j.Phase, j.SourceKind, j.SourceRef,
 		j.Title, j.Root, j.Staging, j.DestinationKind, j.SelectionRev, errCode,
 		j.AddedMS, j.UpdatedMS, compMS, boolToInt(j.ScanPending), j.BytesDone, j.TotalBytes,
+		boolToInt(j.Seeding), j.UploadedBytes,
 	)
 	if err != nil {
 		return Job{}, err
@@ -584,14 +617,17 @@ func insertJobFileTx(ctx context.Context, tx *sql.Tx, jobID string, f JobFile) e
 }
 
 func (s *Store) jobSelectColumns() string {
+	progressExpr := "0 AS bytes_done, 0 AS total_bytes"
 	if s.hasProgressCols {
-		return `id, infohash, generation, wanted, phase, source_kind, source_ref,
-		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending, bytes_done, total_bytes`
+		progressExpr = "bytes_done, total_bytes"
+	}
+	seedingExpr := "0 AS seeding, 0 AS uploaded_bytes"
+	if s.hasSeedingCols {
+		seedingExpr = "seeding, uploaded_bytes"
 	}
 	return `id, infohash, generation, wanted, phase, source_kind, source_ref,
 		       title, root, staging, destination_kind, selection_rev, error_code,
-		       added_ms, updated_ms, completed_ms, scan_pending, 0 AS bytes_done, 0 AS total_bytes`
+		       added_ms, updated_ms, completed_ms, scan_pending, ` + progressExpr + `, ` + seedingExpr
 }
 
 // UpdateJobProgress persists the latest observed downloaded/total byte counts
@@ -1033,9 +1069,14 @@ func (s *Store) UpdateDeliveryStep(ctx context.Context, jobID string, fileIdx in
 	return err
 }
 
-// MarkDone atomically transitions a committing job to done with scan_pending=1
-// and increments generation so stale workers can never revert a finished job.
+// MarkDone atomically transitions a committing job to done (seeding=0) with scan_pending=1.
 func (s *Store) MarkDone(ctx context.Context, jobID string, expectedGen uint64) (Job, error) {
+	return s.MarkDoneWithSeeding(ctx, jobID, expectedGen, false)
+}
+
+// MarkDoneWithSeeding atomically transitions a committing job to done with scan_pending=1,
+// sets seeding flag, and increments generation so stale workers can never revert a finished job.
+func (s *Store) MarkDoneWithSeeding(ctx context.Context, jobID string, expectedGen uint64, seeding bool) (Job, error) {
 	if err := s.ensureWritable(); err != nil {
 		return Job{}, err
 	}
@@ -1047,9 +1088,9 @@ func (s *Store) MarkDone(ctx context.Context, jobID string, expectedGen uint64) 
 		return Job{}, err
 	}
 	res, err := db.ExecContext(ctx, `
-		UPDATE jobs SET phase = ?, generation = generation + 1, error_code = NULL, updated_ms = ?, completed_ms = ?, scan_pending = 1
+		UPDATE jobs SET phase = ?, generation = generation + 1, error_code = NULL, updated_ms = ?, completed_ms = ?, scan_pending = 1, seeding = ?
 		WHERE id = ? AND generation = ? AND phase = 'committing'`,
-		PhaseDone, now, now, jobID, expectedGen,
+		PhaseDone, now, now, boolToInt(seeding), jobID, expectedGen,
 	)
 	if err != nil {
 		return Job{}, err
@@ -1059,6 +1100,44 @@ func (s *Store) MarkDone(ctx context.Context, jobID string, expectedGen uint64) 
 	}
 	row := db.QueryRowContext(ctx, `SELECT `+s.jobSelectColumns()+` FROM jobs WHERE id = ?`, jobID)
 	return scanJob(row)
+}
+
+// ClearSeeding clears the seeding flag on a job without altering its done phase or uploaded_bytes.
+func (s *Store) ClearSeeding(ctx context.Context, jobID string) error {
+	if err := s.ensureWritable(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `UPDATE jobs SET seeding = 0, updated_ms = ? WHERE id = ? AND seeding = 1`, time.Now().UnixMilli(), jobID)
+	return err
+}
+
+// UpdateJobUploaded monotonically persists cumulative uploaded_bytes.
+// Non-positive values never overwrite a persisted count.
+func (s *Store) UpdateJobUploaded(ctx context.Context, jobID string, uploadedBytes int64) error {
+	if err := s.ensureWritable(); err != nil {
+		return err
+	}
+	if uploadedBytes <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	db, err := s.dbLocked()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `
+		UPDATE jobs SET uploaded_bytes = ?
+		WHERE id = ? AND uploaded_bytes < ?`,
+		uploadedBytes, jobID, uploadedBytes,
+	)
+	return err
 }
 
 // SetJobError records error_code only if the job is still at expectedGen and NOT in done/removing.
@@ -1181,10 +1260,12 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (Job, error) {
 	var errCode sql.NullString
 	var compMS sql.NullInt64
 	var scanPending int
+	var seeding int
 	err := scanner.Scan(
 		&j.ID, &j.InfoHash, &j.Generation, &j.Wanted, &j.Phase, &j.SourceKind, &j.SourceRef,
 		&j.Title, &j.Root, &j.Staging, &j.DestinationKind, &j.SelectionRev, &errCode,
 		&j.AddedMS, &j.UpdatedMS, &compMS, &scanPending, &j.BytesDone, &j.TotalBytes,
+		&seeding, &j.UploadedBytes,
 	)
 	if err != nil {
 		return Job{}, err
@@ -1195,6 +1276,7 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (Job, error) {
 		j.CompletedMS = &v
 	}
 	j.ScanPending = scanPending == 1
+	j.Seeding = seeding == 1
 	return j, nil
 }
 

@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiAuthError } from '../../lib/api'
-import { fetchDownloads, removeDownload } from '../../lib/endpoints'
+import { fetchDownloads, removeDownload, stopDownloadSeeding } from '../../lib/endpoints'
 import type { DownloadTask } from '../../lib/endpoints'
 import { mount } from '../../test/harness'
 import { installLocalStorage } from '../../test/storage'
@@ -20,6 +20,7 @@ vi.mock('../../lib/endpoints', async (original) => ({
   ...await original<typeof import('../../lib/endpoints')>(),
   fetchDownloads: vi.fn(),
   removeDownload: vi.fn(),
+  stopDownloadSeeding: vi.fn(),
 }))
 
 const task = (extra: Partial<DownloadTask> = {}): DownloadTask => ({
@@ -64,6 +65,7 @@ beforeEach(() => {
   setVisibility('visible')
   vi.mocked(fetchDownloads).mockReset()
   vi.mocked(removeDownload).mockReset().mockResolvedValue(undefined)
+  vi.mocked(stopDownloadSeeding).mockReset()
 })
 
 afterEach(() => {
@@ -275,6 +277,104 @@ describe('DownloadsContext', () => {
 
     act(() => { ctx.current.registerLibraryPlay(null) })
     expect(ctx.current.triggerLibraryPlay(sample)).toBe(false)
+
+    await unmount()
+  })
+
+  it('有做种中任务时即使 state 为 done 也保持 2 秒轮询，且 hasActive 仍为 false、不会重复弹完成提示', async () => {
+    const seedingTask = task({
+      id: '9'.repeat(40),
+      name: '正在做种的新番',
+      state: 'done',
+      phase: 'done',
+      seeding: true,
+      upRate: 512 * 1024,
+      uploadedBytes: 1024 * 1024,
+      canStopSeeding: true,
+      completedAt: 9000,
+    })
+    const stoppedTask = { ...seedingTask, seeding: false, upRate: 0, canStopSeeding: false }
+    window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '5000')
+    vi.mocked(fetchDownloads)
+      .mockResolvedValueOnce({ dir: '/dl', downloads: [seedingTask] })
+      .mockResolvedValueOnce({ dir: '/dl', downloads: [seedingTask] })
+      .mockResolvedValue({ dir: '/dl', downloads: [stoppedTask] })
+
+    const { ctx, unmount } = await mountProvider()
+    expect(fetchDownloads).toHaveBeenCalledTimes(1)
+    expect(ctx.current.hasActive).toBe(false)
+    expect(ctx.current.unreadDoneCount).toBe(1)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(DOWNLOADS_ACTIVE_POLL_MS) })
+    expect(fetchDownloads).toHaveBeenCalledTimes(2)
+    expect(ctx.current.unreadDoneCount).toBe(1)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(DOWNLOADS_ACTIVE_POLL_MS) })
+    expect(fetchDownloads).toHaveBeenCalledTimes(3)
+
+    // 停止做种后退回 15 秒空闲轮询
+    await act(async () => { await vi.advanceTimersByTimeAsync(DOWNLOADS_ACTIVE_POLL_MS) })
+    expect(fetchDownloads).toHaveBeenCalledTimes(3)
+    await act(async () => { await vi.advanceTimersByTimeAsync(DOWNLOADS_IDLE_POLL_MS - DOWNLOADS_ACTIVE_POLL_MS) })
+    expect(fetchDownloads).toHaveBeenCalledTimes(4)
+
+    await unmount()
+  })
+
+  it('clearCompleted 会跳过做种中条目，stopSeeding 调用接口并更新任务状态后刷新', async () => {
+    const donePlain = task({ id: '1'.repeat(40), name: '普通完成', state: 'done', phase: 'done', completedAt: 6000 })
+    const doneSeeding = task({
+      id: '2'.repeat(40),
+      name: '做种中完成',
+      state: 'done',
+      phase: 'done',
+      seeding: true,
+      upRate: 256000,
+      uploadedBytes: 4096,
+      canStopSeeding: true,
+      completedAt: 7000,
+    })
+    const stoppedSeeding: DownloadTask = { ...doneSeeding, seeding: false, upRate: 0, canStopSeeding: false }
+
+    window.localStorage.setItem(SEEN_COMPLETED_AT_KEY, '5000')
+    vi.mocked(stopDownloadSeeding).mockResolvedValueOnce(stoppedSeeding)
+    vi.mocked(fetchDownloads)
+      .mockResolvedValueOnce({ dir: '/dl', downloads: [donePlain, doneSeeding] })
+      .mockResolvedValueOnce({ dir: '/dl', downloads: [doneSeeding] })
+      .mockResolvedValue({ dir: '/dl', downloads: [stoppedSeeding] })
+
+    const { ctx, unmount } = await mountProvider()
+
+    await act(async () => { await ctx.current.clearCompleted() })
+    expect(removeDownload).toHaveBeenCalledTimes(1)
+    expect(removeDownload).toHaveBeenCalledWith(donePlain.id)
+    expect(removeDownload).not.toHaveBeenCalledWith(doneSeeding.id)
+    expect(ctx.current.data?.downloads.map((d) => d.id)).toEqual([doneSeeding.id])
+
+    await act(async () => { await ctx.current.stopSeeding(doneSeeding.id) })
+    expect(stopDownloadSeeding).toHaveBeenCalledExactlyOnceWith(doneSeeding.id)
+    expect(ctx.current.data?.downloads[0]?.seeding).toBe(false)
+    expect(ctx.current.data?.downloads[0]?.canStopSeeding).toBe(false)
+    expect(ctx.current.data?.downloads[0]?.uploadedBytes).toBe(4096)
+
+    await unmount()
+  })
+
+  it('stopSeeding 接口失败时向上抛错且保留原做种状态', async () => {
+    const doneSeeding = task({
+      id: '2'.repeat(40),
+      name: '做种中完成',
+      state: 'done',
+      phase: 'done',
+      seeding: true,
+      canStopSeeding: true,
+    })
+    vi.mocked(fetchDownloads).mockResolvedValue({ dir: '/dl', downloads: [doneSeeding] })
+    vi.mocked(stopDownloadSeeding).mockRejectedValueOnce(new Error('停止做种失败'))
+
+    const { ctx, unmount } = await mountProvider()
+    await expect(act(async () => { await ctx.current.stopSeeding(doneSeeding.id) })).rejects.toThrow('停止做种失败')
+    expect(ctx.current.data?.downloads[0]?.seeding).toBe(true)
 
     await unmount()
   })

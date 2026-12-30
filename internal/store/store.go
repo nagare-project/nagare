@@ -501,6 +501,9 @@ type TorrentConfig struct {
 	// Seeding：停止播放后是否继续做种。播放期间的分片交换是协议必需，
 	// 与这个开关无关；它只决定「停止播放后要不要继续上传」，默认关。
 	Seeding bool `json:"seeding"`
+	// DisableSeedAfterDownload disables seeding after a download completes.
+	// Zero value = enabled by default so existing state.json files inherit it.
+	DisableSeedAfterDownload bool `json:"disableSeedAfterDownload,omitempty"`
 	// Trackers 是用户自己追加的 tracker；内置那组见 torrentstream.DefaultTrackers。
 	// 私有种子（.torrent 路径）一律不补 —— 给私有站种子补公共 tracker 会把
 	// passkey 泄露给外部，导致封号。

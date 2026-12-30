@@ -12,6 +12,7 @@ import {
   fetchSettings,
   pickDir,
   removeDownload,
+  stopDownloadSeeding,
   updateTorrentConfig,
 } from '../../lib/endpoints'
 import type { DirListing, DownloadTask, LibraryData, PickDirResult, SettingsData } from '../../lib/endpoints'
@@ -22,6 +23,7 @@ vi.mock('../../lib/endpoints', async original => ({
   ...await original<typeof import('../../lib/endpoints')>(),
   fetchDownloads: vi.fn(),
   removeDownload: vi.fn(),
+  stopDownloadSeeding: vi.fn(),
   fetchLibrary: vi.fn(),
   fetchSettings: vi.fn(),
   updateTorrentConfig: vi.fn(),
@@ -55,6 +57,7 @@ const SETTINGS_STUB: SettingsData = {
   torrent: {
     enabled: true,
     seeding: false,
+    seedAfterDownload: true,
     trackers: ['udp://custom.invalid:80'],
     useDefaultTrackers: true,
     defaultTrackers: ['udp://default.invalid:80'],
@@ -85,6 +88,7 @@ beforeEach(() => {
   installLocalStorage()
   vi.mocked(fetchDownloads).mockReset()
   vi.mocked(removeDownload).mockReset().mockResolvedValue(undefined)
+  vi.mocked(stopDownloadSeeding).mockReset()
   vi.mocked(fetchLibrary).mockReset().mockResolvedValue(EMPTY_LIBRARY)
   vi.mocked(fetchSettings).mockReset().mockResolvedValue(SETTINGS_STUB)
   vi.mocked(updateTorrentConfig).mockReset().mockResolvedValue(SETTINGS_STUB.torrent!)
@@ -486,6 +490,115 @@ describe('磁力下载页主列表（DownloadsPanel）', () => {
     expect(rows[0]?.querySelector('.task-error')?.textContent).toBe('引擎临时异常')
     expect(rows[1]?.querySelector('.task-error')).toBeNull()
     expect(rows[1]?.textContent).not.toContain('不应显示的旧错误')
+    await unmount()
+  })
+
+  it('做种中任务展示「做种中」徽标、上传速率、已上传量、节点数、「停止做种」按钮与对应移除文案', async () => {
+    const seedingTask = task({
+      id: '5'.repeat(40),
+      state: 'done',
+      phase: 'done',
+      name: '[ANi] 孤独摇滚！ - 01',
+      size: 600 * 2 ** 20,
+      bytesDone: 600 * 2 ** 20,
+      completedAt: new Date(2026, 11, 6, 22, 45).getTime(),
+      paths: ['/Users/you/Downloads/nagare/bocchi.mp4'],
+      peers: 5,
+      seeding: true,
+      upRate: 1.2 * 2 ** 20,
+      uploadedBytes: 420 * 2 ** 20,
+      canStopSeeding: true,
+    })
+    const stoppedPlain = task({
+      id: '6'.repeat(40),
+      state: 'done',
+      phase: 'done',
+      name: '[桜都字幕组] 轻音少女',
+      size: 1024 * 2 ** 20,
+      bytesDone: 1024 * 2 ** 20,
+      completedAt: new Date(2026, 11, 6, 19, 20).getTime(),
+      seeding: false,
+      uploadedBytes: 256 * 2 ** 20,
+      canStopSeeding: false,
+    })
+    const afterStop: DownloadTask = {
+      ...seedingTask,
+      seeding: false,
+      upRate: 0,
+      canStopSeeding: false,
+    }
+    vi.mocked(stopDownloadSeeding).mockResolvedValueOnce(afterStop)
+    vi.mocked(fetchDownloads)
+      .mockResolvedValueOnce({ dir: '/dl', downloads: [seedingTask, stoppedPlain] })
+      .mockResolvedValue({ dir: '/dl', downloads: [afterStop, stoppedPlain] })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    const rows = [...container.querySelectorAll('.task-row')]
+    expect(rows).toHaveLength(2)
+
+    // 做种中行
+    expect(rows[0]?.querySelector('.task-pill--seeding')?.textContent).toBe('做种中')
+    const seedingMeta = rows[0]?.querySelector('.task-meta')?.textContent ?? ''
+    expect(seedingMeta).toContain('完成于 22:45')
+    expect(seedingMeta).toContain('↑ 1.2 MB/s')
+    expect(seedingMeta).toContain('已上传 420 MB')
+    expect(seedingMeta).toContain('节点 5')
+    const removeSeedingBtn = rows[0]?.querySelector<HTMLButtonElement>('.task-remove')
+    expect(removeSeedingBtn?.getAttribute('title')).toBe('停止做种并从列表移除')
+    expect(removeSeedingBtn?.getAttribute('aria-label')).toBe('停止做种并从列表移除：[ANi] 孤独摇滚！ - 01')
+
+    // 普通已完成（曾上传过）行
+    expect(rows[1]?.querySelector('.task-pill--seeding')).toBeNull()
+    expect(rows[1]?.querySelector('.task-meta')?.textContent).toContain('已上传 256 MB')
+    expect(rows[1]?.querySelector('.task-meta')?.textContent).not.toContain('↑')
+    expect(rows[1]?.querySelector('.task-remove')?.getAttribute('title')).toBe('从列表移除')
+
+    // 点击停止做种
+    const stopBtn = getByRole(container, 'button', { name: '停止做种：[ANi] 孤独摇滚！ - 01' })
+    await act(async () => stopBtn.click())
+    expect(stopDownloadSeeding).toHaveBeenCalledExactlyOnceWith(seedingTask.id)
+    expect(container.querySelector('.task-pill--seeding')).toBeNull()
+    expect(container.querySelector('[aria-label^="停止做种："]')).toBeNull()
+
+    await unmount()
+  })
+
+  it('清空已完成记录跳过做种中条目；仅有做种中任务时隐藏清空按钮并保持 2 秒轮询', async () => {
+    const seedingOnly = task({
+      id: '7'.repeat(40),
+      state: 'done',
+      phase: 'done',
+      name: '仅做种',
+      seeding: true,
+      canStopSeeding: true,
+    })
+    vi.mocked(fetchDownloads).mockResolvedValue({ dir: '/dl', downloads: [seedingOnly] })
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    expect(container.textContent).not.toContain('清空已完成记录')
+    expect(fetchDownloads).toHaveBeenCalledTimes(1)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(fetchDownloads).toHaveBeenCalledTimes(2)
+    await unmount()
+  })
+
+  it('停止做种失败时展示中文错误提示', async () => {
+    const seedingTask = task({
+      id: '8'.repeat(40),
+      state: 'done',
+      phase: 'done',
+      name: '失败做种任务',
+      seeding: true,
+      canStopSeeding: true,
+    })
+    vi.mocked(fetchDownloads).mockResolvedValue({ dir: '/dl', downloads: [seedingTask] })
+    vi.mocked(stopDownloadSeeding).mockRejectedValueOnce(new Error('引擎拒绝停止'))
+
+    const { container, unmount } = await mount(<DownloadsPanel />)
+    await act(async () => getByRole(container, 'button', { name: '停止做种：失败做种任务' }).click())
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('引擎拒绝停止')
+    expect(container.querySelector('.task-pill--seeding')).not.toBeNull()
     await unmount()
   })
 })

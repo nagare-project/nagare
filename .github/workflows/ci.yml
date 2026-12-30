@@ -31,6 +31,7 @@ jobs:
       go: ${{ steps.filter.outputs.go }}
       ui_smoke: ${{ steps.filter.outputs.ui_smoke }}
       go_win: ${{ steps.filter.outputs.go_win }}
+      rust_win: ${{ steps.filter.outputs.rust_win }}
       desktop_win: ${{ steps.filter.outputs.desktop_win }}
       desktop_mac: ${{ steps.filter.outputs.desktop_mac }}
       need_libmpv: ${{ steps.filter.outputs.need_libmpv }}
@@ -86,6 +87,7 @@ jobs:
               echo "go=true"
               echo "ui_smoke=true"
               echo "go_win=true"
+              echo "rust_win=true"
               echo "desktop_win=true"
               echo "desktop_mac=$desktop_mac"
               echo "need_libmpv=$need_libmpv"
@@ -107,6 +109,7 @@ jobs:
           ui_smoke=false
           go_test=false
           go_win=false
+          rust_win=false
           desktop_win=false
           desktop_mac=false
           libmpv_changed=false
@@ -122,6 +125,9 @@ jobs:
           fi
           if match '^(go\.(mod|sum)$|main\.go$|desktop.*\.go$|winres.*\.go$|stderr_windows\.go$|rsrc_windows_.*\.syso$|internal/(mpv|tray|selfupdate|desktop|webview2)/|packaging/windows/|scripts/windows/|\.github/workflows/ci\.yml$)'; then
             go_win=true
+          fi
+          if match '^(rust/|scripts/release/(prepare-nagare-rqbit\.sh|nagare-rqbit\.lock|patches/)|\.github/workflows/ci\.yml$)'; then
+            rust_win=true
           fi
           if match '^(go\.(mod|sum)$|[^/]+\.go$|internal/(desktop|webview2|mpv|player|httpserver|tray)/|packaging/(windows|icon)/|rsrc_windows_.*\.syso$|scripts/windows/|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/ci\.yml$)'; then
             desktop_win=true
@@ -152,6 +158,7 @@ jobs:
             echo "go=$go_test"
             echo "ui_smoke=$ui_smoke"
             echo "go_win=$go_win"
+            echo "rust_win=$rust_win"
             echo "desktop_win=$desktop_win"
             echo "desktop_mac=$desktop_mac"
             echo "need_libmpv=$need_libmpv"
@@ -301,22 +308,32 @@ jobs:
           rm -rf dist/rqbit
       - name: 运行 QA 门禁聚合器自测
         run: scripts/qa/rqbit-gate.sh --self-test
+      - name: 安装 Rust 工具链（锁定 1.100.1）
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - name: 缓存 Cargo 依赖与编译产物（nagare-rqbit）
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/nagare-rqbit/target
+          key: cargo-nagare-rqbit-${{ runner.os }}-${{ runner.arch }}-1.100.1-${{ hashFiles('rust/nagare-rqbit/Cargo.lock', 'scripts/release/nagare-rqbit.lock', 'scripts/release/patches/rqbit/**') }}
       - name: 校验 nagare-rqbit 补丁、单元测试与真实双会话冒烟测试（-tags rqbitv2smoke）
         run: |
-          if command -v cargo >/dev/null 2>&1; then
-            scripts/release/prepare-nagare-rqbit.sh --test-patches
-            (
-              cd rust/nagare-rqbit
-              cargo fmt -- --check
-              cargo test --locked --all-targets
-              cargo clippy --locked --all-targets -- -D warnings
-              cargo build --locked --release --bin nagare-rqbit
-            )
-            NAGARE_RQBIT_V2_BIN="$PWD/rust/nagare-rqbit/target/release/nagare-rqbit" \
-              go test -count=1 -race -v -tags rqbitv2smoke ./internal/torrentstream/rqbit/...
-          else
-            echo "未安装 Rust 工具链，跳过 nagare-rqbit CI 检查"
-          fi
+          scripts/release/prepare-nagare-rqbit.sh --test-patches
+          (
+            cd rust/nagare-rqbit
+            cargo fmt -- --check
+            cargo test --locked --all-targets
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo build --locked --release --bin nagare-rqbit
+          )
+          NAGARE_RQBIT_V2_BIN="$PWD/rust/nagare-rqbit/target/release/nagare-rqbit" \
+            go test -count=1 -race -v -tags rqbitv2smoke ./internal/torrentstream/rqbit/...
       - name: govulncheck 漏洞扫描
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
       - name: goreleaser 配置检查
@@ -412,6 +429,44 @@ jobs:
         run: |
           go test ./internal/mpv/... ./internal/tray/... ./internal/selfupdate/... ./internal/desktop/... ./internal/webview2/...
           go test -run 'TestProcessIsPerMonitorV2|TestWindowsResourcesHaveManifestAndIcon' .
+
+  nagare-rqbit-windows:
+    name: nagare-rqbit（Windows 补丁、测试与构建）
+    runs-on: windows-latest
+    timeout-minutes: 30
+    needs: [changes]
+    if: needs.changes.outputs.rust_win == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装 Rust 工具链（锁定 1.100.1）
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - name: 缓存 Cargo 依赖与编译产物（nagare-rqbit）
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/nagare-rqbit/target
+          key: cargo-nagare-rqbit-${{ runner.os }}-${{ runner.arch }}-1.100.1-${{ hashFiles('rust/nagare-rqbit/Cargo.lock', 'scripts/release/nagare-rqbit.lock', 'scripts/release/patches/rqbit/**') }}
+      - name: 校验 nagare-rqbit 补丁、测试、clippy 与构建（Windows）
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/release/prepare-nagare-rqbit.sh --test-patches
+          (
+            cd rust/nagare-rqbit
+            cargo fmt -- --check
+            cargo test --locked --all-targets
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo build --locked --release --bin nagare-rqbit
+          )
 
   desktop-windows-smoke:
     # Windows 桌面窗口的冒烟测试：GitHub 的 Windows runner 有交互式桌面、装着 Edge / WebView2 运行时。

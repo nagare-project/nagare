@@ -62,6 +62,7 @@
       "peerFilterRuleUrl": "",
       "portForwarding": true,
       "restartRequired": false,
+      "seedAfterDownload": true,
       "seeding": false,
       "trackers": [],
       "useDefaultTrackers": true

@@ -564,6 +564,26 @@ class NagareApiClientTest {
         val delReq = server.takeRequest()
         assertEquals("DELETE", delReq.method)
         assertEquals("/api/downloads/0123%2Fabc", delReq.requestUrl?.encodedPath)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """{"success":true,"data":{"download":{"id":"0123/abc","title":"Frieren","root":"/dl","state":"done","phase":"done","addedAt":1,"bytesDone":100,"peers":0,"seeders":0,"downRate":0,"seeding":false,"upRate":0,"uploadedBytes":125829120,"canStopSeeding":false}}}""",
+                ),
+        )
+        val stopped = client.stopDownloadSeeding("0123/abc")
+        assertEquals("0123/abc", stopped.id)
+        assertFalse(stopped.seeding)
+        assertFalse(stopped.isActive)
+        assertEquals(0L, stopped.upRate)
+        assertEquals(125829120L, stopped.uploadedBytes)
+        assertFalse(stopped.canStopSeeding)
+        val stopReq = server.takeRequest()
+        assertEquals("POST", stopReq.method)
+        assertEquals("/api/downloads/0123%2Fabc/stop-seeding", stopReq.requestUrl?.encodedPath)
+        assertEquals("Bearer $testToken", stopReq.getHeader(NagareApiClient.HEADER_AUTHORIZATION))
+        assertEquals(testToken, stopReq.getHeader(NagareApiClient.HEADER_NAGARE_TOKEN))
     }
 
     @Test

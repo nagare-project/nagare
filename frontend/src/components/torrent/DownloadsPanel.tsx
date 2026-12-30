@@ -11,6 +11,7 @@ import {
   pickDir,
   removeDownload,
   resumeDownload,
+  stopDownloadSeeding,
   updateDownloadSelection,
   updateTorrentConfig,
 } from '../../lib/endpoints'
@@ -42,6 +43,10 @@ function isTaskActive(task: DownloadTask): boolean {
     return task.phase !== 'paused' && task.phase !== 'done' && task.phase !== 'failed'
   }
   return task.state === 'metadata' || task.state === 'downloading'
+}
+
+function shouldPollFast(task: DownloadTask): boolean {
+  return isTaskActive(task) || task.seeding === true
 }
 
 function errorCodeLabel(code: string): string {
@@ -232,7 +237,7 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
     const tick = async () => {
       const next = await loadLocal()
       if (!alive) return
-      const active = next?.downloads.some(isTaskActive) ?? false
+      const active = next?.downloads.some(shouldPollFast) ?? false
       timer.current = setTimeout(() => void tick(), active ? ACTIVE_POLL_MS : IDLE_POLL_MS)
     }
     void tick()
@@ -425,6 +430,25 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
     }
   }
 
+  async function handleStopSeeding(task: DownloadTask): Promise<void> {
+    setBusyId(task.id)
+    setActionError(null)
+    try {
+      if (ctx !== null) {
+        await ctx.stopSeeding(task.id)
+      } else {
+        await stopDownloadSeeding(task.id)
+        await loadLocal()
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setActionError(errorText(err, '停止做种失败'))
+      }
+    } finally {
+      if (mountedRef.current) setBusyId(null)
+    }
+  }
+
   async function handleRemove(task: DownloadTask): Promise<void> {
     setBusyId(task.id)
     setActionError(null)
@@ -453,7 +477,7 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
       if (ctx !== null) {
         await ctx.clearCompleted()
       } else {
-        const doneTasks = downloads.filter((t) => t.state === 'done')
+        const doneTasks = downloads.filter((t) => t.state === 'done' && !t.seeding)
         const results = await Promise.allSettled(doneTasks.map((t) => removeDownload(t.id)))
         const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
         await loadLocal()
@@ -473,6 +497,10 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
   const recentDoneIds = useMemo(() => new Set(recentDone.map((item) => item.id)), [recentDone])
   const activeCount = useMemo(() => downloads.filter(isTaskActive).length, [downloads])
   const doneCount = useMemo(() => downloads.filter((t) => t.state === 'done').length, [downloads])
+  const clearableDoneCount = useMemo(
+    () => downloads.filter((t) => t.state === 'done' && !t.seeding).length,
+    [downloads],
+  )
 
   const visibleTasks = useMemo(() => {
     if (filter === 'active') return downloads.filter(isTaskActive)
@@ -563,7 +591,7 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
               </button>
             ))}
           </div>
-          {doneCount > 0 && (
+          {clearableDoneCount > 0 && (
             <button
               type="button"
               className="btn btn--sm"
@@ -606,6 +634,7 @@ export function DownloadsPanel({ streamingBanner }: DownloadsPanelProps = {}) {
                   onPause={() => void handlePause(task)}
                   onResume={() => void handleResume(task)}
                   onSelect={() => void openSelection(task)}
+                  onStopSeeding={() => void handleStopSeeding(task)}
                   onRemove={() => void handleRemove(task)}
                 />
               ))}
@@ -685,6 +714,7 @@ function DownloadRow({
   onPause,
   onResume,
   onSelect,
+  onStopSeeding,
   onRemove,
 }: {
   task: DownloadTask
@@ -694,6 +724,7 @@ function DownloadRow({
   onPause: () => void
   onResume: () => void
   onSelect: () => void
+  onStopSeeding: () => void
   onRemove: () => void
 }) {
   const [imgFailed, setImgFailed] = useState(false)
@@ -702,12 +733,28 @@ function DownloadRow({
   }, [cover])
 
   const active = isTaskActive(task)
+  const isSeeding = task.seeding === true
   const isPaused = task.phase === 'paused'
   const isQueued = task.phase === 'queued'
   const isCommitting = task.phase === 'committing'
   const pct = task.size ? Math.min(100, Math.floor((task.bytesDone / task.size) * 100)) : 0
   const name = task.name ?? task.title
-  const removeLabel = active ? '取消并删除已下载部分' : task.state === 'done' ? '从列表移除' : '删除'
+  const removeLabel = active
+    ? '取消并删除已下载部分'
+    : isSeeding
+      ? '停止做种并从列表移除'
+      : task.state === 'done'
+        ? '从列表移除'
+        : '删除'
+  const uploadMeta = isSeeding
+    ? [
+        `↑ ${formatRate(task.upRate ?? 0)}`,
+        `已上传 ${formatBytes(task.uploadedBytes ?? 0)}`,
+        `节点 ${task.peers}`,
+      ].join(' · ')
+    : task.uploadedBytes && task.uploadedBytes > 0
+      ? `已上传 ${formatBytes(task.uploadedBytes)}`
+      : null
   const eta =
     !isPaused && !isQueued && !isCommitting && task.state === 'downloading' && task.downRate > 0 && task.size !== undefined && task.size > task.bytesDone
       ? formatEta((task.size - task.bytesDone) / task.downRate)
@@ -739,6 +786,9 @@ function DownloadRow({
           <strong className="task-name" title={task.title}>
             {name}
           </strong>
+          {isSeeding && (
+            <span className="task-pill task-pill--seeding">做种中</span>
+          )}
           {task.state === 'done' && isRecentDone && (
             <span className="task-pill task-pill--recent">刚完成</span>
           )}
@@ -816,6 +866,12 @@ function DownloadRow({
                 .filter(Boolean)
                 .join(' · ')}
             </span>
+            {uploadMeta !== null && (
+              <>
+                <span className="task-meta-sep" aria-hidden="true">·</span>
+                <span className="task-meta-fixed">{uploadMeta}</span>
+              </>
+            )}
             {firstPath !== undefined && (
               <>
                 <span className="task-meta-sep" aria-hidden="true">·</span>
@@ -871,6 +927,16 @@ function DownloadRow({
             {...inFlight(busy, onSelect)}
           >
             选集
+          </button>
+        )}
+        {task.canStopSeeding && (
+          <button
+            type="button"
+            className="btn btn--sm"
+            aria-label={`停止做种：${name}`}
+            {...inFlight(busy, onStopSeeding)}
+          >
+            停止做种
           </button>
         )}
         {task.state === 'done' && (

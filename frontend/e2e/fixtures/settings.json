@@ -13,6 +13,7 @@
   "torrent": {
     "enabled": true,
     "seeding": false,
+    "seedAfterDownload": true,
     "trackers": [],
     "useDefaultTrackers": true,
     "defaultTrackers": ["udp://tracker.example.invalid:6969/announce"],

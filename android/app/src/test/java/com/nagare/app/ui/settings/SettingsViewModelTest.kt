@@ -141,6 +141,7 @@ class SettingsViewModelTest {
                               "data": {
                                 "enabled": true,
                                 "seeding": true,
+                                "seedAfterDownload": true,
                                 "trackers": ["udp://tracker.opentrackr.org:1337/announce"],
                                 "useDefaultTrackers": false,
                                 "defaultTrackers": ["udp://default.example:6969"],
@@ -169,7 +170,7 @@ class SettingsViewModelTest {
         // Out-of-range port rejected locally.
         vm.saveTorrentConfig(
             downloadDir = "/storage/emulated/0/AnimeDownloads",
-            seeding = true,
+            seedAfterDownload = true,
             useDefaultTrackers = false,
             portForwarding = true,
             trackersText = "udp://tracker.opentrackr.org:1337/announce",
@@ -181,7 +182,7 @@ class SettingsViewModelTest {
         // Non-absolute download directory rejected locally.
         vm.saveTorrentConfig(
             downloadDir = "relative/downloads",
-            seeding = true,
+            seedAfterDownload = true,
             useDefaultTrackers = false,
             portForwarding = true,
             trackersText = "udp://tracker.opentrackr.org:1337/announce",
@@ -193,7 +194,7 @@ class SettingsViewModelTest {
         var savedCallback = false
         vm.saveTorrentConfig(
             downloadDir = "/storage/emulated/0/AnimeDownloads",
-            seeding = true,
+            seedAfterDownload = true,
             useDefaultTrackers = false,
             portForwarding = true,
             trackersText = "  udp://tracker.opentrackr.org:1337/announce \n\n ",
@@ -206,9 +207,77 @@ class SettingsViewModelTest {
         assertEquals(1, postedBody.size)
         assertTrue(postedBody[0].contains("51413"))
         assertTrue(postedBody[0].contains("/storage/emulated/0/AnimeDownloads"))
+        assertTrue(postedBody[0].contains(""""seedAfterDownload":true"""))
+        assertFalse(postedBody[0].contains(""""seeding":"""))
         assertEquals(true, vm.uiState.value.settings?.torrent?.restartRequired)
+        assertEquals(true, vm.uiState.value.settings?.torrent?.seedAfterDownload)
         assertEquals(51413, vm.uiState.value.settings?.torrent?.listenPort)
         assertEquals("磁力配置已保存，重启后生效", vm.uiState.value.toastMessage)
+    }
+
+    @Test
+    fun disablingSeedAfterDownloadPostsFalseAndUpdatesSettingsState() = runTest(testDispatcher) {
+        val postedBody = CopyOnWriteArrayList<String>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                val method = request.method.orEmpty()
+                return when {
+                    path == "/api/settings" -> jsonResponse(settingsPayload(loggedIn = false))
+                    path == "/api/library" -> jsonResponse(libraryPayload(foldersJson = "[]"))
+                    path == "/api/source-plugin" -> jsonResponse(sourcePluginPayload())
+                    path == "/api/sources" -> jsonResponse(sourcesPayload())
+                    path == "/api/torrent/config" && method == "POST" -> {
+                        postedBody.add(request.body.readUtf8())
+                        jsonResponse(
+                            """
+                            {
+                              "success": true,
+                              "data": {
+                                "enabled": true,
+                                "seeding": false,
+                                "seedAfterDownload": false,
+                                "trackers": [],
+                                "useDefaultTrackers": true,
+                                "defaultTrackers": ["udp://default.example:6969"],
+                                "portForwarding": false,
+                                "listenPort": 0,
+                                "cacheDir": "/data/cache/torrent",
+                                "cacheBytes": 0,
+                                "downloadDir": "/storage/emulated/0/Download/nagare",
+                                "downloadDirIsDefault": true,
+                                "restartRequired": false,
+                                "rejectedTrackers": []
+                              }
+                            }
+                            """.trimIndent(),
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val vm = SettingsViewModel(apiClient, fakePrefs)
+        runCurrent()
+        awaitCondition { !vm.uiState.value.loading }
+        assertEquals(true, vm.uiState.value.settings?.torrent?.seedAfterDownload)
+
+        vm.saveTorrentConfig(
+            downloadDir = "",
+            seedAfterDownload = false,
+            useDefaultTrackers = true,
+            portForwarding = false,
+            trackersText = "",
+            listenPortText = "0",
+        )
+        runCurrent()
+        awaitCondition { !vm.uiState.value.savingTorrentConfig && vm.uiState.value.settings?.torrent?.seedAfterDownload == false }
+
+        assertEquals(1, postedBody.size)
+        assertTrue(postedBody[0].contains(""""seedAfterDownload":false"""))
+        assertEquals(false, vm.uiState.value.settings?.torrent?.seedAfterDownload)
     }
 
     @Test
@@ -235,7 +304,7 @@ class SettingsViewModelTest {
 
         vm.saveTorrentConfig(
             downloadDir = "",
-            seeding = false,
+            seedAfterDownload = false,
             useDefaultTrackers = true,
             portForwarding = false,
             trackersText = "",
@@ -441,6 +510,7 @@ class SettingsViewModelTest {
             "torrent": {
               "enabled": true,
               "seeding": false,
+              "seedAfterDownload": true,
               "trackers": [],
               "useDefaultTrackers": true,
               "defaultTrackers": ["udp://default.example:6969"],

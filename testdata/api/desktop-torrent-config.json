@@ -36,6 +36,7 @@
     "peerFilterRuleUrl": "",
     "portForwarding": true,
     "restartRequired": false,
+    "seedAfterDownload": true,
     "seeding": true,
     "trackers": [
       "udp://tracker.example.test:6969/announce"

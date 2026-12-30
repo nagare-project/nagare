@@ -212,3 +212,110 @@ func TestDownloadsControlEndpointsAndLegacyCompatibility(t *testing.T) {
 	rec = doCtrl(http.MethodGet, "/api/downloads/"+missingID+"/files", "")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
+
+type fakeDownloadsSeeding struct {
+	fakeDownloads
+	stopView   torrentstream.DownloadView
+	stopErr    error
+	stopAllErr error
+	onStopAll  func()
+	stoppedIDs []string
+	stopAllCnt int
+}
+
+func (f *fakeDownloadsSeeding) StopSeedingJob(_ context.Context, id string) (torrentstream.DownloadView, error) {
+	f.stoppedIDs = append(f.stoppedIDs, id)
+	if f.stopErr != nil {
+		return torrentstream.DownloadView{}, f.stopErr
+	}
+	return f.stopView, nil
+}
+
+func (f *fakeDownloadsSeeding) StopAllSeeding(_ context.Context) error {
+	f.stopAllCnt++
+	if f.onStopAll != nil {
+		f.onStopAll()
+	}
+	return f.stopAllErr
+}
+
+func TestDownloadsStopSeedingEndpointAndConfigLinkage(t *testing.T) {
+	const validID = "2222333344445555666677778888999900001111"
+	const missingID = "fedcba9876543210fedcba9876543210fedcba98"
+
+	// Legacy fakeDownloads without DownloadsSeedingAPI returns 409 Conflict.
+	envLegacy := newEnv(t)
+	rec := envLegacy.do(t, http.MethodPost, "/api/downloads/"+validID+"/stop-seeding", "")
+	assert.Equal(t, http.StatusConflict, rec.Code)
+
+	// Seeding-capable downloader: 400 invalid hash, 200 idempotent preserving uploadedBytes, 409 non-done, 404 missing.
+	seed := &fakeDownloadsSeeding{
+		stopView: torrentstream.DownloadView{
+			Download:      store.Download{ID: validID, State: store.DownloadDone},
+			Phase:         "done",
+			Seeding:       false,
+			UploadedBytes: 123456,
+		},
+	}
+	env := newEnv(t)
+	var persistedBeforeStop bool
+	seed.onStopAll = func() {
+		persistedBeforeStop = env.store.TorrentConfig().DisableSeedAfterDownload
+	}
+	h := New(Deps{
+		Store:              env.store,
+		Player:             env.player,
+		Sources:            env.sources,
+		SourcePlugin:       env.pluginSvc,
+		Torrent:            env.torrent,
+		Downloads:          seed,
+		TorrentCacheDir:    "/data/nagare/cache/torrent",
+		DefaultDownloadDir: "/home/you/Downloads/nagare",
+	})
+	mux := http.NewServeMux()
+	h.Register(mux)
+	do := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, req)
+		return rr
+	}
+
+	rec = do(http.MethodPost, "/api/downloads/bad-id/stop-seeding", "")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = do(http.MethodPost, "/api/downloads/"+validID+"/stop-seeding", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"uploadedBytes":123456`)
+	assert.NotContains(t, rec.Body.String(), `"seeding":true`)
+
+	// Second call remains 200 idempotent.
+	rec = do(http.MethodPost, "/api/downloads/"+validID+"/stop-seeding", "")
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	seed.stopErr = errs.New(errs.CategoryConflict, "transfer.stop_seeding", "当前任务尚未完成下载", "")
+	rec = do(http.MethodPost, "/api/downloads/"+validID+"/stop-seeding", "")
+	assert.Equal(t, http.StatusConflict, rec.Code)
+
+	seed.stopErr = errs.New(errs.CategoryFS, "transfer.stop_seeding", "找不到这条下载", "")
+	rec = do(http.MethodPost, "/api/downloads/"+missingID+"/stop-seeding", "")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// Setting seedAfterDownload=false persists state.json FIRST, then calls StopAllSeeding.
+	settings := h.TorrentSettings()
+	assert.Equal(t, true, settings["seedAfterDownload"])
+	assert.Equal(t, false, settings["seeding"])
+
+	rec = do(http.MethodPost, "/api/torrent/config", `{"seedAfterDownload":true}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, 0, seed.stopAllCnt, "enabling must not stop seeding")
+	assert.Contains(t, rec.Body.String(), `"seedAfterDownload":true`)
+
+	rec = do(http.MethodPost, "/api/torrent/config", `{"seedAfterDownload":false}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, 1, seed.stopAllCnt)
+	assert.True(t, persistedBeforeStop, "state.json must be persisted before StopAllSeeding runs")
+	assert.True(t, env.store.TorrentConfig().DisableSeedAfterDownload)
+	assert.Contains(t, rec.Body.String(), `"seedAfterDownload":false`)
+	assert.Contains(t, rec.Body.String(), `"seeding":false`)
+}

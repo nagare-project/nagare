@@ -205,6 +205,12 @@ func goldenDownloads() []torrentstream.DownloadView {
 			State: store.DownloadDownloading, Size: 12 << 30, AddedAt: added - 900_000,
 		}, BytesDone: 4 << 30, Phase: "paused", ErrorCode: "ERR_DISK_FULL", PendingAction: "pausing",
 			CanPause: true, CanResume: true, CanSelect: true, SelectionRev: 2, Exported: true},
+		{Download: store.Download{
+			ID:    "2222333344445555666677778888999900001111",
+			Title: "[ANi] Example Show - 02", Name: "[ANi] Example Show - 02.mp4", Root: "/home/viewer/Downloads/nagare",
+			State: store.DownloadDone, Size: 500 << 20, AddedAt: added - 3_600_000, CompletedAt: added - 1_200_000,
+		}, BytesDone: 500 << 20, Peers: 5, Phase: "done",
+			Seeding: true, UpRate: 256_000, UploadedBytes: 120 << 20, CanStopSeeding: true},
 	}
 }
 

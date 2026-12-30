@@ -121,6 +121,7 @@ func TestTorrentConfigDefaultsWhenNeverSet(t *testing.T) {
 	c := s.TorrentConfig()
 	assert.True(t, c.PortForwarding, "未配置时端口映射应为默认开")
 	assert.False(t, c.Seeding, "持续做种默认关")
+	assert.False(t, c.DisableSeedAfterDownload, "下载完成后持续做种默认开启")
 	assert.False(t, c.DisableAutoUpdateTrackers, "自动更新 tracker 默认开启")
 	assert.Empty(t, c.PeerFilterRuleURL)
 	assert.Equal(t, defaultListenPort, c.ListenPort)
@@ -133,6 +134,7 @@ func TestTorrentConfigExplicitFalseSurvivesReload(t *testing.T) {
 	got, err := s.UpdateTorrentConfig(func(c *TorrentConfig) {
 		c.PortForwarding = false
 		c.Seeding = true
+		c.DisableSeedAfterDownload = true
 		c.ListenPort = 51413
 		c.Trackers = []string{"udp://tracker.example:6969"}
 		c.DisableAutoUpdateTrackers = true
@@ -140,16 +142,53 @@ func TestTorrentConfigExplicitFalseSurvivesReload(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, got.PortForwarding)
+	assert.True(t, got.DisableSeedAfterDownload)
 
 	reopened, err := Open(path)
 	require.NoError(t, err)
 	c := reopened.TorrentConfig()
 	assert.False(t, c.PortForwarding, "显式关掉的开关不能被默认值覆盖")
 	assert.True(t, c.Seeding)
+	assert.True(t, c.DisableSeedAfterDownload)
 	assert.Equal(t, 51413, c.ListenPort)
 	assert.Equal(t, []string{"udp://tracker.example:6969"}, c.Trackers)
 	assert.True(t, c.DisableAutoUpdateTrackers)
 	assert.Equal(t, "https://example.com/peers.txt", c.PeerFilterRuleURL)
+}
+
+func TestTorrentConfigLegacyStateEnablesSeedAfterDownload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	legacy := `{
+		"schemaVersion": 2,
+		"folders": [],
+		"hashes": {},
+		"bindings": {},
+		"progress": {},
+		"associations": {},
+		"torrent": {
+			"seeding": false,
+			"portForwarding": true,
+			"listenPort": 47850
+		}
+	}`
+	require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600))
+
+	reopened, err := Open(path)
+	require.NoError(t, err)
+	c := reopened.TorrentConfig()
+	assert.False(t, c.Seeding, "legacy seeding field must be preserved")
+	assert.False(t, c.DisableSeedAfterDownload, "missing disableSeedAfterDownload must default to enabled")
+	assert.True(t, c.PortForwarding)
+	assert.Equal(t, 47850, c.ListenPort)
+
+	// Re-persisting zero value must omit disableSeedAfterDownload for rollback safety.
+	_, err = reopened.UpdateTorrentConfig(func(c *TorrentConfig) {
+		c.ListenPort = 47851
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "disableSeedAfterDownload")
 }
 
 // 读出来的 Trackers 是副本：调用方改它不能影响 store 里的状态。

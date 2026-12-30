@@ -114,10 +114,10 @@ index febba96..ef68dae 100644
                          current_file.index, current_file.fi.relative_filename, pos, &err
 diff --git a/crates/librqbit/src/storage/filesystem/fd_pool.rs b/crates/librqbit/src/storage/filesystem/fd_pool.rs
 new file mode 100644
-index 0000000..2247755
+index 0000000..5473198
 --- /dev/null
 +++ b/crates/librqbit/src/storage/filesystem/fd_pool.rs
-@@ -0,0 +1,1222 @@
+@@ -0,0 +1,1236 @@
 +use std::{
 +    collections::{HashMap, HashSet},
 +    fs::File,
@@ -426,8 +426,15 @@ index 0000000..2247755
 +                drop(g);
 +                drop(evicted);
 +                #[cfg(windows)]
-+                if should_mark {
-+                    let _ = super::sparse::mark_file_sparse(&file_arc);
++                if should_mark && !super::sparse::mark_file_sparse(&file_arc) {
++                    let os_error = std::io::Error::last_os_error();
++                    tracing::warn!(
++                        scope_id = key.scope_id,
++                        storage_gen = key.storage_gen,
++                        file_idx = key.file_idx,
++                        %os_error,
++                        "FSCTL_SET_SPARSE failed on cached pooled file handle"
++                    );
 +                }
 +                #[cfg(not(windows))]
 +                let _ = should_mark;
@@ -502,8 +509,15 @@ index 0000000..2247755
 +        let file = open_fn()?;
 +
 +        #[cfg(windows)]
-+        if mark_sparse {
-+            let _ = super::sparse::mark_file_sparse(&file);
++        if mark_sparse && !super::sparse::mark_file_sparse(&file) {
++            let os_error = std::io::Error::last_os_error();
++            tracing::warn!(
++                scope_id = key.scope_id,
++                storage_gen = key.storage_gen,
++                file_idx = key.file_idx,
++                %os_error,
++                "FSCTL_SET_SPARSE failed on newly opened pooled file handle"
++            );
 +        }
 +
 +        let mut displaced: Option<Arc<File>> = None;
