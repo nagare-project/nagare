@@ -939,12 +939,23 @@ func TestReproStreaming_TailProbeNotCriticalAndStreamOverwrite400(t *testing.T) 
 		tailBlackhole.waitForPieceRequest(t, ctx, lastPiece)
 		close(rescuerGate)
 
-		require.Eventually(t, func() bool {
+		if !assert.Eventually(t, func() bool {
 			tailMu.Lock()
 			n := len(tailData)
 			tailMu.Unlock()
 			return n == 74
-		}, 15*time.Second, 100*time.Millisecond, "tail probe was never rescued")
+		}, 15*time.Second, 100*time.Millisecond, "tail probe was never rescued") {
+			bhReqs, bhSent, _ := tailBlackhole.snapshot()
+			rsReqs, rsSent, _ := tailRescuer.snapshot()
+			bhConns, bhDiscs := tailBlackhole.connectionStats()
+			rsConns, rsDiscs := tailRescuer.connectionStats()
+			bits, _, _ := proc.Client().Haves(ctx, proc.BaseURL(), V2ScopeStream, tid)
+			tailMu.Lock()
+			n := len(tailData)
+			tailMu.Unlock()
+			t.Fatalf("tail probe debug: tailLen=%d lastPieceHave=%v bh(reqs=%d sent=%d conns=%d discs=%d) rs(reqs=%d sent=%d conns=%d discs=%d)",
+				n, hasBit(bits, lastPiece), len(bhReqs), bhSent, bhConns, bhDiscs, len(rsReqs), rsSent, rsConns, rsDiscs)
+		}
 
 		tailMu.Lock()
 		gotTail := append([]byte(nil), tailData...)
@@ -1127,7 +1138,9 @@ func TestAcceptanceStreaming_AttemptEpochDropsLatePoisonChunkAndKeepsHonestPeer(
 	peerBGate := make(chan struct{})
 	latePoisonGate := make(chan struct{})
 	latePoisonSent := make(chan struct{})
+	peerBJoined := make(chan struct{})
 	var latePoisonSentOnce sync.Once
+	var peerBJoinedOnce sync.Once
 	var peerAP0Begin0Count atomic.Int32
 	var peerBDelayedQueued atomic.Bool
 	var latePoisonReleased sync.Once
@@ -1144,9 +1157,10 @@ func TestAcceptanceStreaming_AttemptEpochDropsLatePoisonChunkAndKeepsHonestPeer(
 		if req.Index == 0 && req.Begin == poisonDelayChunk && peerAP0Begin0Count.Load() >= 2 {
 			return reproRequestOutcome{send: true, sendGate: latePoisonSent}
 		}
-		// Pace peer-A slightly on its first chunk batch (delay 120ms) so peer-B joins coop mode on chunk 4..7 before peer-A finishes all 16 chunks.
+		// Deterministically hold peer-A's epoch-0 chunks 0..3 completion until peer-B has joined
+		// and queued delayed poison chunk 7 (no sleep/timing race).
 		if req.Index == 0 && peerAP0Begin0Count.Load() == 1 && !peerBDelayedQueued.Load() {
-			return reproRequestOutcome{send: true, delay: 120 * time.Millisecond}
+			return reproRequestOutcome{send: true, sendGate: peerBJoined}
 		}
 		return reproRequestOutcome{send: true}
 	})
@@ -1157,6 +1171,7 @@ func TestAcceptanceStreaming_AttemptEpochDropsLatePoisonChunkAndKeepsHonestPeer(
 		}
 		if req.Begin == poisonDelayChunk && !peerBDelayedQueued.Load() {
 			peerBDelayedQueued.Store(true)
+			peerBJoinedOnce.Do(func() { close(peerBJoined) })
 			return reproRequestOutcome{
 				send:     true,
 				corrupt:  true,

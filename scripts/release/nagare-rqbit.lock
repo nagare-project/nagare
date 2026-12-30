@@ -7,7 +7,7 @@ upstream_commit=4309d38769ef93f6ee4f01a1ab147009a197fa8f
 rust_toolchain=1.100.1
 
 patch_1_file=0001-prioritize-playback-stream.patch
-patch_1_sha256=e12ee22d6370d14b6b737b13c7b9000d80372af2e9847e7f8d96bb8b7ca6ff93
+patch_1_sha256=9eeda12af7d6671d06e29ab4171cd4da0b0e1fdf1c255ca379846deaa96ae9d0
 patch_2_file=0002-restricted-http-router.patch
 patch_2_sha256=93c3786612b6df0a34f23fd15f8054d9b15bc0ee670ef785730c6eb2612dc4a4
 patch_3_file=0003-bounded-fd-pool.patch
