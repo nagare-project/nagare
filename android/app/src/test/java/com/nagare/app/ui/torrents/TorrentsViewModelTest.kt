@@ -235,7 +235,7 @@ class TorrentsViewModelTest {
                     request.method == "POST" && path == "/api/torrent/config" -> {
                         lastConfigBody = request.body.readUtf8()
                         currentDir.add("/storage/new-anime")
-                        jsonOk("""{"enabled":true,"seeding":true,"trackers":["udp://t.example"],"useDefaultTrackers":true,"portForwarding":false,"listenPort":6881,"downloadDir":"/storage/new-anime"}""")
+                        jsonOk("""{"enabled":true,"seeding":true,"seedAfterDownload":true,"trackers":["udp://t.example"],"useDefaultTrackers":true,"portForwarding":false,"listenPort":6881,"downloadDir":"/storage/new-anime"}""")
                     }
                     request.method == "GET" && path == "/api/library" -> jsonOk("""{"folders":[],"clusters":[],"continueWatching":[]}""")
                     else -> jsonError(404, "unexpected $path")
@@ -275,6 +275,7 @@ class TorrentsViewModelTest {
 
         assertTrue(lastConfigBody.contains(""""downloadDir":"/storage/new-anime""""))
         assertTrue(lastConfigBody.contains(""""seeding":true"""))
+        assertTrue(lastConfigBody.contains(""""seedAfterDownload":true"""))
         assertTrue(lastConfigBody.contains(""""listenPort":6881"""))
         assertEquals("/storage/new-anime", vm.uiState.value.downloadDir)
         assertNull(vm.uiState.value.dirDialogError)
@@ -362,6 +363,155 @@ class TorrentsViewModelTest {
         }
     }
 
+    @Test
+    fun seedingTaskUsesFastPollingAndStopSeedingReturnsToIdlePolling() = runTest(testDispatcher) {
+        val seedingFlag = AtomicBoolean(true)
+        val downloadsCalls = AtomicInteger(0)
+        val stopSeedingCalls = AtomicInteger(0)
+        val taskId = "2222333344445555666677778888999900001111"
+
+        fun taskJson(): String = if (seedingFlag.get()) {
+            """{"id":"$taskId","title":"Show 02","state":"done","phase":"done","size":524288000,"bytesDone":524288000,"peers":5,"seeding":true,"upRate":256000,"uploadedBytes":125829120,"canStopSeeding":true}"""
+        } else {
+            """{"id":"$taskId","title":"Show 02","state":"done","phase":"done","size":524288000,"bytesDone":524288000,"peers":0,"seeding":false,"upRate":0,"uploadedBytes":125829120,"canStopSeeding":false}"""
+        }
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    request.method == "GET" && path == "/api/torrent/status" ->
+                        jsonOk("""{"active":false,"phase":"idle"}""")
+                    request.method == "GET" && path == "/api/downloads" -> {
+                        downloadsCalls.incrementAndGet()
+                        jsonOk("""{"dir":"/dl","downloads":[${taskJson()}]}""")
+                    }
+                    request.method == "POST" && path == "/api/downloads/$taskId/stop-seeding" -> {
+                        stopSeedingCalls.incrementAndGet()
+                        seedingFlag.set(false)
+                        jsonOk("""{"download":${taskJson()}}""")
+                    }
+                    request.method == "GET" && path == "/api/settings" -> jsonOk(settingsJson(downloadDir = "/dl"))
+                    request.method == "GET" && path == "/api/library" -> jsonOk("""{"folders":[],"clusters":[],"continueWatching":[]}""")
+                    else -> jsonError(404, "unexpected $path")
+                }
+            }
+        }
+
+        val vm = TorrentsViewModel(
+            apiClient = apiClient,
+            statusPollMs = 1_500L,
+            downloadsActivePollMs = 2_000L,
+            downloadsIdlePollMs = 10_000L,
+        )
+        try {
+            runCurrent()
+            awaitCondition { !vm.uiState.value.loading }
+            assertEquals(1, downloadsCalls.get())
+            assertEquals(0, vm.uiState.value.activeCount)
+            assertEquals(1, vm.uiState.value.doneCount)
+            assertEquals(0, vm.uiState.value.clearableDoneCount)
+            assertFalse(TorrentsViewModel.isTaskActive(vm.uiState.value.downloads.single()))
+            assertTrue(TorrentsViewModel.shouldFastPollDownloads(vm.uiState.value.downloads))
+
+            vm.setPollingActive(true)
+            advanceTimeBy(2_000L)
+            runCurrent()
+            awaitCondition { downloadsCalls.get() == 2 }
+
+            vm.stopDownloadSeeding(taskId)
+            runCurrent()
+            awaitCondition { stopSeedingCalls.get() == 1 && vm.uiState.value.stoppingSeedingIds.isEmpty() }
+
+            val stoppedTask = vm.uiState.value.downloads.single()
+            assertFalse(stoppedTask.seeding)
+            assertFalse(stoppedTask.canStopSeeding)
+            assertEquals(0L, stoppedTask.upRate)
+            assertEquals(125829120L, stoppedTask.uploadedBytes)
+            assertEquals(1, vm.uiState.value.clearableDoneCount)
+            assertFalse(TorrentsViewModel.shouldFastPollDownloads(vm.uiState.value.downloads))
+
+            val callsAfterStop = downloadsCalls.get()
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(callsAfterStop, downloadsCalls.get())
+
+            advanceTimeBy(8_000L)
+            runCurrent()
+            awaitCondition { downloadsCalls.get() == callsAfterStop + 1 }
+        } finally {
+            vm.setPollingActive(false)
+        }
+    }
+
+    @Test
+    fun clearCompletedSkipsSeedingTasksAndRetainsFailedDeletes() = runTest(testDispatcher) {
+        val deletedIds = Collections.synchronizedList(mutableListOf<String>())
+        val deletedDone1 = AtomicBoolean(false)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    request.method == "GET" && path == "/api/torrent/status" ->
+                        jsonOk("""{"active":false,"phase":"idle"}""")
+                    request.method == "GET" && path == "/api/downloads" -> {
+                        val done1Json = if (deletedDone1.get()) {
+                            ""
+                        } else {
+                            """{"id":"done-1","title":"Done 1","state":"done","phase":"done","seeding":false},"""
+                        }
+                        jsonOk(
+                            """
+                            {
+                              "dir": "/dl",
+                              "downloads": [
+                                {"id":"done-seeding","title":"Seeding","state":"done","phase":"done","seeding":true,"canStopSeeding":true},
+                                $done1Json
+                                {"id":"done-2","title":"Done 2","state":"done","phase":"done","seeding":false},
+                                {"id":"active-1","title":"Active","state":"downloading","phase":"downloading"}
+                              ]
+                            }
+                            """.trimIndent(),
+                        )
+                    }
+                    request.method == "DELETE" && path == "/api/downloads/done-1" -> {
+                        deletedIds.add("done-1")
+                        deletedDone1.set(true)
+                        jsonOk("""{"deleted":true}""")
+                    }
+                    request.method == "DELETE" && path == "/api/downloads/done-2" -> {
+                        deletedIds.add("done-2")
+                        jsonError(500, "模拟删除失败")
+                    }
+                    request.method == "DELETE" -> {
+                        deletedIds.add(path)
+                        jsonError(500, "unexpected delete $path")
+                    }
+                    request.method == "GET" && path == "/api/settings" -> jsonOk(settingsJson(downloadDir = "/dl"))
+                    request.method == "GET" && path == "/api/library" -> jsonOk("""{"folders":[],"clusters":[],"continueWatching":[]}""")
+                    else -> jsonError(404, "unexpected $path")
+                }
+            }
+        }
+
+        val vm = TorrentsViewModel(apiClient)
+        runCurrent()
+        awaitCondition { !vm.uiState.value.loading }
+        assertEquals(2, vm.uiState.value.clearableDoneCount)
+
+        vm.clearCompleted()
+        runCurrent()
+        awaitCondition { !vm.uiState.value.clearingCompleted && vm.uiState.value.removingIds.isEmpty() }
+
+        assertEquals(listOf("done-1", "done-2"), deletedIds)
+        assertEquals(
+            listOf("done-seeding", "done-2", "active-1"),
+            vm.uiState.value.downloads.map { it.id },
+        )
+        assertEquals("已清空 1 条已完成记录，1 条失败", vm.uiState.value.toastMessage)
+    }
+
     private fun installStandardDispatcher(downloadsJson: String) {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -390,6 +540,7 @@ class TorrentsViewModelTest {
           "torrent": {
             "enabled": true,
             "seeding": true,
+            "seedAfterDownload": true,
             "trackers": ["udp://t.example"],
             "useDefaultTrackers": true,
             "portForwarding": false,
