@@ -257,3 +257,72 @@ func TestStoreMigrateV1ToV2AndReadOnlyV1Compatibility(t *testing.T) {
 	assert.Equal(t, int64(234567), got.BytesDone)
 	assert.Equal(t, int64(987654), got.TotalBytes)
 }
+
+func TestStoreReadOnlyToleratesV3SchemaPrecursor(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rw, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	_, err = rw.CreateJob(ctx, Job{
+		ID:         "job-v3-ro",
+		InfoHash:   "2222222222222222222222222222222222222222",
+		SourceKind: "magnet",
+		SourceRef:  "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+		Title:      "V3 Precursor Job",
+		Root:       tmp,
+		Staging:    filepath.Join(tmp, "staging", "job-v3-ro"),
+		Phase:      PhaseDone,
+		Wanted:     WantedRun,
+	}, nil)
+	require.NoError(t, err)
+	_, err = rw.db.Exec(`ALTER TABLE jobs ADD COLUMN seeding INTEGER NOT NULL DEFAULT 0`)
+	require.NoError(t, err)
+	_, err = rw.db.Exec(`ALTER TABLE jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0`)
+	require.NoError(t, err)
+	_, err = rw.db.Exec(`UPDATE jobs SET seeding = 1, uploaded_bytes = 4096 WHERE id = 'job-v3-ro'`)
+	require.NoError(t, err)
+	_, err = rw.db.Exec(`PRAGMA user_version = 3`)
+	require.NoError(t, err)
+	require.NoError(t, rw.Close())
+
+	ro, err := OpenStore(tmp, true)
+	require.NoError(t, err)
+	assert.True(t, ro.hasSeedingCols)
+
+	got, ok, err := ro.GetJob(ctx, "job-v3-ro")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, got.Seeding)
+	assert.Equal(t, int64(4096), got.UploadedBytes)
+	require.NoError(t, ro.Close())
+
+	// Writable precursor open must also tolerate user_version=3 without migrating/downgrading.
+	rwV3, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = rwV3.Close() }()
+	assert.True(t, rwV3.hasSeedingCols)
+	var ver int
+	require.NoError(t, rwV3.db.QueryRow("PRAGMA user_version").Scan(&ver))
+	assert.Equal(t, 3, ver, "user_version must not be downgraded")
+
+	gotRW, ok, err := rwV3.GetJob(ctx, "job-v3-ro")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, gotRW.Seeding)
+	assert.Equal(t, int64(4096), gotRW.UploadedBytes)
+
+	created, err := rwV3.CreateJob(ctx, Job{
+		ID:         "job-v3-new",
+		InfoHash:   "3333333333333333333333333333333333333333",
+		SourceKind: "magnet",
+		SourceRef:  "magnet:?xt=urn:btih:3333333333333333333333333333333333333333",
+		Title:      "New Job On V3 DB",
+		Root:       tmp,
+		Staging:    filepath.Join(tmp, "staging", "job-v3-new"),
+		Phase:      PhasePaused,
+		Wanted:     WantedPause,
+	}, nil)
+	require.NoError(t, err)
+	assert.False(t, created.Seeding)
+	assert.Zero(t, created.UploadedBytes)
+}
