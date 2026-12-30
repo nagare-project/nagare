@@ -1,0 +1,604 @@
+diff --git a/crates/librqbit/src/dht_utils.rs b/crates/librqbit/src/dht_utils.rs
+index f2f35d0..c4b05f2 100644
+--- a/crates/librqbit/src/dht_utils.rs
++++ b/crates/librqbit/src/dht_utils.rs
+@@ -7,11 +7,18 @@ use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
+ use tracing::{Instrument, debug, debug_span};
+ 
+ use crate::{
+-    peer_connection::PeerConnectionOptions, peer_info_reader, spawn_utils::BlockingSpawner,
++    peer_connection::PeerConnectionOptions,
++    peer_info_reader::{self, BadMetadata},
++    spawn_utils::BlockingSpawner,
+     stream_connect::StreamConnector,
++    torrent_state::live::peer::stats::atomic::backoff,
+ };
+ use librqbit_core::hash_id::Id20;
+ 
++/// How many peers that already failed may be tried at once, so that they never keep the addresses
++/// that were not tried yet waiting.
++const MAX_CONCURRENT_RETRIES: usize = 32;
++
+ #[derive(Debug)]
+ #[allow(clippy::large_enum_variant)]
+ pub enum ReadMetainfoResult<Rx> {
+@@ -40,12 +47,18 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
+     let mut addrs = addrs_stream;
+ 
+     let semaphore = tokio::sync::Semaphore::new(128);
++    let retries = tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES);
+ 
+-    let read_info_guarded = |addr| {
++    let read_info_once = |addr, is_retry: bool| {
+         let semaphore = &semaphore;
++        let retries = &retries;
+         let connector = connector.clone();
+         let client_name_and_version = client_name_and_version.clone();
+         async move {
++            let _retry = match is_retry {
++                true => Some(retries.acquire().await?),
++                false => None,
++            };
+             let token = semaphore.acquire().await?;
+             let ret = peer_info_reader::read_metainfo_from_peer(
+                 addr,
+@@ -66,6 +79,30 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
+         }
+     };
+ 
++    let read_info_guarded = |addr| {
++        let read_info_once = &read_info_once;
++        async move {
++            let mut delays = backoff();
++            let mut is_retry = false;
++            loop {
++                let error = match read_info_once(addr, is_retry).await {
++                    Ok(found) => return Ok(found),
++                    Err(error) => error,
++                };
++                if error.is::<BadMetadata>() {
++                    return Err(error);
++                }
++                // No connection slot is held while waiting.
++                let Some(delay) = delays.next() else {
++                    return Err(error);
++                };
++                debug!(?delay, "will retry metadata read: {error:#}");
++                tokio::time::sleep(delay).await;
++                is_retry = true;
++            }
++        }
++    };
++
+     let mut unordered = FuturesUnordered::new();
+ 
+     for a in initial_addrs {
+diff --git a/crates/librqbit/src/peer_info_reader/mod.rs b/crates/librqbit/src/peer_info_reader/mod.rs
+index 94fcb87..63a0521 100644
+--- a/crates/librqbit/src/peer_info_reader/mod.rs
++++ b/crates/librqbit/src/peer_info_reader/mod.rs
+@@ -30,6 +30,16 @@ use crate::{
+     stream_connect::{ConnectionKind, StreamConnector},
+ };
+ 
++/// The peer sent a complete info dictionary that is of no use: asking it again will not help.
++#[derive(Debug, thiserror::Error)]
++pub(crate) enum BadMetadata {
++    #[error("info checksum invalid")]
++    Checksum,
++    #[error("error deserializing the info dictionary: {0}")]
++    Deserialize(bencode::DeserializeError),
++}
++
++/// Fails with [`BadMetadata`] if the peer is not worth asking again.
+ pub(crate) async fn read_metainfo_from_peer(
+     addr: SocketAddr,
+     peer_id: Id20,
+@@ -39,9 +49,8 @@ pub(crate) async fn read_metainfo_from_peer(
+     connector: Arc<StreamConnector>,
+     client_name_and_version: String,
+ ) -> anyhow::Result<TorrentAndInfoBytes> {
+-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
+-        Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
+-    >();
++    let (result_tx, result_rx) =
++        tokio::sync::oneshot::channel::<Result<TorrentAndInfoBytes, BadMetadata>>();
+     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
+     let handler = Handler {
+         addr,
+@@ -66,6 +75,8 @@ pub(crate) async fn read_metainfo_from_peer(
+     let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
+ 
+     tokio::select! {
++        // A result wins over the end of the connection it came from.
++        biased;
+         result = result_reader => Ok(result??),
+         whatever = connection_runner => match whatever {
+             Ok(_) => anyhow::bail!("connection runner completed first"),
+@@ -108,11 +119,8 @@ impl HandlerLocked {
+             CHUNK_SIZE as usize
+         }
+     }
+-    fn record_piece(
+-        &mut self,
+-        d: &UtMetadataData<ByteBuf>,
+-        info_hash: &Id20,
+-    ) -> anyhow::Result<bool> {
++    /// Whether the info dictionary is complete.
++    fn record_piece(&mut self, d: &UtMetadataData<ByteBuf>) -> anyhow::Result<bool> {
+         let piece = d.piece();
+         if piece as usize >= self.total_pieces {
+             anyhow::bail!("wrong index");
+@@ -133,17 +141,7 @@ impl HandlerLocked {
+         d.copy_to_slice(&mut self.buffer[offset..offset + d.len()]);
+         self.received_pieces[piece as usize] = true;
+ 
+-        if self.received_pieces.iter().all(|p| *p) {
+-            // check metadata
+-            let mut hash = Sha1::new();
+-            hash.update(&self.buffer);
+-            if hash.finish() != info_hash.0 {
+-                anyhow::bail!("info checksum invalid");
+-            }
+-            Ok(true)
+-        } else {
+-            Ok(false)
+-        }
++        Ok(self.received_pieces.iter().all(|p| *p))
+     }
+ }
+ 
+@@ -153,11 +151,8 @@ struct Handler {
+     addr: SocketAddr,
+     info_hash: Id20,
+     writer_tx: UnboundedSender<WriterRequest>,
+-    result_tx: Mutex<
+-        Option<
+-            tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
+-        >,
+-    >,
++    result_tx:
++        Mutex<Option<tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, BadMetadata>>>>,
+     locked: RwLock<Option<HandlerLocked>>,
+     client_name_and_version: String,
+ }
+@@ -189,19 +184,25 @@ impl PeerConnectionHandler for Handler {
+                 .write()
+                 .as_mut()
+                 .unwrap()
+-                .record_piece(&utdata, &self.info_hash)?;
++                .record_piece(&utdata)?;
+             if piece_ready {
+                 let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
+-                let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
+-                    .map(|i| {
+-                        use clone_to_owned::CloneToOwned;
+-                        i.clone_to_owned(Some(&buf))
+-                    })
+-                    .map_err(|e| {
+-                        trace!("error deserializing TorrentMetaV1Info: {e:#}");
+-                        e.into_kind()
+-                    })
+-                    .map(|i| (i, ByteBufOwned(buf)));
++                let mut hash = Sha1::new();
++                hash.update(&buf);
++                let info = if hash.finish() == self.info_hash.0 {
++                    from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
++                        .map(|i| {
++                            use clone_to_owned::CloneToOwned;
++                            i.clone_to_owned(Some(&buf))
++                        })
++                        .map_err(|e| {
++                            trace!("error deserializing TorrentMetaV1Info: {e:#}");
++                            BadMetadata::Deserialize(e.into_kind())
++                        })
++                        .map(|i| (i, ByteBufOwned(buf)))
++                } else {
++                    Err(BadMetadata::Checksum)
++                };
+ 
+                 self.result_tx
+                     .lock()
+diff --git a/crates/librqbit/src/session.rs b/crates/librqbit/src/session.rs
+index 9099869..d3858d3 100644
+--- a/crates/librqbit/src/session.rs
++++ b/crates/librqbit/src/session.rs
+@@ -5,7 +5,7 @@ use std::{
+     net::SocketAddr,
+     path::{Component, Path, PathBuf},
+     sync::{
+-        Arc,
++        Arc, Weak,
+         atomic::{AtomicUsize, Ordering},
+     },
+     time::Duration,
+@@ -155,6 +155,7 @@ pub struct Session {
+     _disable_upload: bool,
+     pub ipv4_only: bool,
+     pub peer_limit: Option<usize>,
++    pub(crate) global_peer_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+     client_name_and_version: String,
+ }
+ 
+@@ -479,6 +480,9 @@ pub struct SessionOptions {
+     /// Default peer limit per torrent.
+     pub peer_limit: Option<usize>,
+ 
++    /// Optional session-wide cap on live peer connections across all torrents.
++    pub global_peer_limit: Option<usize>,
++
+     #[cfg(feature = "disable-upload")]
+     pub disable_upload: bool,
+ 
+@@ -525,6 +529,7 @@ impl Default for SessionOptions {
+             allowlist_url: None,
+             trackers: HashSet::new(),
+             peer_limit: None,
++            global_peer_limit: None,
+             #[cfg(feature = "disable-upload")]
+             disable_upload: false,
+             disable_local_service_discovery: false,
+@@ -838,6 +843,9 @@ impl Session {
+                 trackers: opts.trackers,
+                 disable_trackers: opts.disable_trackers,
+                 peer_limit: opts.peer_limit,
++                global_peer_semaphore: opts
++                    .global_peer_limit
++                    .map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.max(1)))),
+                 client_name_and_version,
+ 
+                 #[cfg(feature = "disable-upload")]
+@@ -945,30 +953,39 @@ impl Session {
+         .boxed()
+     }
+ 
++    /// Read the handshake of an incoming connection and find the torrent it is for.
++    ///
++    /// Only holds a [`Weak`] reference to the session while waiting on the peer: a
++    /// connection that stays silent must not keep a dropped session (and all its
++    /// tasks) alive until the handshake times out.
+     async fn check_incoming_connection(
+-        self: Arc<Self>,
++        session: Weak<Self>,
+         addr: SocketAddr,
+         kind: ConnectionKind,
+         mut reader: BoxAsyncReadVectored,
+         writer: BoxAsyncWrite,
+     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
+-        let hs_timeout = crate::peer_connection::handshake_timeout(&self.peer_opts);
+-
+-        let incoming_ip = addr.ip();
+-        if self.blocklist.has(incoming_ip) {
+-            self.stats
+-                .counters
+-                .blocked_incoming
+-                .fetch_add(1, Ordering::Relaxed);
+-            bail!("Incoming ip {incoming_ip} is in blocklist");
+-        }
+-        if self.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
+-            self.stats
+-                .counters
+-                .blocked_incoming
+-                .fetch_add(1, Ordering::Relaxed);
+-            bail!("Incoming ip {incoming_ip} is not in allowlist");
+-        }
++        let (hs_timeout, peer_id) = {
++            let this = session.upgrade().context("session is dead")?;
++            let hs_timeout = crate::peer_connection::handshake_timeout(&this.peer_opts);
++
++            let incoming_ip = addr.ip();
++            if this.blocklist.has(incoming_ip) {
++                this.stats
++                    .counters
++                    .blocked_incoming
++                    .fetch_add(1, Ordering::Relaxed);
++                bail!("Incoming ip {incoming_ip} is in blocklist");
++            }
++            if this.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
++                this.stats
++                    .counters
++                    .blocked_incoming
++                    .fetch_add(1, Ordering::Relaxed);
++                bail!("Incoming ip {incoming_ip} is not in allowlist");
++            }
++            (hs_timeout, this.peer_id)
++        };
+ 
+         let mut read_buf = ReadBuf::new();
+         let h = read_buf
+@@ -977,18 +994,20 @@ impl Session {
+             .context("error reading handshake")?;
+         trace!("received handshake from {addr}: {:?}", h);
+ 
+-        if h.peer_id == self.peer_id {
++        if h.peer_id == peer_id {
+             bail!("seems like we are connecting to ourselves, ignoring");
+         }
+ 
+-        let (id, torrent) = self
+-            .db
+-            .read()
+-            .torrents
+-            .iter()
+-            .find(|(_, t)| t.info_hash() == h.info_hash)
+-            .map(|(id, t)| (*id, t.clone()))
+-            .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
++        let (id, torrent) = {
++            let this = session.upgrade().context("session is dead")?;
++            this.db
++                .read()
++                .torrents
++                .iter()
++                .find(|(_, t)| t.info_hash() == h.info_hash)
++                .map(|(id, t)| (*id, t.clone()))
++                .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?
++        };
+ 
+         let live = torrent
+             .live_wait_initializing(Duration::from_secs(5))
+@@ -1016,34 +1035,50 @@ impl Session {
+         let mut futs = FuturesUnordered::new();
+         let session = Arc::downgrade(&self);
+         drop(self);
++        let mut accept_paused_until: Option<tokio::time::Instant> = None;
+ 
+         loop {
++            let paused_until = accept_paused_until;
+             tokio::select! {
+-                r = l.accept(), if futs.len() < max_pending_incoming_handshake_checks => {
++                r = l.accept(), if paused_until.is_none() && futs.len() < max_pending_incoming_handshake_checks => {
+                     match r {
+                         Ok((addr, (read, write))) => {
+                             trace!("accepted connection from {addr}");
+-                            let session = session.upgrade().context("session is dead")?;
+-                            let span = debug_span!(parent: session.rs(), "incoming", addr=%addr);
++                            let span = {
++                                let this = session.upgrade().context("session is dead")?;
++                                debug_span!(parent: this.rs(), "incoming", addr=%addr)
++                            };
+                             futs.push(
+-                                session.check_incoming_connection(addr, A::KIND, Box::new(read), Box::new(write))
+-                                    .map_err(|e| {
+-                                        debug!("error checking incoming connection: {e:#}");
+-                                        e
+-                                    })
+-                                    .instrument(span)
++                                Self::check_incoming_connection(
++                                    session.clone(),
++                                    addr,
++                                    A::KIND,
++                                    Box::new(read),
++                                    Box::new(write),
++                                )
++                                .map_err(|e| {
++                                    debug!("error checking incoming connection: {e:#}");
++                                    e
++                                })
++                                .instrument(span)
+                             );
+                         }
+                         Err(e) => {
+                             warn!("error accepting: {e:#}");
+-                            // Whatever is the reason, ensure we are not stuck trying to
+-                            // accept indefinitely.
+-                            tokio::time::sleep(Duration::from_secs(10)).await;
+-                            continue
++                            // Pause accepting without blocking the select loop so pending
++                            // handshake checks keep being polled.
++                            accept_paused_until =
++                                Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                         }
+                     }
+                 },
+-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
++                _ = tokio::time::sleep_until(paused_until.unwrap_or_else(tokio::time::Instant::now)), if paused_until.is_some() => {
++                    accept_paused_until = None;
++                },
++                // Irrefutable pattern: a failed check must NOT disable this select! branch
++                // and stall all other pending incoming handshakes.
++                Some(checked) = futs.next(), if !futs.is_empty() => {
++                    let Ok((live, checked)) = checked else { continue };
+                     let (addr, kind) = (checked.addr, checked.kind);
+                     if let Err(e) = live.add_incoming_peer(checked) {
+                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
+@@ -2136,4 +2171,92 @@ mod tests {
+         }
+         restarted.stop().await;
+     }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_failed_incoming_handshake_does_not_stall_others() {
++        use super::{ListenerOptions, Session, SessionOptions};
++        use std::time::Duration;
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio::net::TcpStream;
++
++        let dir = tempfile::tempdir().unwrap();
++        let session = Session::new_with_opts(
++            dir.path().to_path_buf(),
++            SessionOptions {
++                dht: None,
++                persistence: None,
++                listen: Some(ListenerOptions {
++                    mode: crate::ListenerMode::TcpOnly,
++                    listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
++                    ..Default::default()
++                }),
++                disable_local_service_discovery: true,
++                ..Default::default()
++            },
++        )
++        .await
++        .unwrap();
++        let listen_addr = session.listen_addr().unwrap();
++
++        let mut handshake = Vec::from(b"\x13BitTorrent protocol");
++        handshake.resize(68, 7);
++        let hangs_up = |mut peer: TcpStream, hs: Vec<u8>| async move {
++            peer.write_all(&hs).await.unwrap();
++            let mut answer = Vec::new();
++            tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut answer))
++                .await
++                .is_ok()
++        };
++
++        let slow = TcpStream::connect(listen_addr).await.unwrap();
++        tokio::time::sleep(Duration::from_millis(200)).await;
++        let failing = TcpStream::connect(listen_addr).await.unwrap();
++        assert!(hangs_up(failing, handshake.clone()).await);
++        assert!(
++            hangs_up(slow, handshake).await,
++            "second pending incoming handshake was stalled by the first failure"
++        );
++        session.stop().await;
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn test_dropped_session_not_kept_alive_by_silent_incoming_connection() {
++        use super::{ListenerOptions, Session, SessionOptions};
++        use std::{sync::Arc, time::Duration};
++        let dir = tempfile::tempdir().unwrap();
++        let session = Session::new_with_opts(
++            dir.path().to_path_buf(),
++            SessionOptions {
++                dht: None,
++                persistence: None,
++                listen: Some(ListenerOptions {
++                    mode: crate::ListenerMode::TcpOnly,
++                    listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
++                    ..Default::default()
++                }),
++                disable_local_service_discovery: true,
++                ..Default::default()
++            },
++        )
++        .await
++        .unwrap();
++        let listen_addr = session.listen_addr().unwrap();
++
++        let _silent_peer = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
++        tokio::time::sleep(Duration::from_millis(200)).await;
++
++        let weak = Arc::downgrade(&session);
++        drop(session);
++
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
++        loop {
++            if weak.upgrade().is_none() {
++                break;
++            }
++            if tokio::time::Instant::now() >= deadline {
++                panic!("dropped session was kept alive by silent incoming connection");
++            }
++            tokio::time::sleep(Duration::from_millis(50)).await;
++        }
++    }
+ }
+diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
+index 3601cc4..7882ae8 100644
+--- a/crates/librqbit/src/torrent_state/live/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/mod.rs
+@@ -216,6 +216,11 @@ pub struct TorrentStateLive {
+     ratelimits: Limits,
+ }
+ 
++struct PeerPermits {
++    _torrent: OwnedSemaphorePermit,
++    _global: Option<OwnedSemaphorePermit>,
++}
++
+ impl TorrentStateLive {
+     pub(super) fn notify_stream_read(&self) {
+         self.new_pieces_notify.notify_waiters();
+@@ -377,7 +382,7 @@ impl TorrentStateLive {
+     ) -> anyhow::Result<AddIncomingPeerResult> {
+         use dashmap::mapref::entry::Entry;
+         let (tx, rx) = unbounded_channel();
+-        let permit = match self.peer_semaphore.clone().try_acquire_owned() {
++        let torrent_permit = match self.peer_semaphore.clone().try_acquire_owned() {
+             Ok(permit) => permit,
+             Err(_) => {
+                 debug!("limit of live peers reached, dropping incoming peer");
+@@ -387,6 +392,29 @@ impl TorrentStateLive {
+                 return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
+             }
+         };
++        let global_permit = if let Some(global_sem) = self
++            .shared
++            .session
++            .upgrade()
++            .and_then(|s| s.global_peer_semaphore.clone())
++        {
++            match global_sem.try_acquire_owned() {
++                Ok(permit) => Some(permit),
++                Err(_) => {
++                    debug!("session-wide global peer limit reached, dropping incoming peer");
++                    self.peers.with_peer(checked_peer.addr, |p| {
++                        atomic_inc(&p.stats.counters.incoming_connections);
++                    });
++                    return Ok(AddIncomingPeerResult::ConcurrencyLimitReached);
++                }
++            }
++        } else {
++            None
++        };
++        let permit = PeerPermits {
++            _torrent: torrent_permit,
++            _global: global_permit,
++        };
+ 
+         let counters = match self.peers.states.entry(checked_peer.addr) {
+             Entry::Occupied(mut occ) => {
+@@ -481,7 +509,7 @@ impl TorrentStateLive {
+         counters: Arc<AtomicPeerCounters>,
+         tx: PeerTx,
+         rx: PeerRx,
+-        permit: OwnedSemaphorePermit,
++        permit: PeerPermits,
+     ) -> crate::Result<()> {
+         let connected_fetched_bytes = counters.fetched_bytes.load(Ordering::Relaxed);
+         let handler = PeerHandler {
+@@ -541,7 +569,7 @@ impl TorrentStateLive {
+     async fn task_manage_outgoing_peer(
+         self: Arc<Self>,
+         addr: SocketAddr,
+-        permit: OwnedSemaphorePermit,
++        permit: PeerPermits,
+     ) -> crate::Result<()> {
+         let state = self;
+         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
+@@ -668,7 +696,20 @@ impl TorrentStateLive {
+                 continue;
+             }
+ 
+-            let permit = state.peer_semaphore.clone().acquire_owned().await?;
++            let global_peer_sem = session.global_peer_semaphore.clone();
++            // The session must not be kept alive while waiting for a peer permit below,
++            // or a dropped session would never be cancelled.
++            drop(session);
++
++            let torrent_permit = state.peer_semaphore.clone().acquire_owned().await?;
++            let global_permit = match global_peer_sem {
++                Some(sem) => Some(sem.acquire_owned().await?),
++                None => None,
++            };
++            let permit = PeerPermits {
++                _torrent: torrent_permit,
++                _global: global_permit,
++            };
+             state.spawn(
+                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
+                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
+diff --git a/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs b/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs
+index ce47bfc..b7f6e70 100644
+--- a/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs
++++ b/crates/librqbit/src/torrent_state/live/peer/stats/atomic.rs
+@@ -54,7 +54,7 @@ const PEER_BACKOFF_MAX_DELAY: Duration = Duration::from_secs(180);
+ const PEER_BACKOFF_TOTAL_DELAY: Duration = Duration::from_secs(86400);
+ const PEER_BACKOFF_FACTOR: f32 = 2.0;
+ 
+-fn backoff() -> ExponentialBackoff {
++pub(crate) fn backoff() -> ExponentialBackoff {
+     ExponentialBuilder::new()
+         .with_min_delay(PEER_BACKOFF_MIN_DELAY)
+         .with_factor(PEER_BACKOFF_FACTOR)

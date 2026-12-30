@@ -1,0 +1,348 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2e685cb..95acb6d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3105,6 +3105,7 @@ dependencies = [
+  "urlencoding",
+  "uuid",
+  "walkdir",
++ "webpki-root-certs",
+  "windows 0.62.2",
+ ]
+ 
+diff --git a/crates/librqbit/Cargo.toml b/crates/librqbit/Cargo.toml
+index 484505b..06b545d 100644
+--- a/crates/librqbit/Cargo.toml
++++ b/crates/librqbit/Cargo.toml
+@@ -27,7 +27,7 @@ default-tls = [
+ ]
+ miri = []
+ prometheus = ["metrics-exporter-prometheus"]
+-rust-tls = ["reqwest/rustls", "sha1w/sha1-ring", "librqbit-core/sha1-ring"]
++rust-tls = ["reqwest/rustls", "sha1w/sha1-ring", "librqbit-core/sha1-ring", "dep:webpki-root-certs"]
+ storage_middleware = ["lru"]
+ storage_examples = []
+ tracing-subscriber-utils = ["tracing-subscriber"]
+@@ -117,6 +117,9 @@ libc.workspace = true
+ [target.'cfg(windows)'.dependencies]
+ windows = { workspace = true, features = ["Win32", "Win32_System", "Win32_System_IO", "Win32_System_Ioctl"] }
+ 
++[target.'cfg(target_os = "android")'.dependencies]
++webpki-root-certs = { version = "1", optional = true }
++
+ [build-dependencies]
+ anyhow.workspace = true
+ 
+diff --git a/crates/librqbit/clippy.toml b/crates/librqbit/clippy.toml
+new file mode 100644
+index 0000000..05c2ad9
+--- /dev/null
++++ b/crates/librqbit/clippy.toml
+@@ -0,0 +1,6 @@
++disallowed-methods = [
++    { path = "reqwest::Client::new", reason = "use crate::http_client::client_builder() (Android TLS policy)" },
++    { path = "reqwest::Client::builder", reason = "use crate::http_client::client_builder() (Android TLS policy)" },
++    { path = "reqwest::ClientBuilder::new", reason = "use crate::http_client::client_builder() (Android TLS policy)" },
++    { path = "reqwest::get", reason = "use crate::http_client::client_builder() (Android TLS policy)" },
++]
+diff --git a/crates/librqbit/src/http_api_client.rs b/crates/librqbit/src/http_api_client.rs
+index e9fe396..1cb4f8b 100644
+--- a/crates/librqbit/src/http_api_client.rs
++++ b/crates/librqbit/src/http_api_client.rs
+@@ -64,7 +64,7 @@ impl HttpApiClient {
+     pub fn new(url: &str) -> anyhow::Result<Self> {
+         Ok(Self {
+             base_url: reqwest::Url::parse(url)?,
+-            client: reqwest::ClientBuilder::new().build()?,
++            client: crate::http_client::client_builder().build()?,
+         })
+     }
+ 
+diff --git a/crates/librqbit/src/http_client.rs b/crates/librqbit/src/http_client.rs
+new file mode 100644
+index 0000000..29cc1a9
+--- /dev/null
++++ b/crates/librqbit/src/http_client.rs
+@@ -0,0 +1,38 @@
++//! Single construction point for the HTTP(S) clients librqbit uses for
++//! trackers, `.torrent` URLs, IP block/allow lists, and UPnP.
++//!
++//! With the `rust-tls` feature, reqwest 0.13 verifies certificates through
++//! `rustls-platform-verifier`. On Android that verifier calls into the JVM and
++//! **panics** unless the embedding app ran
++//! `rustls_platform_verifier::android::init_with_env` and bundled its Kotlin
++//! component. Every HTTPS request (e.g. an `https://` tracker announce) would
++//! otherwise abort the task polling it.
++//!
++//! On Android we therefore pin the trust store to the bundled Mozilla roots
++//! (`webpki-root-certs`), which bypasses the platform verifier entirely.
++//! Other platforms keep the platform verifier (system trust store).
++
++/// Returns a `reqwest::ClientBuilder` with librqbit's TLS policy applied.
++/// All librqbit HTTP clients MUST be created through this function.
++pub(crate) fn client_builder() -> reqwest::ClientBuilder {
++    #[allow(clippy::disallowed_methods)] // the one sanctioned construction point
++    let builder = reqwest::Client::builder();
++    #[cfg(all(target_os = "android", feature = "rust-tls"))]
++    let builder = builder.tls_certs_only(
++        webpki_root_certs::TLS_SERVER_ROOT_CERTS
++            .iter()
++            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok()),
++    );
++    builder
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn client_builder_builds_cleanly() {
++        let client = client_builder().build();
++        assert!(client.is_ok(), "http_client::client_builder must build: {client:?}");
++    }
++}
+diff --git a/crates/librqbit/src/lib.rs b/crates/librqbit/src/lib.rs
+index 29843e0..ce24e87 100644
+--- a/crates/librqbit/src/lib.rs
++++ b/crates/librqbit/src/lib.rs
+@@ -57,6 +57,7 @@ pub mod http_api;
+ pub mod http_api_client;
+ #[cfg(any(feature = "http-api", feature = "http-api-client"))]
+ pub mod http_api_types;
++mod http_client;
+ mod ip_ranges;
+ pub mod limits;
+ mod listen;
+diff --git a/crates/librqbit/src/session.rs b/crates/librqbit/src/session.rs
+index c22fdeb..9099869 100644
+--- a/crates/librqbit/src/session.rs
++++ b/crates/librqbit/src/session.rs
+@@ -733,10 +733,10 @@ impl Session {
+                 let builder = if let Some(proxy_url) = proxy_url {
+                     let proxy = reqwest::Proxy::all(proxy_url)
+                         .context("error creating socks5 proxy for HTTP")?;
+-                    reqwest::Client::builder().proxy(proxy)
++                    crate::http_client::client_builder().proxy(proxy)
+                 } else {
+                     #[allow(unused_mut)]
+-                    let mut b = reqwest::Client::builder();
++                    let mut b = crate::http_client::client_builder();
+                     #[cfg(not(windows))]
+                     if let Some(bd) = opts.bind_device_name.as_ref() {
+                         b = b.interface(bd);
+@@ -883,10 +883,19 @@ impl Session {
+                 {
+                     info!(port = announce_port, "starting UPnP port forwarder");
+                     let bind_device = bind_device.clone();
++                    // UPnP talks to the local router directly (never through the tracker proxy)
++                    // while still honoring the shared Android TLS policy.
++                    let upnp_http_client = crate::http_client::client_builder()
++                        .build()
++                        .context("error building UPnP HTTP client")?;
+                     session.spawn(
+                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
+                         "upnp_forward",
+-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
++                        Self::task_upnp_port_forwarder(
++                            announce_port,
++                            bind_device,
++                            upnp_http_client,
++                        ),
+                     );
+                 }
+             }
+@@ -1048,8 +1057,9 @@ impl Session {
+     async fn task_upnp_port_forwarder(
+         port: u16,
+         bind_device: Option<BindDevice>,
++        http_client: reqwest::Client,
+     ) -> anyhow::Result<()> {
+-        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
++        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device, http_client)?;
+         pf.run_forever().await
+     }
+ 
+diff --git a/crates/tracker_comms/src/tracker_comms.rs b/crates/tracker_comms/src/tracker_comms.rs
+index 7614b1d..62947bb 100644
+--- a/crates/tracker_comms/src/tracker_comms.rs
++++ b/crates/tracker_comms/src/tracker_comms.rs
+@@ -87,6 +87,14 @@ enum SupportedTracker {
+     Http(Url),
+ }
+ 
++impl SupportedTracker {
++    fn url(&self) -> &Url {
++        match self {
++            SupportedTracker::Udp(u) | SupportedTracker::Http(u) => u,
++        }
++    }
++}
++
+ impl std::fmt::Debug for SupportedTracker {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+@@ -182,9 +190,19 @@ impl TrackerComms {
+                 reqwest_client,
+                 key: rand::random(),
+             });
++            // Each tracker is isolated behind `catch_unwind`: all trackers and
++            // (upstream of this stream) DHT/LSD peers are polled from the same
++            // task, so a panic inside one tracker's I/O stack (e.g. a TLS
++            // verifier that aborts instead of returning an error) would
++            // otherwise tear down peer discovery for the whole torrent.
+             let mut futures = FuturesUnordered::new();
+             for tracker in trackers {
+-                futures.push(comms.add_tracker(tracker, &udp_client))
++                let url = tracker.url().clone();
++                futures.push(
++                    std::panic::AssertUnwindSafe(comms.add_tracker(tracker, &udp_client))
++                        .catch_unwind()
++                        .map(move |res| (url, res)),
++                );
+             }
+             while !(futures.is_empty()) {
+                 tokio::select! {
+@@ -194,8 +212,17 @@ impl TrackerComms {
+                         }
+                     }
+                     e = futures.next(), if !futures.is_empty() => {
+-                        if let Some(Err(e)) = e {
+-                            debug!("error: {e}");
++                        match e {
++                            Some((url, Ok(Err(e)))) => debug!(tracker = %url, "error: {e:#}"),
++                            Some((url, Err(panic))) => {
++                                let msg = panic
++                                    .downcast_ref::<&str>()
++                                    .copied()
++                                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
++                                    .unwrap_or("<non-string panic payload>");
++                                tracing::error!(tracker = %url, "tracker monitor panicked, disabling this tracker: {msg}");
++                            }
++                            _ => {}
+                         }
+                     }
+                 }
+diff --git a/crates/upnp/examples/discover.rs b/crates/upnp/examples/discover.rs
+index b1088ec..2557612 100644
+--- a/crates/upnp/examples/discover.rs
++++ b/crates/upnp/examples/discover.rs
+@@ -13,10 +13,12 @@ async fn main() -> anyhow::Result<()> {
+         async move { discover_once(&tx, SSDP_SEARCH_ROOT_ST, Duration::from_secs(10), None).await };
+ 
+     let f2 = async move {
++        let client = reqwest::Client::new();
+         while let Some(r) = rx.recv().await {
+             let stx = stx.clone();
++            let client = client.clone();
+             tokio::spawn(async move {
+-                match discover_services(r.location.clone()).await {
++                match discover_services(&client, r.location.clone()).await {
+                     Ok(s) => {
+                         println!("{}: {s:#?}", r.location);
+                     }
+diff --git a/crates/upnp/examples/upnp-forward.rs b/crates/upnp/examples/upnp-forward.rs
+index 197bad9..b585601 100644
+--- a/crates/upnp/examples/upnp-forward.rs
++++ b/crates/upnp/examples/upnp-forward.rs
+@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
+         }
+     };
+ 
+-    let port_forwarder = UpnpPortForwarder::new(vec![port], None, None)?;
++    let port_forwarder = UpnpPortForwarder::new(vec![port], None, None, reqwest::Client::new())?;
+ 
+     port_forwarder.run_forever().await
+ }
+diff --git a/crates/upnp/src/lib.rs b/crates/upnp/src/lib.rs
+index e76b703..4639682 100644
+--- a/crates/upnp/src/lib.rs
++++ b/crates/upnp/src/lib.rs
+@@ -3,7 +3,6 @@ use bstr::BStr;
+ use futures::{StreamExt, TryFutureExt, stream::FuturesUnordered};
+ use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
+ use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+-use reqwest::Client;
+ use serde_derive::Deserialize;
+ use std::{
+     collections::HashSet,
+@@ -78,6 +77,7 @@ pub fn get_local_ip_relative_to(
+ }
+ 
+ async fn forward_port(
++    client: &reqwest::Client,
+     control_url: Url,
+     local_ip: IpAddr,
+     port: u16,
+@@ -106,7 +106,6 @@ async fn forward_port(
+ 
+     let url = control_url;
+ 
+-    let client = reqwest::Client::new();
+     let response = client
+         .post(url.clone())
+         .header("Content-Type", "text/xml")
+@@ -264,8 +263,11 @@ pub struct UpnpDiscoverResponse {
+     pub location: Url,
+ }
+ 
+-pub async fn discover_services(location: Url) -> anyhow::Result<RootDesc> {
+-    let response = Client::new()
++pub async fn discover_services(
++    client: &reqwest::Client,
++    location: Url,
++) -> anyhow::Result<RootDesc> {
++    let response = client
+         .get(location.clone())
+         .send()
+         .await
+@@ -386,6 +388,7 @@ pub struct UpnpPortForwarder {
+     ports: Vec<u16>,
+     opts: UpnpPortForwarderOptions,
+     bind_device: Option<BindDevice>,
++    http_client: reqwest::Client,
+ }
+ 
+ impl UpnpPortForwarder {
+@@ -393,6 +396,7 @@ impl UpnpPortForwarder {
+         ports: Vec<u16>,
+         opts: Option<UpnpPortForwarderOptions>,
+         bind_device: Option<BindDevice>,
++        http_client: reqwest::Client,
+     ) -> anyhow::Result<Self> {
+         if ports.is_empty() {
+             bail!("empty ports")
+@@ -401,6 +405,7 @@ impl UpnpPortForwarder {
+             ports,
+             opts: opts.unwrap_or_default(),
+             bind_device,
++            http_client,
+         })
+     }
+ 
+@@ -408,7 +413,8 @@ impl UpnpPortForwarder {
+         &self,
+         discover_response: UpnpDiscoverResponse,
+     ) -> anyhow::Result<UpnpEndpoint> {
+-        let services = discover_services(discover_response.location.clone()).await?;
++        let services =
++            discover_services(&self.http_client, discover_response.location.clone()).await?;
+         let nics = network_interface::NetworkInterface::show()
+             .context("error listing network interfaces")?;
+         Ok(UpnpEndpoint {
+@@ -450,7 +456,14 @@ impl UpnpPortForwarder {
+ 
+         loop {
+             interval.tick().await;
+-            if let Err(e) = forward_port(control_url.clone(), local_ip, port, lease_duration).await
++            if let Err(e) = forward_port(
++                &self.http_client,
++                control_url.clone(),
++                local_ip,
++                port,
++                lease_duration,
++            )
++            .await
+             {
+                 warn!("failed to forward port: {e:#}");
+             }
