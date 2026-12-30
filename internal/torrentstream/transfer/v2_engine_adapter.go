@@ -131,11 +131,21 @@ func (a *V2DownloadAdapter) Pause(ctx context.Context, engineID int, expectedHas
 	if err != nil {
 		return err
 	}
-	return c.Pause(ctx, baseURL, rqbit.V2ScopeDownload, engineID, rqbit.V2MutationMeta{
+	err = c.Pause(ctx, baseURL, rqbit.V2ScopeDownload, engineID, rqbit.V2MutationMeta{
 		ExpectedHash: strings.ToLower(expectedHash),
 		Generation:   gen,
 		OpID:         a.opID("pause"),
 	})
+	if err != nil {
+		var statusErr *rqbit.V2APIStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == 400 {
+			if st, exists, stErr := a.Stats(ctx, engineID); stErr == nil && exists && st.EngineState == "paused" {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func (a *V2DownloadAdapter) Start(ctx context.Context, engineID int, expectedHash string, gen uint64) error {
@@ -145,11 +155,22 @@ func (a *V2DownloadAdapter) Start(ctx context.Context, engineID int, expectedHas
 	if err != nil {
 		return err
 	}
-	return c.Start(ctx, baseURL, rqbit.V2ScopeDownload, engineID, rqbit.V2MutationMeta{
+	err = c.Start(ctx, baseURL, rqbit.V2ScopeDownload, engineID, rqbit.V2MutationMeta{
 		ExpectedHash: strings.ToLower(expectedHash),
 		Generation:   gen,
 		OpID:         a.opID("start"),
 	})
+	if err != nil {
+		var statusErr *rqbit.V2APIStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == 400 {
+			if st, exists, stErr := a.Stats(ctx, engineID); stErr == nil && exists &&
+				(st.EngineState == "live" || st.EngineState == "initializing") {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func (a *V2DownloadAdapter) UpdateOnlyFiles(ctx context.Context, engineID int, onlyFiles []int, expectedHash string, gen uint64) error {

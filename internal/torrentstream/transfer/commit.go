@@ -846,6 +846,7 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 	}
 
 	var deliveries []Delivery
+	pausedInStep1 := false
 	if job.Phase != PhaseCommitting {
 		var totalSelectedBytes int64
 		for _, f := range selected {
@@ -887,6 +888,7 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 				if err := deps.Engine.Pause(ctx, engID, job.InfoHash, job.Generation); err != nil {
 					return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
 				}
+				pausedInStep1 = true
 			}
 		}
 
@@ -968,12 +970,15 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 		if err := deps.checkStep("after_forget", job.ID, -1); err != nil {
 			return job, err
 		}
-	} else if deps.Engine != nil {
+	} else if deps.Engine != nil && !pausedInStep1 {
 		if engID, exists, exErr := deps.Engine.Exists(ctx, job.InfoHash); exErr != nil {
 			return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), exErr
 		} else if exists {
-			if err := deps.Engine.Pause(ctx, engID, job.InfoHash, job.Generation); err != nil {
-				return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
+			st, stOK, stErr := deps.Engine.Stats(ctx, engID)
+			if stErr != nil || !stOK || st.EngineState != "paused" {
+				if err := deps.Engine.Pause(ctx, engID, job.InfoHash, job.Generation); err != nil {
+					return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
+				}
 			}
 		}
 	}
