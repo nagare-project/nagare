@@ -407,6 +407,9 @@ func initDualMode(
 		StagingBaseDir:          filepath.Join(filepath.Clean(deps.DataDir), "rqbit-v2", "jobs"),
 		RateLimitArbiter:        arbiter,
 		Trackers:                trackersFn,
+		SeedAfterDownload:       func() bool { return !deps.Store.TorrentConfig().DisableSeedAfterDownload },
+		MaxActiveSeeding:        transfer.DefaultAndroidMaxActiveSeeding,
+		DirtyBootDropSeeding:    true,
 		OnClose:                 closeTrackers,
 	})
 	if err != nil {
@@ -429,29 +432,7 @@ func initDualMode(
 				legacyHashes[strings.ToLower(strings.TrimSpace(lv.ID))] = struct{}{}
 			}
 		}
-		permits := make([]rqbit.V2ReconcilePermit, 0, len(jobs))
-		for _, j := range jobs {
-			if j.Phase == transfer.PhaseDone || j.Phase == transfer.PhaseRemoving {
-				continue
-			}
-			ih := strings.ToLower(strings.TrimSpace(j.InfoHash))
-			if ih == "" {
-				continue
-			}
-			if _, dup := legacyHashes[ih]; dup {
-				continue
-			}
-			wanted := transfer.WantedPause
-			if j.Wanted == transfer.WantedRun && (j.Phase == transfer.PhaseDownloading || j.Phase == transfer.PhaseChecking) {
-				wanted = transfer.WantedRun
-			}
-			permits = append(permits, rqbit.V2ReconcilePermit{
-				JobID:      j.ID,
-				InfoHash:   ih,
-				Generation: j.Generation,
-				Wanted:     wanted,
-			})
-		}
+		permits := transfer.BuildReconcilePermits(jobs, legacyHashes)
 		_, listErr = v2Client.Reconcile(recCtx, baseURL, rqbit.V2ReconcileRequest{
 			Instance: instance,
 			Permits:  permits,

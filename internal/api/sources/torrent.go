@@ -157,6 +157,7 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Seeding            *bool     `json:"seeding"`
+		SeedAfterDownload  *bool     `json:"seedAfterDownload"`
 		Trackers           *[]string `json:"trackers"`
 		UseDefaultTrackers *bool     `json:"useDefaultTrackers"`
 		AutoUpdateTrackers *bool     `json:"autoUpdateTrackers"`
@@ -205,6 +206,9 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 		if req.Seeding != nil {
 			c.Seeding = *req.Seeding
 		}
+		if req.SeedAfterDownload != nil {
+			c.DisableSeedAfterDownload = !*req.SeedAfterDownload
+		}
 		if req.Trackers != nil {
 			c.Trackers = *req.Trackers
 		}
@@ -235,6 +239,14 @@ func (h *Handler) torrentConfig(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.deps.Torrent.SetConfig(engineConfig(cfg)); err != nil {
 		writeErr(w, err)
 		return
+	}
+	if req.SeedAfterDownload != nil && !*req.SeedAfterDownload {
+		if seeding, ok := h.deps.Downloads.(DownloadsSeedingAPI); ok {
+			if err := seeding.StopAllSeeding(r.Context()); err != nil {
+				writeErr(w, err)
+				return
+			}
+		}
 	}
 	view := torrentView(cfg, h.deps.Torrent, h.deps.TorrentCacheDir, h.deps.DefaultDownloadDir)
 	if len(rejected) > 0 {
@@ -286,6 +298,7 @@ func torrentView(c store.TorrentConfig, eng TorrentAPI, cacheDir, defaultDownloa
 	view := map[string]any{
 		"enabled":              eng != nil,
 		"seeding":              c.Seeding,
+		"seedAfterDownload":    !c.DisableSeedAfterDownload,
 		"trackers":             trackers,
 		"useDefaultTrackers":   !c.DisableDefaultTrackers,
 		"defaultTrackers":      append([]string(nil), torrentstream.DefaultTrackers...),

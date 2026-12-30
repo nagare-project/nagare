@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,7 +75,7 @@ func reconcileWithLock(ctx context.Context, deps CommitDeps, engineHashes []stri
 		h := strings.ToLower(job.InfoHash)
 		_, inEngine := engSet[h]
 
-		// Row 7: done with scan_pending=1 or leftover staging -> only scan/cleanup.
+		// Row 7: done with scan_pending=1 or leftover staging -> only scan/cleanup (preserving valid seeding staging).
 		if job.Phase == PhaseDone {
 			hadScan := job.ScanPending
 			hadStaging := hasLeftoverStaging(deps.stagingBase(), job)
@@ -84,7 +85,27 @@ func reconcileWithLock(ctx context.Context, deps CommitDeps, engineHashes []stri
 			} else if hadScan && fErr != nil {
 				rep.Deferred = append(rep.Deferred, job.ID)
 			}
-			if hadStaging && !hasLeftoverStaging(deps.stagingBase(), job) {
+			if updated.Seeding {
+				shouldStop := deps.SeedAfterDownload != nil && !deps.SeedAfterDownload()
+				if !shouldStop {
+					files, lErr := deps.Store.ListFiles(ctx, updated.ID)
+					if lErr != nil || !verifySeedingStagingIntact(deps.stagingBase(), updated, selectedJobFiles(files)) {
+						shouldStop = true
+					}
+				}
+				if shouldStop {
+					if err := forgetAndConfirm(ctx, deps.Engine, updated); err != nil {
+						rep.Deferred = append(rep.Deferred, job.ID)
+					} else if err := deps.Store.ClearSeeding(ctx, updated.ID); err != nil {
+						rep.Deferred = append(rep.Deferred, job.ID)
+					} else {
+						cleanupStagingArtifacts(deps.stagingBase(), updated)
+						if hadStaging && !hasLeftoverStaging(deps.stagingBase(), updated) {
+							rep.Cleaned = append(rep.Cleaned, job.ID)
+						}
+					}
+				}
+			} else if hadStaging && !hasLeftoverStaging(deps.stagingBase(), updated) {
 				rep.Cleaned = append(rep.Cleaned, job.ID)
 			}
 			unlock()
@@ -254,13 +275,16 @@ func reconcileWithLock(ctx context.Context, deps CommitDeps, engineHashes []stri
 			continue
 		}
 
-		// Row 5 (exact match): confirm Forget BEFORE MarkDone & cleanup.
+		// Row 5 (exact match): respect seeding flag and staging integrity before MarkDone.
 		if allTargetsMatch {
-			if err := forgetAndConfirm(ctx, deps.Engine, job); err != nil {
-				setCommitError(ctx, deps.Store, job, ErrCodeForgetPending)
-				rep.Deferred = append(rep.Deferred, job.ID)
-				unlock()
-				continue
+			wantSeed := deps.seedAfterDownload() && verifySeedingStagingIntact(deps.stagingBase(), job, selected)
+			if !wantSeed {
+				if err := forgetAndConfirm(ctx, deps.Engine, job); err != nil {
+					setCommitError(ctx, deps.Store, job, ErrCodeForgetPending)
+					rep.Deferred = append(rep.Deferred, job.ID)
+					unlock()
+					continue
+				}
 			}
 			updateErr := error(nil)
 			for _, f := range selected {
@@ -275,7 +299,7 @@ func reconcileWithLock(ctx context.Context, deps CommitDeps, engineHashes []stri
 				unlock()
 				continue
 			}
-			doneJob, mErr := deps.Store.MarkDone(ctx, job.ID, job.Generation)
+			doneJob, mErr := deps.Store.MarkDoneWithSeeding(ctx, job.ID, job.Generation, wantSeed)
 			if mErr != nil {
 				rep.Deferred = append(rep.Deferred, job.ID)
 				unlock()
@@ -283,6 +307,19 @@ func reconcileWithLock(ctx context.Context, deps CommitDeps, engineHashes []stri
 			}
 			if _, fErr := finalizeDoneJob(ctx, doneJob, deps); fErr != nil {
 				rep.Deferred = append(rep.Deferred, job.ID)
+			}
+			if doneJob.Seeding && deps.Engine != nil && !deps.isSuspended() && inEngine {
+				if engID, exists, exErr := deps.Engine.Exists(ctx, doneJob.InfoHash); exErr == nil && exists && deps.canStartSeeding(doneJob) {
+					if deps.OnSeedingStart != nil {
+						deps.OnSeedingStart(doneJob.ID, engID)
+					}
+					if sErr := deps.Engine.Start(ctx, engID, doneJob.InfoHash, doneJob.Generation); sErr != nil {
+						if deps.OnSeedingFailed != nil {
+							deps.OnSeedingFailed(doneJob.ID)
+						}
+						log.Printf("transfer: reconcile start seeding failed for %s: %v", doneJob.ID, sErr)
+					}
+				}
 			}
 			rep.MarkedDone = append(rep.MarkedDone, job.ID)
 			unlock()

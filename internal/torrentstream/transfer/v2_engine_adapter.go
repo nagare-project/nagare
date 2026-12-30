@@ -180,6 +180,22 @@ func (a *V2DownloadAdapter) Forget(ctx context.Context, engineID int, expectedHa
 	})
 }
 
+// ForgetPersisted removes persisted download entries matching infohash even when not loaded in memory.
+func (a *V2DownloadAdapter) ForgetPersisted(ctx context.Context, infohash string, gen uint64) error {
+	a.mutMu.Lock()
+	defer a.mutMu.Unlock()
+	baseURL, c, err := a.ensure(ctx)
+	if err != nil {
+		return err
+	}
+	h := strings.ToLower(strings.TrimSpace(infohash))
+	return c.ForgetDownloadByHash(ctx, baseURL, h, rqbit.V2MutationMeta{
+		ExpectedHash: h,
+		Generation:   gen,
+		OpID:         a.opID("forget-persisted"),
+	})
+}
+
 func (a *V2DownloadAdapter) Exists(ctx context.Context, infohash string) (int, bool, error) {
 	baseURL, c, err := a.ensure(ctx)
 	if err != nil {
@@ -234,6 +250,65 @@ func (a *V2DownloadAdapter) ListInfoHashes(ctx context.Context) ([]string, error
 	return hashes, nil
 }
 
+// BuildReconcilePermits constructs the /admin/download/reconcile permit list
+// shared by desktop and Android boot paths. Active downloads/checks and seeding
+// done jobs are permitted with wanted="run"; other non-done, non-removing jobs
+// are permitted with wanted="pause".
+func BuildReconcilePermits(jobs []Job, legacyHashes map[string]struct{}) []rqbit.V2ReconcilePermit {
+	permits := make([]rqbit.V2ReconcilePermit, 0, len(jobs))
+	for _, j := range jobs {
+		if j.Phase == PhaseRemoving {
+			continue
+		}
+		if j.Phase == PhaseDone && !j.Seeding {
+			continue
+		}
+		ih := strings.ToLower(strings.TrimSpace(j.InfoHash))
+		if ih == "" {
+			continue
+		}
+		if _, dup := legacyHashes[ih]; dup {
+			continue
+		}
+		wanted := WantedPause
+		if j.Wanted == WantedRun && (j.Phase == PhaseDownloading || j.Phase == PhaseChecking || (j.Phase == PhaseDone && j.Seeding)) {
+			wanted = WantedRun
+		}
+		permits = append(permits, rqbit.V2ReconcilePermit{
+			JobID:      j.ID,
+			InfoHash:   ih,
+			Generation: j.Generation,
+			Wanted:     wanted,
+		})
+	}
+	return permits
+}
+
+// DirtyBoot reports whether the underlying nagare-rqbit download scope is in dirty-boot mode.
+func (a *V2DownloadAdapter) DirtyBoot(ctx context.Context) (bool, error) {
+	baseURL, c, err := a.ensure(ctx)
+	if err != nil {
+		return false, err
+	}
+	health, err := c.Health(ctx, baseURL)
+	if err != nil {
+		return false, err
+	}
+	return health.Recovery.DirtyBoot, nil
+}
+
+func mbpsToBps(mbps float64) int64 {
+	if mbps <= 0 || math.IsNaN(mbps) || math.IsInf(mbps, 0) {
+		return 0
+	}
+	// rqbit serializes MiB/s under "mbps"; convert to bytes/sec (* 1,048,576).
+	bps := mbps * 1024 * 1024
+	if bps > float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(bps)
+}
+
 func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgress, bool, error) {
 	baseURL, c, err := a.ensure(ctx)
 	if err != nil {
@@ -251,13 +326,16 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 		State         string  `json:"state"`
 		ProgressBytes uint64  `json:"progress_bytes"`
 		TotalBytes    uint64  `json:"total_bytes"`
+		UploadedBytes uint64  `json:"uploaded_bytes"`
 		Finished      bool    `json:"finished"`
 		Error         *string `json:"error"`
 		Live          *struct {
 			DownloadSpeed struct {
-				// rqbit serializes MiB/s under "mbps"; convert to bytes/sec (* 1,048,576).
 				Mbps float64 `json:"mbps"`
 			} `json:"download_speed"`
+			UploadSpeed struct {
+				Mbps float64 `json:"mbps"`
+			} `json:"upload_speed"`
 			Snapshot struct {
 				PeerStats struct {
 					Live        uint32 `json:"live"`
@@ -278,10 +356,11 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 		return int64(v)
 	}
 	lp := LiveProgress{
-		EngineState: strings.ToLower(strings.TrimSpace(st.State)),
-		BytesDone:   clampInt64(st.ProgressBytes),
-		TotalBytes:  clampInt64(st.TotalBytes),
-		Finished:    st.Finished,
+		EngineState:   strings.ToLower(strings.TrimSpace(st.State)),
+		BytesDone:     clampInt64(st.ProgressBytes),
+		TotalBytes:    clampInt64(st.TotalBytes),
+		UploadedBytes: clampInt64(st.UploadedBytes),
+		Finished:      st.Finished,
 	}
 	if st.Error != nil {
 		lp.Error = c.SanitizeText(*st.Error)
@@ -291,15 +370,8 @@ func (a *V2DownloadAdapter) Stats(ctx context.Context, engineID int) (LiveProgre
 		lp.Seeders = int(st.Live.Snapshot.PeerStats.LiveSeeders)
 		lp.ConnectingPeers = int(st.Live.Snapshot.PeerStats.Connecting)
 		lp.QueuedPeers = int(st.Live.Snapshot.PeerStats.Queued)
-		mbps := st.Live.DownloadSpeed.Mbps
-		if mbps > 0 && !math.IsNaN(mbps) && !math.IsInf(mbps, 0) {
-			bps := mbps * 1024 * 1024
-			if bps > float64(math.MaxInt64) {
-				lp.DownRate = math.MaxInt64
-			} else {
-				lp.DownRate = int64(bps)
-			}
-		}
+		lp.DownRate = mbpsToBps(st.Live.DownloadSpeed.Mbps)
+		lp.UpRate = mbpsToBps(st.Live.UploadSpeed.Mbps)
 	}
 	return lp, true, nil
 }

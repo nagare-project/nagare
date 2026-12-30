@@ -28,7 +28,7 @@ func TestStorePragmasMigrationAndSingleInstanceLock(t *testing.T) {
 	// Verify schema version and PRAGMA values were applied.
 	var ver int
 	require.NoError(t, s.db.QueryRow("PRAGMA user_version").Scan(&ver))
-	assert.Equal(t, 2, ver)
+	assert.Equal(t, 3, ver)
 	var fk int
 	require.NoError(t, s.db.QueryRow("PRAGMA foreign_keys").Scan(&fk))
 	assert.Equal(t, 1, fk)
@@ -231,12 +231,12 @@ func TestStoreMigrateV1ToV2AndReadOnlyV1Compatibility(t *testing.T) {
 	assert.Zero(t, jobs[0].TotalBytes)
 	require.NoError(t, ro.Close())
 
-	// Writable open must take a VACUUM INTO backup and migrate to schema v2.
+	// Writable open must take a VACUUM INTO backup and migrate to schema v3.
 	rw, err := OpenStore(tmp, false)
 	require.NoError(t, err)
 	var ver int
 	require.NoError(t, rw.db.QueryRow("PRAGMA user_version").Scan(&ver))
-	assert.Equal(t, 2, ver)
+	assert.Equal(t, 3, ver)
 
 	backups, err := filepath.Glob(filepath.Join(v2Dir, "tasks.sqlite.bak-v1-*"))
 	require.NoError(t, err)
@@ -264,24 +264,18 @@ func TestStoreReadOnlyToleratesV3SchemaPrecursor(t *testing.T) {
 	rw, err := OpenStore(tmp, false)
 	require.NoError(t, err)
 	_, err = rw.CreateJob(ctx, Job{
-		ID:         "job-v3-ro",
-		InfoHash:   "2222222222222222222222222222222222222222",
-		SourceKind: "magnet",
-		SourceRef:  "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
-		Title:      "V3 Precursor Job",
-		Root:       tmp,
-		Staging:    filepath.Join(tmp, "staging", "job-v3-ro"),
-		Phase:      PhaseDone,
-		Wanted:     WantedRun,
+		ID:            "job-v3-ro",
+		InfoHash:      "2222222222222222222222222222222222222222",
+		SourceKind:    "magnet",
+		SourceRef:     "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+		Title:         "V3 Precursor Job",
+		Root:          tmp,
+		Staging:       filepath.Join(tmp, "staging", "job-v3-ro"),
+		Phase:         PhaseDone,
+		Wanted:        WantedRun,
+		Seeding:       true,
+		UploadedBytes: 4096,
 	}, nil)
-	require.NoError(t, err)
-	_, err = rw.db.Exec(`ALTER TABLE jobs ADD COLUMN seeding INTEGER NOT NULL DEFAULT 0`)
-	require.NoError(t, err)
-	_, err = rw.db.Exec(`ALTER TABLE jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0`)
-	require.NoError(t, err)
-	_, err = rw.db.Exec(`UPDATE jobs SET seeding = 1, uploaded_bytes = 4096 WHERE id = 'job-v3-ro'`)
-	require.NoError(t, err)
-	_, err = rw.db.Exec(`PRAGMA user_version = 3`)
 	require.NoError(t, err)
 	require.NoError(t, rw.Close())
 
@@ -325,4 +319,127 @@ func TestStoreReadOnlyToleratesV3SchemaPrecursor(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, created.Seeding)
 	assert.Zero(t, created.UploadedBytes)
+}
+
+func TestStoreMigrateV2ToV3AndSeedingHelpers(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	v2Dir := filepath.Join(tmp, "rqbit-v2")
+	require.NoError(t, os.MkdirAll(v2Dir, 0o700))
+	dbPath := filepath.Join(v2Dir, "tasks.sqlite")
+
+	dsn, err := buildSQLiteDSN(dbPath, "_pragma=foreign_keys(1)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	db, err := sqlOpenForTest(dsn)
+	require.NoError(t, err)
+	for _, stmt := range []string{
+		`CREATE TABLE jobs (
+			id TEXT PRIMARY KEY,
+			infohash TEXT NOT NULL UNIQUE,
+			generation INTEGER NOT NULL DEFAULT 1,
+			wanted TEXT NOT NULL CHECK(wanted IN ('run','pause','remove')),
+			phase TEXT NOT NULL CHECK(phase IN
+				('metadata','queued','checking','downloading','paused','verified',
+				 'committing','done','failed','removing')),
+			source_kind TEXT NOT NULL,
+			source_ref TEXT NOT NULL,
+			title TEXT NOT NULL,
+			root TEXT NOT NULL,
+			staging TEXT NOT NULL UNIQUE,
+			destination_kind TEXT NOT NULL CHECK(destination_kind IN ('local','saf')),
+			selection_rev INTEGER NOT NULL DEFAULT 0,
+			error_code TEXT,
+			added_ms INTEGER NOT NULL,
+			updated_ms INTEGER NOT NULL,
+			completed_ms INTEGER,
+			scan_pending INTEGER NOT NULL DEFAULT 0,
+			bytes_done INTEGER NOT NULL DEFAULT 0,
+			total_bytes INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX jobs_queue ON jobs(wanted, phase, added_ms)`,
+		`CREATE TABLE job_files (
+			job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+			file_idx INTEGER NOT NULL,
+			relative_path TEXT NOT NULL,
+			byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
+			selected INTEGER NOT NULL CHECK(selected IN (0,1)),
+			work_id TEXT,
+			episode_key TEXT,
+			sha256 TEXT,
+			PRIMARY KEY(job_id, file_idx),
+			UNIQUE(job_id, relative_path)
+		)`,
+		`CREATE TABLE deliveries (
+			job_id TEXT NOT NULL,
+			file_idx INTEGER NOT NULL,
+			temp_ref TEXT,
+			target_ref TEXT NOT NULL,
+			published_ref TEXT,
+			step TEXT NOT NULL CHECK(step IN ('planned','copying','checked','published')),
+			PRIMARY KEY(job_id, file_idx),
+			UNIQUE(target_ref),
+			FOREIGN KEY(job_id, file_idx) REFERENCES job_files(job_id, file_idx) ON DELETE CASCADE
+		)`,
+		`INSERT INTO jobs (
+			id, infohash, generation, wanted, phase, source_kind, source_ref,
+			title, root, staging, destination_kind, selection_rev, error_code,
+			added_ms, updated_ms, completed_ms, scan_pending, bytes_done, total_bytes
+		) VALUES (
+			'job-v2', '3333333333333333333333333333333333333333', 1, 'run', 'committing', 'magnet',
+			'magnet:?xt=urn:btih:3333333333333333333333333333333333333333', 'Legacy V2 Job',
+			'/tmp/dl', '/tmp/staging/job-v2', 'local', 0, NULL, 1000, 1000, NULL, 0, 500, 500
+		)`,
+		`PRAGMA user_version = 2`,
+	} {
+		_, err := db.Exec(stmt)
+		require.NoError(t, err)
+	}
+	require.NoError(t, db.Close())
+
+	// Read-only open against v2 must fall back to seeding=false, uploaded_bytes=0.
+	ro, err := OpenStore(tmp, true)
+	require.NoError(t, err)
+	assert.False(t, ro.hasSeedingCols)
+	v2Job, ok, err := ro.GetJob(ctx, "job-v2")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.False(t, v2Job.Seeding)
+	assert.Zero(t, v2Job.UploadedBytes)
+	assert.Equal(t, int64(500), v2Job.BytesDone)
+	require.NoError(t, ro.Close())
+
+	// Writable open must take a v2 VACUUM INTO backup and migrate to v3.
+	rw, err := OpenStore(tmp, false)
+	require.NoError(t, err)
+	defer func() { _ = rw.Close() }()
+	var ver int
+	require.NoError(t, rw.db.QueryRow("PRAGMA user_version").Scan(&ver))
+	assert.Equal(t, 3, ver)
+	backups, err := filepath.Glob(filepath.Join(v2Dir, "tasks.sqlite.bak-v2-*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, backups, "expected v2 backup before v2->v3 migration")
+
+	doneJob, err := rw.MarkDoneWithSeeding(ctx, "job-v2", 1, true)
+	require.NoError(t, err)
+	assert.Equal(t, PhaseDone, doneJob.Phase)
+	assert.True(t, doneJob.Seeding)
+	assert.True(t, doneJob.ScanPending)
+
+	// Monotonic uploaded_bytes guard: 0 or lower value must never overwrite persisted count.
+	require.NoError(t, rw.UpdateJobUploaded(ctx, "job-v2", 8192))
+	require.NoError(t, rw.UpdateJobUploaded(ctx, "job-v2", 0))
+	require.NoError(t, rw.UpdateJobUploaded(ctx, "job-v2", 4096))
+	reloaded, ok, err := rw.GetJob(ctx, "job-v2")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, int64(8192), reloaded.UploadedBytes)
+
+	// ClearSeeding preserves phase=done and uploaded_bytes.
+	require.NoError(t, rw.ClearSeeding(ctx, "job-v2"))
+	cleared, ok, err := rw.GetJob(ctx, "job-v2")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, PhaseDone, cleared.Phase)
+	assert.False(t, cleared.Seeding)
+	assert.Equal(t, int64(8192), cleared.UploadedBytes)
 }

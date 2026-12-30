@@ -490,7 +490,17 @@ func buildServices(configDir string, window bool) (*services, error) {
 			CacheDir:           filepath.Join(configDir, "cache"),
 			AutoUpdateTrackers: func() bool { return !isDual && !st.TorrentConfig().DisableAutoUpdateTrackers },
 		})
-		downloads = newDesktopDownloadService(configDir, legacyDownloads, v2Host, engine, rootFn, lib.IncludeDownloadsAndWait, v2TrackersFn, closeV2Trackers)
+		downloads = newDesktopDownloadService(
+			configDir,
+			legacyDownloads,
+			v2Host,
+			engine,
+			rootFn,
+			lib.IncludeDownloadsAndWait,
+			v2TrackersFn,
+			closeV2Trackers,
+			func() bool { return !st.TorrentConfig().DisableSeedAfterDownload },
+		)
 	}
 
 	// 磁力源规则：零内置，规则目录空就是空；来源由用户在设置里指定（A3 / 红线 1）。

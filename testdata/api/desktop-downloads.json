@@ -69,6 +69,25 @@
         "canSelect": true,
         "selectionRev": 2,
         "exported": true
+      },
+      {
+        "id": "2222333344445555666677778888999900001111",
+        "title": "[ANi] Example Show - 02",
+        "name": "[ANi] Example Show - 02.mp4",
+        "root": "/home/viewer/Downloads/nagare",
+        "state": "done",
+        "size": 524288000,
+        "addedAt": 1792047600000,
+        "completedAt": 1792050000000,
+        "bytesDone": 524288000,
+        "peers": 5,
+        "seeders": 0,
+        "downRate": 0,
+        "phase": "done",
+        "seeding": true,
+        "upRate": 256000,
+        "uploadedBytes": 125829120,
+        "canStopSeeding": true
       }
     ]
   }

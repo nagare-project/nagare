@@ -107,18 +107,22 @@ type DownloadFileView struct {
 
 type DownloadView struct {
 	store.Download
-	BytesDone     int64  `json:"bytesDone"`
-	Peers         int    `json:"peers"`
-	Seeders       int    `json:"seeders"`
-	DownRate      int64  `json:"downRate"`
-	Phase         string `json:"phase,omitempty"`
-	ErrorCode     string `json:"errorCode,omitempty"`
-	PendingAction string `json:"pendingAction,omitempty"`
-	CanPause      bool   `json:"canPause,omitempty"`
-	CanResume     bool   `json:"canResume,omitempty"`
-	CanSelect     bool   `json:"canSelect,omitempty"`
-	SelectionRev  int    `json:"selectionRev,omitempty"`
-	Exported      bool   `json:"exported,omitempty"`
+	BytesDone      int64  `json:"bytesDone"`
+	Peers          int    `json:"peers"`
+	Seeders        int    `json:"seeders"`
+	DownRate       int64  `json:"downRate"`
+	Phase          string `json:"phase,omitempty"`
+	ErrorCode      string `json:"errorCode,omitempty"`
+	PendingAction  string `json:"pendingAction,omitempty"`
+	CanPause       bool   `json:"canPause,omitempty"`
+	CanResume      bool   `json:"canResume,omitempty"`
+	CanSelect      bool   `json:"canSelect,omitempty"`
+	SelectionRev   int    `json:"selectionRev,omitempty"`
+	Exported       bool   `json:"exported,omitempty"`
+	Seeding        bool   `json:"seeding,omitempty"`
+	UpRate         int64  `json:"upRate,omitempty"`
+	UploadedBytes  int64  `json:"uploadedBytes,omitempty"`
+	CanStopSeeding bool   `json:"canStopSeeding,omitempty"`
 }
 
 // Active reports whether this download should keep background services alive.

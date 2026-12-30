@@ -49,6 +49,11 @@ type EngineAdapter interface {
 	Stats(ctx context.Context, engineID int) (LiveProgress, bool, error)
 }
 
+// DirtyBootChecker is an optional extension on EngineAdapter for detecting dirty-boot mode.
+type DirtyBootChecker interface {
+	DirtyBoot(ctx context.Context) (bool, error)
+}
+
 // ManagerOptions configures the composite download manager.
 type ManagerOptions struct {
 	Store                   *Store
@@ -70,6 +75,15 @@ type ManagerOptions struct {
 	OnCompleteRemove        func(job Job)
 	OnClose                 func()
 	RateLimitArbiter        *RateLimitArbiter
+	// SeedAfterDownload reports whether completed downloads continue seeding.
+	// nil defaults to false.
+	SeedAfterDownload func() bool
+	// MaxActiveSeeding caps concurrently active seeding jobs (0 uses platform default).
+	MaxActiveSeeding int
+	// DirtyBootDropSeeding drops persisted seeding jobs on dirty boot without rechecking (Android policy).
+	DirtyBootDropSeeding bool
+	// IsDirtyBoot optionally overrides DirtyBootChecker detection on Engine.
+	IsDirtyBoot func(ctx context.Context) (bool, error)
 }
 
 // Manager composes legacy *torrentstream.Downloader jobs with SQLite-backed v2 jobs.
@@ -86,6 +100,14 @@ type Manager struct {
 	engineIDByJob       map[string]int
 	persistedProgress   map[string][2]int64
 	persistedProgressAt map[string]time.Time
+	lastEngineUploaded  map[string]int64
+	persistedUploaded   map[string]int64
+	persistedUploadedAt map[string]time.Time
+	activeSeedingJobs   map[string]struct{}
+	dirtyBootChecked    bool
+	dirtyBootActive     bool
+	recheckingSeedJob   string
+	dirtyRecheckedSeeds map[string]struct{}
 	rateHistory         map[string][]rateSamplePoint
 	hashShards          [64]sync.Mutex
 	suspended           bool
@@ -110,13 +132,31 @@ const (
 	rateHistoryMaxPoints     = 16
 	progressPersistMinGap    = 5 * time.Second
 	progressPersistMinDeltaB = 256 * 1024
+	uploadedPersistMinGap    = 15 * time.Second
+	uploadedPersistMinDeltaB = 512 * 1024
+
+	// DefaultDesktopMaxActiveSeeding and DefaultAndroidMaxActiveSeeding bound
+	// concurrently active seeding jobs (second layer alongside sidecar global conn cap).
+	DefaultDesktopMaxActiveSeeding = 4
+	DefaultAndroidMaxActiveSeeding = 2
 )
+
+// DefaultMaxActiveSeeding returns the platform default concurrent seeding cap.
+func DefaultMaxActiveSeeding() int {
+	if runtime.GOOS == "android" {
+		return DefaultAndroidMaxActiveSeeding
+	}
+	return DefaultDesktopMaxActiveSeeding
+}
 
 // NewManager creates a composite Manager. If Store failed to open (StoreErr != nil),
 // new v2 adds fail closed without falling back to creating duplicate legacy jobs.
 func NewManager(opts ManagerOptions) (*Manager, error) {
 	if opts.MaxConcurrent <= 0 {
 		opts.MaxConcurrent = DefaultMaxConcurrent()
+	}
+	if opts.MaxActiveSeeding <= 0 {
+		opts.MaxActiveSeeding = DefaultMaxActiveSeeding()
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = time.Second
@@ -136,6 +176,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		engineIDByJob:       map[string]int{},
 		persistedProgress:   map[string][2]int64{},
 		persistedProgressAt: map[string]time.Time{},
+		lastEngineUploaded:  map[string]int64{},
+		persistedUploaded:   map[string]int64{},
+		persistedUploadedAt: map[string]time.Time{},
+		activeSeedingJobs:   map[string]struct{}{},
+		dirtyRecheckedSeeds: map[string]struct{}{},
 		rateHistory:         map[string][]rateSamplePoint{},
 	}
 	if err := m.reloadOwnership(context.Background()); err != nil && opts.StoreErr == nil {
@@ -290,8 +335,15 @@ func (m *Manager) IsClosed() bool {
 func (m *Manager) ResetEngineCache() {
 	m.mu.Lock()
 	clear(m.engineIDByJob)
+	clear(m.lastEngineUploaded)
+	clear(m.activeSeedingJobs)
+	clear(m.dirtyRecheckedSeeds)
+	m.recheckingSeedJob = ""
+	m.dirtyBootChecked = false
+	m.dirtyBootActive = false
 	for id, lp := range m.live {
 		lp.DownRate = 0
+		lp.UpRate = 0
 		lp.Peers = 0
 		lp.Seeders = 0
 		lp.ConnectingPeers = 0
@@ -300,6 +352,118 @@ func (m *Manager) ResetEngineCache() {
 		m.live[id] = lp
 	}
 	m.mu.Unlock()
+}
+
+func (m *Manager) seedAfterDownload() bool {
+	return m.opts.SeedAfterDownload != nil && m.opts.SeedAfterDownload()
+}
+
+func (m *Manager) resetUploadBaselineLocked(jobID string) {
+	delete(m.lastEngineUploaded, jobID)
+}
+
+// applyUploadedSampleLocked applies the new-cycle upload counter rule:
+//   - Reading 0 never overwrites persisted cumulative uploaded_bytes.
+//   - cur < last is treated as a new engine live-stats cycle (delta = cur).
+//   - First sample after Start/Pause/Re-add reset also takes delta = cur.
+func (m *Manager) applyUploadedSampleLocked(jobID string, persistedBase, cur int64) (int64, bool) {
+	curTotal := max(persistedBase, m.live[jobID].UploadedBytes)
+	if cur <= 0 {
+		return curTotal, false
+	}
+	last, hasLast := m.lastEngineUploaded[jobID]
+	var delta int64
+	if !hasLast || cur < last {
+		delta = cur
+	} else {
+		delta = cur - last
+	}
+	m.lastEngineUploaded[jobID] = cur
+	if delta > 0 {
+		curTotal = satAddInt64(curTotal, delta)
+		return curTotal, true
+	}
+	return curTotal, false
+}
+
+func (m *Manager) persistUploadedIfChanged(ctx context.Context, jobID string, uploadedBytes int64, force bool) {
+	if m.opts.Store == nil || m.opts.Store.readOnly || uploadedBytes <= 0 {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	prev, seen := m.persistedUploaded[jobID]
+	lastAt := m.persistedUploadedAt[jobID]
+	m.mu.Unlock()
+	if seen && uploadedBytes <= prev {
+		return
+	}
+	if !force && seen {
+		if (uploadedBytes-prev) < uploadedPersistMinDeltaB && now.Sub(lastAt) < uploadedPersistMinGap {
+			return
+		}
+	}
+	if err := m.opts.Store.UpdateJobUploaded(ctx, jobID, uploadedBytes); err != nil {
+		return
+	}
+	m.mu.Lock()
+	if uploadedBytes > m.persistedUploaded[jobID] {
+		m.persistedUploaded[jobID] = uploadedBytes
+	}
+	m.persistedUploadedAt[jobID] = now
+	m.mu.Unlock()
+}
+
+func (m *Manager) canStartSeedingLocked(jobID string) bool {
+	if _, already := m.activeSeedingJobs[jobID]; already {
+		return true
+	}
+	return len(m.activeSeedingJobs) < m.opts.MaxActiveSeeding
+}
+
+func (m *Manager) canStartSeeding(jobID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.canStartSeedingLocked(jobID)
+}
+
+func (m *Manager) checkDirtyBoot(ctx context.Context) (dirty bool, known bool) {
+	m.mu.Lock()
+	if m.dirtyBootChecked {
+		d := m.dirtyBootActive
+		m.mu.Unlock()
+		return d, true
+	}
+	m.mu.Unlock()
+
+	var (
+		val bool
+		err error
+	)
+	switch {
+	case m.opts.IsDirtyBoot != nil:
+		val, err = m.opts.IsDirtyBoot(ctx)
+	case m.opts.Engine != nil:
+		if dc, ok := m.opts.Engine.(DirtyBootChecker); ok {
+			val, err = dc.DirtyBoot(ctx)
+		} else {
+			val = false
+		}
+	default:
+		val = false
+	}
+	if err != nil {
+		log.Printf("transfer: check dirty boot failed (category=%s)", safeErrCategory(err))
+		return false, false
+	}
+	m.mu.Lock()
+	if !m.dirtyBootChecked {
+		m.dirtyBootChecked = true
+		m.dirtyBootActive = val
+	}
+	d := m.dirtyBootActive
+	m.mu.Unlock()
+	return d, true
 }
 
 func (m *Manager) now() time.Time {
@@ -428,12 +592,21 @@ func (m *Manager) persistProgressIfChanged(ctx context.Context, jobID string, by
 func (m *Manager) forgetJobTracking(jobID string) {
 	m.poller.Forget(jobID)
 	m.poller.Forget("scan:" + jobID)
+	m.poller.Forget("seed:" + jobID)
 	m.poller.Forget("start:" + jobID)
 	m.poller.Forget("commit:" + jobID)
 	m.diagnostics.Reset(jobID)
 	m.mu.Lock()
 	delete(m.persistedProgress, jobID)
 	delete(m.persistedProgressAt, jobID)
+	delete(m.lastEngineUploaded, jobID)
+	delete(m.persistedUploaded, jobID)
+	delete(m.persistedUploadedAt, jobID)
+	delete(m.activeSeedingJobs, jobID)
+	delete(m.dirtyRecheckedSeeds, jobID)
+	if m.recheckingSeedJob == jobID {
+		m.recheckingSeedJob = ""
+	}
 	delete(m.rateHistory, jobID)
 	m.mu.Unlock()
 }
@@ -441,6 +614,7 @@ func (m *Manager) forgetJobTracking(jobID string) {
 func (m *Manager) clearLiveActiveMetricsLocked(jobID string) {
 	if lp, ok := m.live[jobID]; ok {
 		lp.DownRate = 0
+		lp.UpRate = 0
 		lp.Peers = 0
 		lp.Seeders = 0
 		lp.ConnectingPeers = 0
@@ -926,7 +1100,16 @@ func (m *Manager) Remove(id string) (bool, error) {
 			}
 			// Mark removing before asking engine to forget active handle.
 			// Failed jobs still need staging cleanup, though engine lookup/forget is best-effort.
-			if j.Phase != PhaseDone {
+			// Seeding done jobs must forget and clean private staging before deleting DB row
+			// while never touching published library files.
+			if j.Phase == PhaseDone && j.Seeding {
+				if err := forgetAndConfirm(ctx, m.opts.Engine, j); err != nil {
+					return false, err
+				}
+				if rmErr := m.safeRemoveOwnedStagingDir(j); rmErr != nil {
+					log.Printf("transfer: remove seeding staging dir for %s failed: %v", j.ID, rmErr)
+				}
+			} else if j.Phase != PhaseDone {
 				wasFailed := j.Phase == PhaseFailed
 				j, err = m.opts.Store.TransitionJob(ctx, j.ID, j.Generation, WantedRemove, PhaseRemoving, j.ErrorCode, true)
 				if err != nil {
@@ -956,6 +1139,7 @@ func (m *Manager) Remove(id string) (bool, error) {
 			}
 			m.mu.Lock()
 			delete(m.engineIDByJob, j.ID)
+			delete(m.activeSeedingJobs, j.ID)
 			delete(m.live, j.ID)
 			delete(m.owners, h)
 			m.mu.Unlock()
@@ -1052,15 +1236,161 @@ func (m *Manager) PauseJob(ctx context.Context, id string) (torrentstream.Downlo
 		lp.TotalBytes = j.TotalBytes
 	}
 	lp.DownRate = 0
+	lp.UpRate = 0
 	lp.Peers = 0
 	lp.Seeders = 0
 	lp.zeroRateStreak = 0
 	lp.Error = ""
 	m.live[j.ID] = lp
+	m.resetUploadBaselineLocked(j.ID)
 	delete(m.rateHistory, j.ID)
 	m.mu.Unlock()
 	m.persistProgressIfChanged(ctx, j.ID, lp.BytesDone, lp.TotalBytes, true)
 	return ProjectJobView(j, lp, false), nil
+}
+
+// StopSeedingJob stops an active seeding job: flushes uploaded_bytes, forgets from
+// engine, clears seeding flag, and cleans private staging (never touching library files).
+// Calling it on an already-stopped done job is idempotent (200) and preserves uploadedBytes.
+func (m *Manager) StopSeedingJob(ctx context.Context, id string) (torrentstream.DownloadView, error) {
+	if m.isClosed() {
+		return torrentstream.DownloadView{}, errs.New(errs.CategoryInternal, "transfer.stop_seeding", "下载器已关闭", "")
+	}
+	if m.opts.Store == nil {
+		return torrentstream.DownloadView{}, notFoundErr("transfer.stop_seeding")
+	}
+	h := strings.ToLower(strings.TrimSpace(id))
+	unlock := m.lockHash(h)
+	defer unlock()
+
+	j, ok, err := m.opts.Store.GetJobByInfoHash(ctx, h)
+	if err != nil {
+		return torrentstream.DownloadView{}, err
+	}
+	if !ok {
+		return torrentstream.DownloadView{}, notFoundErr("transfer.stop_seeding")
+	}
+	if m.isHashInLegacy(h) {
+		return torrentstream.DownloadView{}, quarantinedErr("transfer.stop_seeding")
+	}
+	if m.opts.Store.readOnly {
+		return torrentstream.DownloadView{}, readOnlyErr("transfer.stop_seeding", "只读兼容模式下无法停止做种")
+	}
+	if j.Phase != PhaseDone {
+		return torrentstream.DownloadView{}, conflictErr("transfer.stop_seeding", "当前任务尚未完成下载", "")
+	}
+	if !j.Seeding {
+		return ProjectJobView(j, m.liveSnapshot(j.ID), false), nil
+	}
+	updated, err := m.stopSeedingLocked(ctx, j)
+	if err != nil {
+		return torrentstream.DownloadView{}, err
+	}
+	return ProjectJobView(updated, m.liveSnapshot(updated.ID), false), nil
+}
+
+// StopAllSeeding stops every currently seeding done job. Failures on individual
+// jobs are collected and returned without aborting the remaining jobs.
+func (m *Manager) StopAllSeeding(ctx context.Context) error {
+	if m.isClosed() || m.opts.Store == nil || m.opts.Store.readOnly {
+		return nil
+	}
+	jobs, err := m.opts.Store.ListJobs(ctx)
+	if err != nil {
+		return err
+	}
+	var errsList []error
+	for _, snap := range jobs {
+		if snap.Phase != PhaseDone || !snap.Seeding {
+			continue
+		}
+		unlock := m.lockHash(snap.InfoHash)
+		cur, ok, gErr := m.opts.Store.GetJob(ctx, snap.ID)
+		if gErr != nil {
+			errsList = append(errsList, gErr)
+			unlock()
+			continue
+		}
+		if ok && cur.Phase == PhaseDone && cur.Seeding {
+			if _, sErr := m.stopSeedingLocked(ctx, cur); sErr != nil {
+				errsList = append(errsList, sErr)
+			}
+		}
+		unlock()
+	}
+	return errors.Join(errsList...)
+}
+
+// stopSeedingLocked assumes lockHash(j.InfoHash) is held by the caller.
+// It keeps seeding=1 and staging intact if Forget fails transiently.
+func (m *Manager) stopSeedingLocked(ctx context.Context, j Job) (Job, error) {
+	// Flush best-effort latest uploaded_bytes before forgetting.
+	if m.opts.Engine != nil {
+		if engID, has, rErr := m.resolveEngineID(ctx, j); rErr == nil && has {
+			sCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			st, exists, sErr := m.opts.Engine.Stats(sCtx, engID)
+			cancel()
+			if sErr == nil && exists {
+				m.mu.Lock()
+				total, _ := m.applyUploadedSampleLocked(j.ID, j.UploadedBytes, st.UploadedBytes)
+				lp := m.live[j.ID]
+				if total > lp.UploadedBytes {
+					lp.UploadedBytes = total
+				}
+				m.live[j.ID] = lp
+				m.mu.Unlock()
+				if total > 0 {
+					m.persistUploadedIfChanged(ctx, j.ID, total, true)
+					if total > j.UploadedBytes {
+						j.UploadedBytes = total
+					}
+				}
+			}
+		}
+	}
+	m.mu.Lock()
+	cachedUploaded := max(j.UploadedBytes, m.live[j.ID].UploadedBytes)
+	m.mu.Unlock()
+	if cachedUploaded > 0 {
+		m.persistUploadedIfChanged(ctx, j.ID, cachedUploaded, true)
+		j.UploadedBytes = cachedUploaded
+	}
+
+	if err := forgetAndConfirm(ctx, m.opts.Engine, j); err != nil {
+		return j, err
+	}
+	if err := m.opts.Store.ClearSeeding(ctx, j.ID); err != nil {
+		return j, err
+	}
+	cleanupStagingArtifacts(m.stagingBaseDir(), j)
+
+	m.mu.Lock()
+	delete(m.engineIDByJob, j.ID)
+	delete(m.activeSeedingJobs, j.ID)
+	delete(m.lastEngineUploaded, j.ID)
+	if m.recheckingSeedJob == j.ID {
+		m.recheckingSeedJob = ""
+	}
+	if m.dirtyBootActive {
+		m.dirtyRecheckedSeeds[j.ID] = struct{}{}
+	}
+	lp := m.live[j.ID]
+	lp.UpRate = 0
+	lp.DownRate = 0
+	lp.Peers = 0
+	lp.Seeders = 0
+	lp.ConnectingPeers = 0
+	lp.QueuedPeers = 0
+	lp.Error = ""
+	if j.UploadedBytes > lp.UploadedBytes {
+		lp.UploadedBytes = j.UploadedBytes
+	}
+	m.live[j.ID] = lp
+	m.mu.Unlock()
+	m.poller.Forget("seed:" + j.ID)
+
+	j.Seeding = false
+	return j, nil
 }
 
 func (m *Manager) commitDeps() CommitDeps {
@@ -1072,6 +1402,24 @@ func (m *Manager) commitDeps() CommitDeps {
 		VolumeSpace:             m.opts.VolumeSpace,
 		ReservedBytes:           m.pendingReservedBytes,
 		Exporter:                m.opts.Exporter,
+		SeedAfterDownload:       m.opts.SeedAfterDownload,
+		IsSuspended:             m.isSuspended,
+		CanStartSeeding:         func(j Job) bool { return m.canStartSeeding(j.ID) },
+		OnSeedingStart: func(jobID string, engID int) {
+			m.mu.Lock()
+			m.engineIDByJob[jobID] = engID
+			m.activeSeedingJobs[jobID] = struct{}{}
+			m.resetUploadBaselineLocked(jobID)
+			m.mu.Unlock()
+		},
+		OnSeedingFailed: func(jobID string) {
+			m.mu.Lock()
+			delete(m.activeSeedingJobs, jobID)
+			if m.recheckingSeedJob == jobID {
+				m.recheckingSeedJob = ""
+			}
+			m.mu.Unlock()
+		},
 	}
 }
 
@@ -1248,6 +1596,7 @@ func (m *Manager) ResumeJob(ctx context.Context, id string) (torrentstream.Downl
 	lp.zeroRateStreak = 0
 	lp.Error = ""
 	m.live[j.ID] = lp
+	m.resetUploadBaselineLocked(j.ID)
 	delete(m.rateHistory, j.ID)
 	m.mu.Unlock()
 	return ProjectJobView(j, lp, false), nil
@@ -1319,6 +1668,7 @@ func (m *Manager) registerJobInEngine(ctx context.Context, j Job) (int, error) {
 	}
 	m.mu.Lock()
 	m.engineIDByJob[j.ID] = added.EngineID
+	m.resetUploadBaselineLocked(j.ID)
 	m.mu.Unlock()
 	return added.EngineID, nil
 }
@@ -1412,7 +1762,8 @@ func (m *Manager) ListFiles(ctx context.Context, id string) (int, []JobFile, err
 	return j.SelectionRev, files, nil
 }
 
-// Suspend pauses running engine tasks WITHOUT changing persisted wanted='run' intent.
+// Suspend pauses running engine tasks (including seeding jobs) WITHOUT changing
+// persisted wanted='run' or seeding=1 intent. Uploaded bytes are flushed for seeding jobs.
 func (m *Manager) Suspend() {
 	m.mu.Lock()
 	if m.closed {
@@ -1434,6 +1785,50 @@ func (m *Manager) Suspend() {
 		return
 	}
 	for _, j := range jobs {
+		if j.Phase == PhaseDone && j.Seeding {
+			unlock := m.lockHash(j.InfoHash)
+			engID, has, rErr := m.resolveEngineID(ctx, j)
+			var total int64
+			pauseOK := !has
+			if rErr == nil && has {
+				sCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				st, exists, sErr := m.opts.Engine.Stats(sCtx, engID)
+				cancel()
+				if sErr == nil && exists {
+					m.mu.Lock()
+					total, _ = m.applyUploadedSampleLocked(j.ID, j.UploadedBytes, st.UploadedBytes)
+					m.mu.Unlock()
+				}
+				if pErr := m.opts.Engine.Pause(ctx, engID, j.InfoHash, j.Generation); pErr == nil {
+					pauseOK = true
+				} else {
+					log.Printf("transfer: suspend pause seeding failed for %s (category=%s)", j.ID, safeErrCategory(pErr))
+				}
+			}
+			m.mu.Lock()
+			total = max(total, max(j.UploadedBytes, m.live[j.ID].UploadedBytes))
+			lp := m.live[j.ID]
+			if total > lp.UploadedBytes {
+				lp.UploadedBytes = total
+			}
+			if pauseOK {
+				lp.UpRate = 0
+				lp.Peers = 0
+				lp.Seeders = 0
+				m.resetUploadBaselineLocked(j.ID)
+				delete(m.activeSeedingJobs, j.ID)
+				if m.recheckingSeedJob == j.ID {
+					m.recheckingSeedJob = ""
+				}
+			}
+			m.live[j.ID] = lp
+			m.mu.Unlock()
+			if total > 0 {
+				m.persistUploadedIfChanged(ctx, j.ID, total, true)
+			}
+			unlock()
+			continue
+		}
 		if j.Wanted != WantedRun {
 			continue
 		}
@@ -1446,7 +1841,8 @@ func (m *Manager) Suspend() {
 	}
 }
 
-// Resume restarts only jobs with persisted wanted='run' (never resurrecting user-paused jobs).
+// Resume restarts only jobs with persisted wanted='run' (never resurrecting user-paused jobs)
+// and resumes eligible seeding jobs subject to dirty-boot policy, staging verification, and caps.
 func (m *Manager) Resume() {
 	m.mu.Lock()
 	if m.closed {
@@ -1478,7 +1874,12 @@ func (m *Manager) Resume() {
 
 	// Build candidate order: active downloading/checking jobs first, then queued FIFO.
 	candidates := make([]Job, 0, len(allJobs))
+	seedingJobs := make([]Job, 0)
 	for _, j := range allJobs {
+		if j.Phase == PhaseDone && j.Seeding {
+			seedingJobs = append(seedingJobs, j)
+			continue
+		}
 		if j.Wanted == WantedRun && (j.Phase == PhaseDownloading || j.Phase == PhaseChecking) {
 			candidates = append(candidates, j)
 		}
@@ -1495,6 +1896,154 @@ func (m *Manager) Resume() {
 			m.dispatchStartCandidate(pollCtx, cand)
 		}
 	}
+
+	if len(seedingJobs) > 0 {
+		dirty, known := m.checkDirtyBoot(pollCtx)
+		if !known {
+			// Unknown dirty-boot state: defer seeding resume until pollOnce / RunStartupReconcile checks health.
+			return
+		}
+		hasCheckingDownload := false
+		for _, j := range allJobs {
+			if m.isDownloadPendingRecheck(j, dirty) {
+				hasCheckingDownload = true
+				break
+			}
+		}
+		cachedSeeds := make([]Job, 0, len(seedingJobs))
+		uncachedSeeds := make([]Job, 0, len(seedingJobs))
+		for _, sj := range seedingJobs {
+			if dirty && m.opts.DirtyBootDropSeeding {
+				unlock := m.lockHash(sj.InfoHash)
+				cur, ok, gErr := m.opts.Store.GetJob(pollCtx, sj.ID)
+				if gErr == nil && ok && cur.Phase == PhaseDone && cur.Seeding {
+					_, _ = m.stopSeedingLocked(pollCtx, cur)
+				}
+				unlock()
+				continue
+			}
+			m.mu.Lock()
+			_, cached := m.engineIDByJob[sj.ID]
+			m.mu.Unlock()
+			if cached {
+				cachedSeeds = append(cachedSeeds, sj)
+			} else {
+				uncachedSeeds = append(uncachedSeeds, sj)
+			}
+		}
+		for _, sj := range cachedSeeds {
+			_ = m.resumeSeedingJob(pollCtx, sj, dirty, hasCheckingDownload)
+		}
+		if !dirty {
+			for _, sj := range uncachedSeeds {
+				_ = m.resumeSeedingJob(pollCtx, sj, false, hasCheckingDownload)
+			}
+		}
+	}
+}
+
+func (m *Manager) resumeSeedingJob(ctx context.Context, cand Job, dirty bool, hasCheckingDownload bool) error {
+	unlock := m.lockHash(cand.InfoHash)
+	defer unlock()
+	if m.isClosed() || m.isSuspended() {
+		return nil
+	}
+	j, ok, err := m.opts.Store.GetJob(ctx, cand.ID)
+	if err != nil || !ok || j.Phase != PhaseDone || !j.Seeding || m.isHashInLegacy(j.InfoHash) {
+		return err
+	}
+	if !m.seedAfterDownload() {
+		_, sErr := m.stopSeedingLocked(ctx, j)
+		return sErr
+	}
+	if dirty && m.opts.DirtyBootDropSeeding {
+		_, sErr := m.stopSeedingLocked(ctx, j)
+		return sErr
+	}
+
+	engID, has, err := m.resolveEngineID(ctx, j)
+	if err != nil {
+		return err
+	}
+	if has {
+		if !m.canStartSeeding(j.ID) {
+			return nil
+		}
+		if dirty {
+			m.mu.Lock()
+			busy := hasCheckingDownload || (m.recheckingSeedJob != "" && m.recheckingSeedJob != j.ID)
+			m.mu.Unlock()
+			if busy {
+				return nil
+			}
+		}
+		m.mu.Lock()
+		m.resetUploadBaselineLocked(j.ID)
+		m.mu.Unlock()
+		if sErr := m.opts.Engine.Start(ctx, engID, j.InfoHash, j.Generation); sErr != nil {
+			m.mu.Lock()
+			delete(m.engineIDByJob, j.ID)
+			delete(m.activeSeedingJobs, j.ID)
+			if m.recheckingSeedJob == j.ID {
+				m.recheckingSeedJob = ""
+			}
+			m.mu.Unlock()
+			return sErr
+		}
+		m.mu.Lock()
+		m.activeSeedingJobs[j.ID] = struct{}{}
+		if dirty {
+			m.recheckingSeedJob = j.ID
+		}
+		m.mu.Unlock()
+		return nil
+	}
+
+	// Not currently in engine (e.g. restart with skip_persistence_auto_restore):
+	// verify staging integrity BEFORE re-adding so we never trigger a re-download.
+	if dirty {
+		m.mu.Lock()
+		busy := hasCheckingDownload || (m.recheckingSeedJob != "" && m.recheckingSeedJob != j.ID)
+		m.mu.Unlock()
+		if busy {
+			return nil
+		}
+	}
+	if !m.canStartSeeding(j.ID) {
+		return nil
+	}
+	files, fErr := m.opts.Store.ListFiles(ctx, j.ID)
+	if fErr != nil {
+		return fErr
+	}
+	if !verifySeedingStagingIntact(m.stagingBaseDir(), j, selectedJobFiles(files)) {
+		_, sErr := m.stopSeedingLocked(ctx, j)
+		return sErr
+	}
+	engID, addErr := m.registerJobInEngine(ctx, j)
+	if addErr != nil {
+		if errors.Is(addErr, errCorruptJobSource) {
+			_, sErr := m.stopSeedingLocked(ctx, j)
+			return sErr
+		}
+		log.Printf("transfer: re-add seeding job %s failed (category=%s)", j.ID, safeErrCategory(addErr))
+		return addErr
+	}
+	m.mu.Lock()
+	m.activeSeedingJobs[j.ID] = struct{}{}
+	if dirty {
+		m.recheckingSeedJob = j.ID
+	}
+	m.mu.Unlock()
+	if m.isSuspended() {
+		pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		_ = m.opts.Engine.Pause(pCtx, engID, j.InfoHash, j.Generation)
+		cancel()
+		m.mu.Lock()
+		delete(m.activeSeedingJobs, j.ID)
+		m.mu.Unlock()
+	}
+	return nil
 }
 
 func (m *Manager) getPollCtx() context.Context {
@@ -1664,7 +2213,14 @@ func (m *Manager) RunStartupReconcile(listEngineHashes func(ctx context.Context)
 		}
 		needsEngineHashes := false
 		needsLocalReconcile := false
+		hasSeeding := false
 		for _, j := range jobs {
+			if j.Phase == PhaseDone && j.Seeding {
+				hasSeeding = true
+				needsEngineHashes = true
+				needsLocalReconcile = true
+				continue
+			}
 			if j.Phase == PhaseDone && j.ScanPending {
 				needsLocalReconcile = true
 				continue
@@ -1681,6 +2237,26 @@ func (m *Manager) RunStartupReconcile(listEngineHashes func(ctx context.Context)
 		}
 		if !needsLocalReconcile {
 			return
+		}
+		if hasSeeding {
+			dirty, known := m.checkDirtyBoot(ctx)
+			if known && dirty && m.opts.DirtyBootDropSeeding {
+				// Android dirty boot: directly Forget + ClearSeeding + clean staging without recheck
+				// so seeding jobs never drain battery or block all_persisted_hashes_rechecked.
+				for _, snap := range jobs {
+					if snap.Phase != PhaseDone || !snap.Seeding {
+						continue
+					}
+					unlock := m.lockHash(snap.InfoHash)
+					cur, ok, gErr := m.opts.Store.GetJob(ctx, snap.ID)
+					if gErr == nil && ok && cur.Phase == PhaseDone && cur.Seeding {
+						if _, sErr := m.stopSeedingLocked(ctx, cur); sErr != nil {
+							log.Printf("transfer: dirty-boot drop seeding failed for %s (category=%s)", cur.ID, safeErrCategory(sErr))
+						}
+					}
+					unlock()
+				}
+			}
 		}
 		var hashes []string
 		if needsEngineHashes && listEngineHashes != nil {
@@ -1716,13 +2292,23 @@ func (m *Manager) pollOnce(ctx context.Context) {
 		legacy = m.opts.Legacy.List()
 	}
 
+	hasSeeding := false
+	for _, j := range jobs {
+		if j.Phase == PhaseDone && j.Seeding {
+			hasSeeding = true
+			break
+		}
+	}
+	dirty := false
+	dirtyKnown := true
+	if hasSeeding {
+		dirty, dirtyKnown = m.checkDirtyBoot(ctx)
+	}
+
+	// Pass 1: poll active downloads/checks first so dirty-boot status reflects fresh engine state.
 	for _, j := range jobs {
 		if ctx.Err() != nil {
 			return
-		}
-		if j.Phase == PhaseDone && j.ScanPending {
-			m.dispatchCommit(ctx, j.ID, "scan:"+j.ID)
-			continue
 		}
 		if j.Wanted != WantedRun || (j.Phase != PhaseDownloading && j.Phase != PhaseChecking) {
 			continue
@@ -1732,6 +2318,58 @@ func (m *Manager) pollOnce(ctx context.Context) {
 		}
 		pErr := m.pollJob(ctx, j)
 		m.poller.Release(j.ID, pErr)
+	}
+
+	hasCheckingDownload := false
+	for _, j := range jobs {
+		if m.isDownloadPendingRecheck(j, dirty) {
+			hasCheckingDownload = true
+			break
+		}
+	}
+
+	// Pass 2: handle done jobs (scan retries and seeding).
+	for _, j := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		if j.Phase != PhaseDone {
+			continue
+		}
+		if j.ScanPending {
+			m.dispatchCommit(ctx, j.ID, "scan:"+j.ID)
+		}
+		if j.Seeding && dirtyKnown && m.poller.TryAcquire("seed:"+j.ID) {
+			pErr := m.pollSeedingJob(ctx, j, dirty, hasCheckingDownload)
+			m.poller.Release("seed:"+j.ID, pErr)
+		}
+	}
+
+	if dirtyKnown && dirty && !m.opts.DirtyBootDropSeeding && hasSeeding {
+		m.mu.Lock()
+		allRechecked := true
+		for _, j := range jobs {
+			if j.Phase == PhaseDone && j.Seeding {
+				if _, ok := m.dirtyRecheckedSeeds[j.ID]; !ok {
+					allRechecked = false
+					break
+				}
+			}
+		}
+		capFullWithRechecked := len(m.activeSeedingJobs) >= m.opts.MaxActiveSeeding && m.recheckingSeedJob == ""
+		if capFullWithRechecked {
+			for id := range m.activeSeedingJobs {
+				if _, ok := m.dirtyRecheckedSeeds[id]; !ok {
+					capFullWithRechecked = false
+					break
+				}
+			}
+		}
+		if allRechecked || capFullWithRechecked {
+			m.dirtyBootActive = false
+			m.recheckingSeedJob = ""
+		}
+		m.mu.Unlock()
 	}
 
 	m.mu.Lock()
@@ -1789,7 +2427,14 @@ func (m *Manager) dispatchCommit(ctx context.Context, jobID string, key string) 
 		}
 		if committed.Phase == PhaseDone {
 			m.mu.Lock()
-			m.clearLiveActiveMetricsLocked(jobID)
+			if committed.Seeding {
+				lp := m.live[jobID]
+				lp.DownRate = 0
+				lp.Error = ""
+				m.live[jobID] = lp
+			} else {
+				m.clearLiveActiveMetricsLocked(jobID)
+			}
 			m.mu.Unlock()
 		}
 	}()
@@ -2008,6 +2653,179 @@ func (m *Manager) pollJob(ctx context.Context, j Job) error {
 	if shouldCommit {
 		m.resetRateHistory(cur.ID)
 		m.dispatchCommit(ctx, cur.ID, "commit:"+cur.ID)
+	}
+	return nil
+}
+
+func (m *Manager) isDownloadPendingRecheck(j Job, dirty bool) bool {
+	if j.Wanted != WantedRun {
+		return false
+	}
+	if j.Phase == PhaseChecking {
+		return true
+	}
+	if j.Phase == PhaseDownloading {
+		st := m.liveSnapshot(j.ID).EngineState
+		if dirty {
+			return st != "live"
+		}
+		return st == "initializing"
+	}
+	return false
+}
+
+func (m *Manager) pollSeedingJob(ctx context.Context, j Job, dirty bool, hasCheckingDownload bool) error {
+	if m.isClosed() || m.isSuspended() {
+		return nil
+	}
+	if !m.seedAfterDownload() {
+		unlock := m.lockHash(j.InfoHash)
+		defer unlock()
+		cur, ok, err := m.opts.Store.GetJob(ctx, j.ID)
+		if err != nil || !ok || cur.Phase != PhaseDone || !cur.Seeding {
+			return err
+		}
+		_, sErr := m.stopSeedingLocked(ctx, cur)
+		return sErr
+	}
+	if dirty && m.opts.DirtyBootDropSeeding {
+		unlock := m.lockHash(j.InfoHash)
+		defer unlock()
+		cur, ok, err := m.opts.Store.GetJob(ctx, j.ID)
+		if err != nil || !ok || cur.Phase != PhaseDone || !cur.Seeding {
+			return err
+		}
+		_, sErr := m.stopSeedingLocked(ctx, cur)
+		return sErr
+	}
+
+	engID, has, err := m.resolveEngineID(ctx, j)
+	if err != nil {
+		return err
+	}
+	if !has {
+		return m.resumeSeedingJob(ctx, j, dirty, hasCheckingDownload)
+	}
+	lp, exists, err := m.opts.Engine.Stats(ctx, engID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		m.mu.Lock()
+		delete(m.engineIDByJob, j.ID)
+		delete(m.activeSeedingJobs, j.ID)
+		m.resetUploadBaselineLocked(j.ID)
+		if m.recheckingSeedJob == j.ID {
+			m.recheckingSeedJob = ""
+		}
+		m.mu.Unlock()
+		return nil
+	}
+
+	unlock := m.lockHash(j.InfoHash)
+	defer unlock()
+	cur, ok, err := m.opts.Store.GetJob(ctx, j.ID)
+	if err != nil || !ok || cur.Phase != PhaseDone || !cur.Seeding {
+		return err
+	}
+
+	if lp.EngineState == "error" {
+		log.Printf("transfer: seeding engine error for %s; stopping seeding", cur.ID)
+		_, sErr := m.stopSeedingLocked(ctx, cur)
+		return sErr
+	}
+
+	if lp.EngineState == "initializing" {
+		m.mu.Lock()
+		m.activeSeedingJobs[cur.ID] = struct{}{}
+		if dirty {
+			m.recheckingSeedJob = cur.ID
+		}
+		snap := m.live[cur.ID]
+		snap.EngineState = lp.EngineState
+		snap.UpRate = 0
+		snap.DownRate = 0
+		snap.Peers = lp.Peers
+		snap.Seeders = lp.Seeders
+		snap.UploadedBytes = max(cur.UploadedBytes, snap.UploadedBytes)
+		snap.Error = ""
+		m.live[cur.ID] = snap
+		m.mu.Unlock()
+		return nil
+	}
+
+	if lp.EngineState == "paused" {
+		m.mu.Lock()
+		delete(m.activeSeedingJobs, cur.ID)
+		if m.recheckingSeedJob == cur.ID {
+			m.recheckingSeedJob = ""
+		}
+		total, _ := m.applyUploadedSampleLocked(cur.ID, cur.UploadedBytes, lp.UploadedBytes)
+		snap := m.live[cur.ID]
+		snap.EngineState = lp.EngineState
+		snap.UpRate = 0
+		snap.DownRate = 0
+		snap.Peers = 0
+		snap.Seeders = 0
+		snap.UploadedBytes = max(cur.UploadedBytes, total)
+		snap.Error = ""
+		m.live[cur.ID] = snap
+		m.mu.Unlock()
+		if total > 0 {
+			m.persistUploadedIfChanged(ctx, cur.ID, total, true)
+		}
+		if !m.isSuspended() && m.seedAfterDownload() && m.canStartSeeding(cur.ID) {
+			if dirty {
+				m.mu.Lock()
+				busy := hasCheckingDownload || (m.recheckingSeedJob != "" && m.recheckingSeedJob != cur.ID)
+				m.mu.Unlock()
+				if busy {
+					return nil
+				}
+			}
+			m.mu.Lock()
+			m.resetUploadBaselineLocked(cur.ID)
+			m.mu.Unlock()
+			if sErr := m.opts.Engine.Start(ctx, engID, cur.InfoHash, cur.Generation); sErr != nil {
+				log.Printf("transfer: self-heal start seeding failed for %s (category=%s)", cur.ID, safeErrCategory(sErr))
+			} else {
+				m.mu.Lock()
+				m.activeSeedingJobs[cur.ID] = struct{}{}
+				if dirty {
+					m.recheckingSeedJob = cur.ID
+				}
+				m.mu.Unlock()
+			}
+		}
+		return nil
+	}
+
+	// Active/live seeding state.
+	m.mu.Lock()
+	m.activeSeedingJobs[cur.ID] = struct{}{}
+	if dirty {
+		if m.recheckingSeedJob == cur.ID {
+			m.recheckingSeedJob = ""
+		}
+		m.dirtyRecheckedSeeds[cur.ID] = struct{}{}
+	}
+	total, _ := m.applyUploadedSampleLocked(cur.ID, cur.UploadedBytes, lp.UploadedBytes)
+	snap := m.live[cur.ID]
+	snap.EngineState = lp.EngineState
+	snap.UpRate = lp.UpRate
+	snap.DownRate = 0
+	snap.Peers = lp.Peers
+	snap.Seeders = lp.Seeders
+	snap.UploadedBytes = max(cur.UploadedBytes, total)
+	snap.Error = ""
+	m.live[cur.ID] = snap
+	m.mu.Unlock()
+
+	if m.arbiter != nil && lp.UpRate > 0 {
+		m.arbiter.RecordSample(0, lp.UpRate)
+	}
+	if total > 0 {
+		m.persistUploadedIfChanged(ctx, cur.ID, total, false)
 	}
 	return nil
 }

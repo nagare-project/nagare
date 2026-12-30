@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -73,8 +74,31 @@ type CommitDeps struct {
 	ReservedBytes           func() int64
 	Exporter                DeliveryExporter
 	ForceCrossVolume        bool
+	// SeedAfterDownload reports whether completed jobs should keep seeding.
+	// nil defaults to false for standalone callers.
+	SeedAfterDownload func() bool
+	// IsSuspended reports whether the transfer manager is suspended.
+	IsSuspended func() bool
+	// CanStartSeeding checks the active seeding concurrency cap before calling Engine.Start.
+	CanStartSeeding func(job Job) bool
+	// OnSeedingStart is called when CommitJob prepares to start a seeding job (resets upload baseline).
+	OnSeedingStart func(jobID string, engID int)
+	// OnSeedingFailed rolls back active seeding bookkeeping if Engine.Start fails.
+	OnSeedingFailed func(jobID string)
 	// AfterStep is an optional fault-injection hook invoked after durable commit checkpoints.
 	AfterStep func(step string, jobID string, fileIdx int) error
+}
+
+func (d CommitDeps) seedAfterDownload() bool {
+	return d.SeedAfterDownload != nil && d.SeedAfterDownload()
+}
+
+func (d CommitDeps) isSuspended() bool {
+	return d.IsSuspended != nil && d.IsSuspended()
+}
+
+func (d CommitDeps) canStartSeeding(job Job) bool {
+	return d.CanStartSeeding == nil || d.CanStartSeeding(job)
 }
 
 func (d CommitDeps) volumeSpaceFn() func(string) (int64, int64, error) {
@@ -418,6 +442,10 @@ func planLocalDeliveries(ctx context.Context, st *Store, job Job, allFiles []Job
 	return deliveries, nil
 }
 
+type persistedForgetter interface {
+	ForgetPersisted(ctx context.Context, infohash string, gen uint64) error
+}
+
 func forgetAndConfirm(ctx context.Context, engine EngineAdapter, job Job) error {
 	if engine == nil {
 		return nil
@@ -426,15 +454,19 @@ func forgetAndConfirm(ctx context.Context, engine EngineAdapter, job Job) error 
 	if err != nil {
 		return fmt.Errorf("%w: %v", errForgetPending, err)
 	}
-	if !exists {
-		return nil
+	if exists {
+		if err := engine.Forget(ctx, engID, job.InfoHash, job.Generation); err != nil {
+			return fmt.Errorf("%w: %v", errForgetPending, err)
+		}
+		_, stillThere, err := engine.Exists(ctx, job.InfoHash)
+		if err != nil || stillThere {
+			return fmt.Errorf("%w: torrent still present after forget", errForgetPending)
+		}
 	}
-	if err := engine.Forget(ctx, engID, job.InfoHash, job.Generation); err != nil {
-		return fmt.Errorf("%w: %v", errForgetPending, err)
-	}
-	_, stillThere, err := engine.Exists(ctx, job.InfoHash)
-	if err != nil || stillThere {
-		return fmt.Errorf("%w: torrent still present after forget", errForgetPending)
+	if pf, ok := engine.(persistedForgetter); ok {
+		if err := pf.ForgetPersisted(ctx, job.InfoHash, job.Generation); err != nil {
+			return fmt.Errorf("%w: %v", errForgetPending, err)
+		}
 	}
 	return nil
 }
@@ -924,12 +956,26 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 		}
 	}
 
-	// Step 2: Forget from engine and confirm it no longer holds the torrent.
-	if err := forgetAndConfirm(ctx, deps.Engine, job); err != nil {
-		return setCommitError(ctx, deps.Store, job, ErrCodeForgetPending), err
-	}
-	if err := deps.checkStep("after_forget", job.ID, -1); err != nil {
-		return job, err
+	// Step 2: When seeding is disabled, Forget from engine before Export.
+	// When seeding is enabled, keep the torrent registered and paused through Export.
+	wantSeed := deps.seedAfterDownload()
+	forgotten := false
+	if !wantSeed {
+		if err := forgetAndConfirm(ctx, deps.Engine, job); err != nil {
+			return setCommitError(ctx, deps.Store, job, ErrCodeForgetPending), err
+		}
+		forgotten = true
+		if err := deps.checkStep("after_forget", job.ID, -1); err != nil {
+			return job, err
+		}
+	} else if deps.Engine != nil {
+		if engID, exists, exErr := deps.Engine.Exists(ctx, job.InfoHash); exErr != nil {
+			return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), exErr
+		} else if exists {
+			if err := deps.Engine.Pause(ctx, engID, job.InfoHash, job.Generation); err != nil {
+				return setCommitError(ctx, deps.Store, job, ErrCodeCommitFailed), err
+			}
+		}
 	}
 
 	// Step 3: Export (local no-replace or Android SAF exporter).
@@ -955,8 +1001,19 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 		return setCommitError(ctx, deps.Store, job, code), err
 	}
 
-	// Step 4: MarkDone atomically with scan_pending=1 BEFORE cleaning staging.
-	job, err = deps.Store.MarkDone(ctx, job.ID, job.Generation)
+	// Re-check SeedAfterDownload after Export so toggling it off mid-export never leaves a seeding job.
+	commitSeed := wantSeed && deps.seedAfterDownload()
+	if !commitSeed && !forgotten {
+		if err := forgetAndConfirm(ctx, deps.Engine, job); err != nil {
+			return setCommitError(ctx, deps.Store, job, ErrCodeForgetPending), err
+		}
+		if err := deps.checkStep("after_forget", job.ID, -1); err != nil {
+			return job, err
+		}
+	}
+
+	// Step 4: MarkDone atomically with scan_pending=1 BEFORE cleaning temp/staging.
+	job, err = deps.Store.MarkDoneWithSeeding(ctx, job.ID, job.Generation, commitSeed)
 	if err != nil {
 		return job, err
 	}
@@ -964,7 +1021,21 @@ func CommitJob(ctx context.Context, jobID string, deps CommitDeps) (Job, error) 
 		return job, err
 	}
 
-	return finalizeDoneJob(ctx, job, deps)
+	job, fErr := finalizeDoneJob(ctx, job, deps)
+	if job.Seeding && deps.Engine != nil && !deps.isSuspended() {
+		if engID, exists, exErr := deps.Engine.Exists(ctx, job.InfoHash); exErr == nil && exists && deps.canStartSeeding(job) {
+			if deps.OnSeedingStart != nil {
+				deps.OnSeedingStart(job.ID, engID)
+			}
+			if sErr := deps.Engine.Start(ctx, engID, job.InfoHash, job.Generation); sErr != nil {
+				if deps.OnSeedingFailed != nil {
+					deps.OnSeedingFailed(job.ID)
+				}
+				log.Printf("transfer: start seeding failed for %s: %v", job.ID, sErr)
+			}
+		}
+	}
+	return job, fErr
 }
 
 func finalizeDoneJob(ctx context.Context, job Job, deps CommitDeps) (Job, error) {
@@ -985,11 +1056,19 @@ func finalizeDoneJob(ctx context.Context, job Job, deps CommitDeps) (Job, error)
 			job.ErrorCode = ""
 		}
 	}
-	cleanupJobArtifacts(deps.stagingBase(), job)
+	cleanupTempArtifacts(job)
+	if !job.Seeding {
+		cleanupStagingArtifacts(deps.stagingBase(), job)
+	}
 	return job, nil
 }
 
 func cleanupJobArtifacts(stagingBase string, job Job) {
+	cleanupStagingArtifacts(stagingBase, job)
+	cleanupTempArtifacts(job)
+}
+
+func cleanupStagingArtifacts(stagingBase string, job Job) {
 	if !isValidJobID(job.ID) {
 		return
 	}
@@ -1008,6 +1087,12 @@ func cleanupJobArtifacts(stagingBase string, job Job) {
 			}
 		}
 	}
+}
+
+func cleanupTempArtifacts(job Job) {
+	if !isValidJobID(job.ID) {
+		return
+	}
 	// Remove `<root>/.nagare-incomplete/v2-<jobId>/` only after done, via confined os.Root.
 	if job.Root != "" && filepath.IsAbs(job.Root) {
 		cleanRoot := filepath.Clean(job.Root)
@@ -1023,6 +1108,71 @@ func cleanupJobArtifacts(stagingBase string, job Job) {
 			}
 		}
 	}
+}
+
+// verifySeedingStagingIntact confirms every selected file exists inside the confined
+// `<stagingBase>/<jobID>/payload` root as a regular non-symlink file with exact byte
+// length match, rejecting symlinks on `<stagingBase>`, `<jobID>`, `payload`, or any child.
+func verifySeedingStagingIntact(stagingBase string, job Job, selected []JobFile) bool {
+	if len(selected) == 0 {
+		return false
+	}
+	if stagingBase == "" || !filepath.IsAbs(stagingBase) {
+		return false
+	}
+	if err := validateJobStagingAndRoot(stagingBase, job); err != nil {
+		return false
+	}
+	if err := sanitizeSelectedFiles(selected); err != nil {
+		return false
+	}
+	cleanBase := filepath.Clean(stagingBase)
+	if err := checkNoSymlinkPath(cleanBase); err != nil {
+		return false
+	}
+	baseRoot, err := os.OpenRoot(cleanBase)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	relPayload := filepath.ToSlash(filepath.Join(job.ID, "payload"))
+	if err := checkRootRelNoSymlink(baseRoot, relPayload); err != nil {
+		return false
+	}
+	jobInfo, err := baseRoot.Lstat(job.ID)
+	if err != nil || jobInfo.Mode()&os.ModeSymlink != 0 || !jobInfo.IsDir() {
+		return false
+	}
+	payloadInfo, err := baseRoot.Lstat(relPayload)
+	if err != nil || payloadInfo.Mode()&os.ModeSymlink != 0 || !payloadInfo.IsDir() {
+		return false
+	}
+	stagingRoot, err := baseRoot.OpenRoot(relPayload)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = stagingRoot.Close() }()
+	for _, f := range selected {
+		if f.ByteLength < 0 {
+			return false
+		}
+		srcRel := filepath.ToSlash(filepath.Clean(f.RelativePath))
+		if err := checkRootRelNoSymlink(stagingRoot, srcRel); err != nil {
+			return false
+		}
+		linfo, err := stagingRoot.Lstat(srcRel)
+		if err != nil {
+			return false
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			return false
+		}
+		if linfo.Size() != f.ByteLength {
+			return false
+		}
+	}
+	return true
 }
 
 func isUniqueConstraintErr(err error) bool {
