@@ -1078,3 +1078,158 @@ func TestForgetDownloadByHashAndForgetPersisted(t *testing.T) {
 	assert.Equal(t, 1, eng.forgetCalls)
 	assert.Equal(t, 3, eng.forgetPersistedCalls)
 }
+
+type strictPauseEngine struct {
+	*seedingFakeEngine
+}
+
+func (e *strictPauseEngine) Pause(ctx context.Context, engID int, hash string, gen uint64) error {
+	e.mu.Lock()
+	cur := e.statsByID[engID]
+	if cur.EngineState == "paused" {
+		e.pauseCalls++
+		e.mu.Unlock()
+		return errors.New("torrent is already paused (HTTP 400)")
+	}
+	e.mu.Unlock()
+	return e.seedingFakeEngine.Pause(ctx, engID, hash, gen)
+}
+
+func TestCommitJobSeedingAvoidsDoublePauseAndRetryOnPausedEngine(t *testing.T) {
+	ctx := context.Background()
+	content := []byte("strict-single-pause-payload")
+
+	// 1. Normal commit (verified -> done) pauses exactly once even with SeedAfterDownload=true.
+	{
+		const hash = "8888888888888888888888888888888888888888"
+		_, st, job, _ := setupCommitFixture(t, hash, map[string][]byte{"ep1.mkv": content})
+		eng := &strictPauseEngine{seedingFakeEngine: newSeedingFakeEngine()}
+		eng.register(hash, LiveProgress{EngineState: "live", Finished: true})
+
+		got, err := CommitJob(ctx, job.ID, CommitDeps{
+			Store:             st,
+			Engine:            eng,
+			VolumeSpace:       generousSpace,
+			SeedAfterDownload: func() bool { return true },
+			IsSuspended:       func() bool { return false },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PhaseDone, got.Phase)
+		assert.True(t, got.Seeding)
+		assert.Equal(t, 1, eng.pauseCalls, "Step 1 and Step 2 must not double-pause")
+		assert.Equal(t, 1, eng.startCalls)
+	}
+
+	// 2. Retry while already in PhaseCommitting with engine already paused skips Pause entirely.
+	{
+		const hash = "9999999999999999999999999999999999999999"
+		_, st, job, dlRoot := setupCommitFixture(t, hash, map[string][]byte{"ep1.mkv": content})
+		delivs := []Delivery{{
+			JobID:     job.ID,
+			FileIdx:   0,
+			TempRef:   filepath.Join(dlRoot, library.IncompleteDirName, "v2-"+job.ID, "ep1.mkv"),
+			TargetRef: filepath.Join(dlRoot, "ep1.mkv", "ep1.mkv"),
+			Step:      DeliveryPlanned,
+		}}
+		_, err := st.BeginCommit(ctx, job.ID, job.Generation, map[int]string{0: sha256Hex(content)}, delivs)
+		require.NoError(t, err)
+
+		eng := &strictPauseEngine{seedingFakeEngine: newSeedingFakeEngine()}
+		eng.register(hash, LiveProgress{EngineState: "paused", Finished: true})
+
+		got, err := CommitJob(ctx, job.ID, CommitDeps{
+			Store:             st,
+			Engine:            eng,
+			VolumeSpace:       generousSpace,
+			SeedAfterDownload: func() bool { return true },
+			IsSuspended:       func() bool { return false },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PhaseDone, got.Phase)
+		assert.True(t, got.Seeding)
+		assert.Equal(t, 0, eng.pauseCalls, "committing retry must skip Pause when engine reports paused")
+		assert.Equal(t, 1, eng.startCalls)
+	}
+}
+
+func TestV2DownloadAdapterPauseAndStartIdempotentOn400(t *testing.T) {
+	ctx := context.Background()
+	const hash = "abababababababababababababababababababab"
+
+	var (
+		actionStatus int
+		statsStatus  int
+		engineState  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/download/torrents/5/pause", "/download/torrents/5/start":
+			w.WriteHeader(actionStatus)
+			if actionStatus == http.StatusOK {
+				_, _ = w.Write([]byte(`{}`))
+			} else {
+				_, _ = w.Write([]byte(`{"code":"ERR_BAD_REQUEST","error":"bad request"}`))
+			}
+		case "/download/torrents/5/stats/v1":
+			w.WriteHeader(statsStatus)
+			if statsStatus == http.StatusOK {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"state": engineState,
+				})
+			} else {
+				_, _ = w.Write([]byte(`{"code":"ERR_NOT_FOUND","error":"not found"}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := rqbit.NewV2Client("inst", "tok")
+	adapter := NewV2DownloadAdapter(func(context.Context) (string, *rqbit.V2Client, error) {
+		return srv.URL, c, nil
+	})
+
+	// Pause: 400 + Stats=="paused" -> idempotent nil.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "paused"
+	require.NoError(t, adapter.Pause(ctx, 5, hash, 1))
+
+	// Pause: 400 + Stats=="error" -> returns 400.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "error"
+	var apiErr *rqbit.V2APIStatusError
+	err := adapter.Pause(ctx, 5, hash, 1)
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+
+	// Pause: 400 + Stats=="live" -> returns 400.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "live"
+	err = adapter.Pause(ctx, 5, hash, 1)
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+
+	// Pause: 400 + Stats 404 -> returns 400.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusNotFound, ""
+	err = adapter.Pause(ctx, 5, hash, 1)
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+
+	// Start: 400 + Stats=="live" -> idempotent nil.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "live"
+	require.NoError(t, adapter.Start(ctx, 5, hash, 1))
+
+	// Start: 400 + Stats=="initializing" -> idempotent nil.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "initializing"
+	require.NoError(t, adapter.Start(ctx, 5, hash, 1))
+
+	// Start: 400 + Stats=="paused" -> returns 400.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "paused"
+	err = adapter.Start(ctx, 5, hash, 1)
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+
+	// Start: 400 + Stats=="error" -> returns 400.
+	actionStatus, statsStatus, engineState = http.StatusBadRequest, http.StatusOK, "error"
+	err = adapter.Start(ctx, 5, hash, 1)
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+}
