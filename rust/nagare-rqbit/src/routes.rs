@@ -383,6 +383,14 @@ async fn h_stream_add(State(state): State<AppState>, req: Request) -> Response {
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let req = if !is_list_only_query(&req) {
+        match append_internal_query_params(req, &[("overwrite", "true")]) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    } else {
+        req
+    };
     let api = match state.runtime.ensure_stream_api().await {
         Ok(a) => a,
         Err(_) => {
@@ -436,7 +444,13 @@ async fn h_download_add(State(state): State<AppState>, req: Request) -> Response
                 );
             }
         }
-        match append_internal_download_params(req, &format!("{jid}/payload")) {
+        match append_internal_query_params(
+            req,
+            &[
+                ("sub_folder", &format!("{jid}/payload")),
+                ("overwrite", "true"),
+            ],
+        ) {
             Ok(r) => r,
             Err(resp) => return resp,
         }
@@ -496,14 +510,22 @@ fn is_list_only_query(req: &Request) -> bool {
 }
 
 #[allow(clippy::result_large_err)]
-fn append_internal_download_params(
+fn append_internal_query_params(
     mut req: Request,
-    sub_folder: &str,
+    params: &[(&str, &str)],
 ) -> Result<Request, Response> {
+    if params.is_empty() {
+        return Ok(req);
+    }
     let path = req.uri().path().to_string();
+    let extra = params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
     let new_pq = match req.uri().query() {
-        Some(q) if !q.is_empty() => format!("{path}?{q}&sub_folder={sub_folder}&overwrite=true"),
-        _ => format!("{path}?sub_folder={sub_folder}&overwrite=true"),
+        Some(q) if !q.is_empty() => format!("{path}?{q}&{extra}"),
+        _ => format!("{path}?{extra}"),
     };
     let uri = http::Uri::builder()
         .path_and_query(new_pq)
@@ -1889,5 +1911,216 @@ mod tests {
 
         task2.abort();
         rt2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_add_overwrites_residual_file_and_handles_readd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, base, task) = spawn_server(tmp.path()).await;
+        let client = reqwest::Client::new();
+        let tok = rt.token.clone();
+
+        // Pre-populate a residual file in stream_dir matching the torrent's target filename.
+        let residual_name = "residual_stream.bin";
+        let residual_path = rt.paths.stream_dir.join(residual_name);
+        std::fs::create_dir_all(&rt.paths.stream_dir).unwrap();
+        std::fs::write(&residual_path, b"stale partial data").unwrap();
+
+        let torrent_bytes = make_torrent_bytes(residual_name, 0x33);
+        let r_add = client
+            .post(format!("{base}/stream/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        let add_status = r_add.status();
+        let add_text = r_add.text().await.unwrap();
+        assert_eq!(
+            add_status,
+            StatusCode::OK,
+            "stream add must overwrite residual file, body={add_text:?}"
+        );
+        let added: serde_json::Value = serde_json::from_str(&add_text).unwrap();
+        let info_hash = added["details"]["info_hash"].as_str().unwrap().to_string();
+
+        // Re-adding the same infohash while active in memory must return 200 cleanly.
+        let r_readd_active = client
+            .post(format!("{base}/stream/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        let active_status = r_readd_active.status();
+        let active_text = r_readd_active.text().await.unwrap();
+        assert_eq!(
+            active_status,
+            StatusCode::OK,
+            "re-adding active stream torrent must return 200, body={active_text:?}"
+        );
+        let readded_active: serde_json::Value = serde_json::from_str(&active_text).unwrap();
+        assert_eq!(readded_active["details"]["info_hash"], info_hash);
+
+        // Pause the managed torrent, then re-add again and verify 200 cleanly.
+        let r_pause = client
+            .post(format!("{base}/stream/torrents/{info_hash}/pause"))
+            .header(HEADER_TOKEN, &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pause.status(), StatusCode::OK);
+
+        let r_readd_paused = client
+            .post(format!("{base}/stream/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        let paused_status = r_readd_paused.status();
+        let paused_text = r_readd_paused.text().await.unwrap();
+        assert_eq!(
+            paused_status,
+            StatusCode::OK,
+            "re-adding paused stream torrent must return 200, body={paused_text:?}"
+        );
+        let readded_paused: serde_json::Value = serde_json::from_str(&paused_text).unwrap();
+        assert_eq!(readded_paused["details"]["info_hash"], info_hash);
+
+        task.abort();
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn add_query_param_guards_and_list_only_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, base, task) = spawn_server(tmp.path()).await;
+        let client = reqwest::Client::new();
+        let tok = rt.token.clone();
+
+        // Unlock download scope.
+        let r_rec = client
+            .post(format!("{base}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok)
+            .json(&serde_json::json!({ "instance": rt.instance, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec.status(), StatusCode::OK);
+
+        let torrent_bytes = make_torrent_bytes("query_guard.bin", 0x44);
+
+        // External overwrite=true and sub_folder=foo must be rejected on BOTH scopes.
+        for path in ["/stream/torrents", "/download/torrents"] {
+            for qs in ["overwrite=true", "sub_folder=foo"] {
+                let mut req = client
+                    .post(format!("{base}{path}?{qs}"))
+                    .header(HEADER_TOKEN, &tok)
+                    .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+                    .body(torrent_bytes.clone());
+                if path == "/download/torrents" {
+                    req = req.header(HEADER_JOB_ID, "job-guard-test");
+                }
+                let r = req.send().await.unwrap();
+                assert_eq!(
+                    r.status(),
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 for {path}?{qs}"
+                );
+            }
+        }
+
+        // Verify internal query helper appends params cleanly without touching empty param lists.
+        let req_dl = Request::builder()
+            .uri("/download/torrents?is_url=false")
+            .body(Body::empty())
+            .unwrap();
+        let req_dl = append_internal_query_params(
+            req_dl,
+            &[("sub_folder", "job-1/payload"), ("overwrite", "true")],
+        )
+        .unwrap();
+        assert_eq!(
+            req_dl.uri().query(),
+            Some("is_url=false&sub_folder=job-1/payload&overwrite=true")
+        );
+
+        let req_stream = Request::builder()
+            .uri("/stream/torrents")
+            .body(Body::empty())
+            .unwrap();
+        let req_stream =
+            append_internal_query_params(req_stream, &[("overwrite", "true")]).unwrap();
+        assert_eq!(req_stream.uri().query(), Some("overwrite=true"));
+
+        let req_noop = Request::builder()
+            .uri("/stream/torrents?list_only=true")
+            .body(Body::empty())
+            .unwrap();
+        let req_noop = append_internal_query_params(req_noop, &[]).unwrap();
+        assert_eq!(req_noop.uri().query(), Some("list_only=true"));
+
+        // Verify is_list_only_query gates both scopes (neither overwrite nor sub_folder appended).
+        let req_list_only = Request::builder()
+            .uri("/stream/torrents?list_only=true")
+            .body(Body::empty())
+            .unwrap();
+        assert!(is_list_only_query(&req_list_only));
+        let req_not_list_only = Request::builder()
+            .uri("/stream/torrents?is_url=false")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!is_list_only_query(&req_not_list_only));
+
+        // list_only=true on /stream/torrents succeeds without materializing files in stream_dir.
+        let r_s_list = client
+            .post(format!("{base}/stream/torrents?list_only=true"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_s_list.status(), StatusCode::OK);
+        assert!(
+            !rt.paths.stream_dir.join("query_guard.bin").exists(),
+            "list_only=true on stream must not write payload files"
+        );
+
+        // list_only=true on /download/torrents succeeds without X-Nagare-Job-Id or job dir.
+        let r_d_list = client
+            .post(format!("{base}/download/torrents?list_only=true"))
+            .header(HEADER_TOKEN, &tok)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_d_list.status(), StatusCode::OK);
+        assert!(
+            !rt.paths.download_dir.join("query_guard.bin").exists(),
+            "list_only=true on download must not write payload files"
+        );
+
+        // Non-list_only /download/torrents still enforces sub_folder={jid}/payload.
+        let jid = "job-sub-enforce";
+        let r_d_add = client
+            .post(format!("{base}/download/torrents?is_url=false"))
+            .header(HEADER_TOKEN, &tok)
+            .header(HEADER_JOB_ID, jid)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_d_add.status(), StatusCode::OK);
+        assert!(rt.paths.download_dir.join(jid).join("payload").is_dir());
+
+        task.abort();
+        rt.shutdown().await;
     }
 }

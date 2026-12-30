@@ -35,6 +35,11 @@ pub const DEFAULT_FD_POOL_LIMIT: usize = 32;
 #[cfg(not(target_os = "android"))]
 pub const DEFAULT_FD_POOL_LIMIT: usize = 64;
 
+#[cfg(target_os = "android")]
+pub const DEFAULT_STREAM_PEER_LIMIT: usize = 24;
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_STREAM_PEER_LIMIT: usize = 32;
+
 const STREAM_DIR_LOCK_FILE: &str = ".nagare-stream.lock";
 const DOWNLOAD_STATE_LOCK_FILE: &str = ".download-state.lock";
 const CLEAN_MARKER_FILE: &str = "clean.marker";
@@ -803,6 +808,7 @@ impl NagareRuntime {
                 peer_opts: Some(peer_connection_options(STREAM_PEER_READ_WRITE_TIMEOUT)),
             }),
             cancellation_token: Some(self.cancel.child_token()),
+            peer_limit: Some(DEFAULT_STREAM_PEER_LIMIT),
             ..Default::default()
         };
 
@@ -887,6 +893,7 @@ impl NagareRuntime {
                 upload_bps: limits.upload_bps.and_then(std::num::NonZeroU32::new),
             },
             cancellation_token: Some(self.cancel.child_token()),
+            peer_limit: Some(DEFAULT_STREAM_PEER_LIMIT),
             ..Default::default()
         };
 

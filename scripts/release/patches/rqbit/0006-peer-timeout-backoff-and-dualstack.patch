@@ -449,10 +449,10 @@ index dcb7eb2..c22fdeb 100644
                      allow_overwrite: opts.overwrite,
                      output_folder,
 diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
-index d359656..de9e1f6 100644
+index df9d194..3601cc4 100644
 --- a/crates/librqbit/src/torrent_state/live/mod.rs
 +++ b/crates/librqbit/src/torrent_state/live/mod.rs
-@@ -495,15 +495,13 @@ impl TorrentStateLive {
+@@ -497,15 +497,13 @@ impl TorrentStateLive {
              tx,
              counters,
              first_message_received: AtomicBool::new(false),
@@ -471,7 +471,7 @@ index d359656..de9e1f6 100644
          let peer_connection = PeerConnection::new(
              checked_peer.addr,
              self.shared.info_hash,
-@@ -562,16 +560,14 @@ impl TorrentStateLive {
+@@ -566,16 +564,14 @@ impl TorrentStateLive {
              tx,
              counters,
              first_message_received: AtomicBool::new(false),
@@ -491,7 +491,7 @@ index d359656..de9e1f6 100644
          let peer_connection = PeerConnection::new(
              addr,
              state.shared.info_hash,
-@@ -1048,6 +1044,29 @@ impl TorrentStateLive {
+@@ -1052,6 +1048,29 @@ impl TorrentStateLive {
  }
  
  const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
@@ -521,7 +521,7 @@ index d359656..de9e1f6 100644
  const STARVED_PEER_REQUEST_WINDOW: usize = 32;
  
  struct PeerFlowControl {
-@@ -1087,6 +1106,10 @@ struct PeerHandler {
+@@ -1111,6 +1130,10 @@ struct PeerHandler {
      tx: PeerTx,
  
      first_message_received: AtomicBool,
@@ -532,7 +532,7 @@ index d359656..de9e1f6 100644
  
      cancel_token: CancellationToken,
  
-@@ -1325,6 +1348,7 @@ impl PeerHandler {
+@@ -1349,6 +1372,7 @@ impl PeerHandler {
              }
          };
          let prev = pe.value_mut().take_state(peers);
@@ -540,7 +540,7 @@ index d359656..de9e1f6 100644
  
          match prev {
              PeerState::Connecting(_) => {}
-@@ -1403,6 +1427,15 @@ impl PeerHandler {
+@@ -1428,6 +1452,15 @@ impl PeerHandler {
              return Ok(());
          }
  
@@ -556,7 +556,7 @@ index d359656..de9e1f6 100644
          let backoff = pe.value_mut().stats.backoff.next();
  
          // Prevent deadlocks.
-@@ -1925,6 +1958,8 @@ impl PeerHandler {
+@@ -2090,6 +2123,8 @@ impl PeerHandler {
              state: &TorrentStateLive,
              addr: PeerHandle,
              counters: &AtomicPeerCounters,
@@ -564,53 +564,45 @@ index d359656..de9e1f6 100644
 +            checksum_failed: &AtomicBool,
              piece: &Piece<ByteBuf<'_>>,
              chunk_info: &ChunkInfo,
-         ) -> anyhow::Result<()> {
-@@ -1990,6 +2025,7 @@ impl PeerHandler {
+             req_epoch: u64,
+@@ -2203,6 +2238,7 @@ impl PeerHandler {
  
                  match chunk_marking_result {
-                     Some(ChunkMarkingResult::Completed) => {
+                     ChunkMarkingResult::Completed => {
 +                        received_valid_chunk.store(true, Ordering::Relaxed);
                          trace!("piece={} done, will write and checksum", piece.index);
-                         // Remove from inflight to prevent others from stealing it during hash check.
-                         g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
-@@ -1999,7 +2035,10 @@ impl PeerHandler {
+                         // Atomically remove from inflight to prevent others from taking it during hash check.
+                         (pieces.take_inflight(chunk_info.piece_index), was_coop)
+@@ -2211,7 +2247,10 @@ impl PeerHandler {
                          debug!("piece={} was done by someone else, ignoring", piece.index);
-                         return Ok(());
+                         return Ok(was_coop);
                      }
--                    Some(ChunkMarkingResult::NotCompleted) => None,
-+                    Some(ChunkMarkingResult::NotCompleted) => {
+-                    ChunkMarkingResult::NotCompleted => (None, was_coop),
++                    ChunkMarkingResult::NotCompleted => {
 +                        received_valid_chunk.store(true, Ordering::Relaxed);
-+                        None
++                        (None, was_coop)
 +                    }
-                     None => {
-                         anyhow::bail!(
-                             "bogus data received: {:?}, cannot map this to a chunk, dropping peer",
-@@ -2065,6 +2104,7 @@ impl PeerHandler {
-                     state.transmit_haves(chunk_info.piece_index);
                  }
-                 false => {
-+                    checksum_failed.store(true, Ordering::Relaxed);
-                     warn!(
-                         id = state.shared.id,
-                         info_hash = ?state.shared.info_hash,
-@@ -2086,7 +2126,15 @@ impl PeerHandler {
-             .shared
-             .spawner
-             .block_in_place_with_semaphore(|| {
--                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
-+                write_to_disk(
-+                    &self.state,
-+                    self.addr,
-+                    &self.counters,
+             };
+ 
+@@ -2296,6 +2335,7 @@ impl PeerHandler {
+                         );
+                         return Ok(false);
+                     } else {
++                        checksum_failed.store(true, Ordering::Relaxed);
+                         warn!(
+                             id = state.shared.id,
+                             info_hash = ?state.shared.info_hash,
+@@ -2320,6 +2360,8 @@ impl PeerHandler {
+                     &self.state,
+                     self.addr,
+                     &self.counters,
 +                    &self.received_valid_chunk,
 +                    &self.checksum_failed,
-+                    &piece,
-+                    &chunk_info,
-+                )
-             })
-             .await
-             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
-@@ -2257,4 +2305,48 @@ mod tests {
+                     &piece,
+                     &chunk_info,
+                     req_epoch,
+@@ -2498,4 +2540,48 @@ mod tests {
              Some(131_072)
          );
      }
