@@ -82,6 +82,7 @@ const SETTINGS: SettingsData = {
   torrent: {
     enabled: true,
     seeding: false,
+    seedAfterDownload: true,
     trackers: [],
     useDefaultTrackers: true,
     defaultTrackers: [],

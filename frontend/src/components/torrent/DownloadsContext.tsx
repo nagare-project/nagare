@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react'
 import { useRouter } from '@tanstack/react-router'
 import { ApiAuthError } from '../../lib/api'
-import { fetchDownloads, removeDownload } from '../../lib/endpoints'
+import { fetchDownloads, removeDownload, stopDownloadSeeding } from '../../lib/endpoints'
 import type { DownloadsData, DownloadTask } from '../../lib/endpoints'
 import { errorText } from '../../lib/format'
 
@@ -33,6 +33,7 @@ export interface DownloadsContextValue {
   markAllRead: () => void
   refresh: () => Promise<DownloadsData | null>
   remove: (id: string) => Promise<void>
+  stopSeeding: (id: string) => Promise<void>
   clearCompleted: () => Promise<void>
   /** 媒体库页挂载时注册：在媒体库页点提示条「立即播放」时直接拉起快速播放弹窗，返回 true 表示已处理 */
   registerLibraryPlay: (fn: ((notice: CompletedNotice) => boolean) | null) => void
@@ -47,6 +48,10 @@ function isTaskActive(task: DownloadTask): boolean {
     return task.phase !== 'paused' && task.phase !== 'done' && task.phase !== 'failed'
   }
   return task.state === 'metadata' || task.state === 'downloading'
+}
+
+function shouldPollFast(task: DownloadTask): boolean {
+  return isTaskActive(task) || task.seeding === true
 }
 
 function toCompletedNotice(task: DownloadTask): CompletedNotice {
@@ -231,7 +236,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
       setData(next)
       setError(null)
       processDownloads(next)
-      scheduleNext(next.downloads.some(isTaskActive))
+      scheduleNext(next.downloads.some(shouldPollFast))
       return next
     } catch (err) {
       if (!aliveRef.current || seq !== requestSeqRef.current) return null
@@ -290,8 +295,23 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     await load()
   }, [load])
 
+  const stopSeeding = useCallback(async (id: string): Promise<void> => {
+    const updated = await stopDownloadSeeding(id)
+    if (!aliveRef.current) return
+    setData((prev) => {
+      if (prev === null) return prev
+      const next = {
+        ...prev,
+        downloads: prev.downloads.map((task) => (task.id === updated.id ? updated : task)),
+      }
+      dataRef.current = next
+      return next
+    })
+    await load()
+  }, [load])
+
   const clearCompleted = useCallback(async (): Promise<void> => {
-    const doneTasks = (dataRef.current?.downloads ?? []).filter((task) => task.state === 'done')
+    const doneTasks = (dataRef.current?.downloads ?? []).filter((task) => task.state === 'done' && !task.seeding)
     if (doneTasks.length === 0) {
       markAllRead()
       return
@@ -341,6 +361,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     markAllRead,
     refresh: load,
     remove,
+    stopSeeding,
     clearCompleted,
     registerLibraryPlay,
     triggerLibraryPlay,
@@ -355,6 +376,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     markAllRead,
     load,
     remove,
+    stopSeeding,
     clearCompleted,
     registerLibraryPlay,
     triggerLibraryPlay,

@@ -1153,8 +1153,10 @@ export interface TorrentSettings {
    * 此时所有 /api/torrent/* 返回 503。降级运行可以，但必须让用户看见。
    */
   enabled: boolean
-  /** 停止播放后是否继续上传；播放期间的分片交换是 BT 协议必需的，不受此开关影响 */
+  /** 停止播放后是否继续上传；播放期间的分片交换是 BT 协议必需的，不受此开关影响（保留兼容旧客户端） */
   seeding: boolean
+  /** 下载完成并加入媒体库后是否继续做种（默认开启；关闭后会立即停止所有正在做种的任务） */
+  seedAfterDownload: boolean
   /** 用户自己追加的 tracker（内置组之外）；只补给公开种子 */
   trackers: string[]
   /** 是否启用内置的公共 tracker 组（默认开；关掉后只剩用户自填的） */
@@ -1190,6 +1192,7 @@ export type TorrentConfigData = TorrentSettings
 /** POST /api/torrent/config 的 body：字段均可选，缺席表示不改 */
 export interface TorrentConfigPatch {
   seeding?: boolean
+  seedAfterDownload?: boolean
   trackers?: string[]
   useDefaultTrackers?: boolean
   autoUpdateTrackers?: boolean
@@ -1280,6 +1283,10 @@ export interface DownloadTask {
   canSelect?: boolean
   selectionRev?: number
   exported?: boolean
+  seeding?: boolean
+  upRate?: number
+  uploadedBytes?: number
+  canStopSeeding?: boolean
 }
 
 export interface DownloadFileItem {
@@ -1332,6 +1339,10 @@ export function pauseDownload(id: string): Promise<DownloadTask> {
 
 export function resumeDownload(id: string): Promise<DownloadTask> {
   return requestJson<{ download: DownloadTask }>(`/api/downloads/${downloadIdSegment(id)}/resume`, 'POST').then(data => data.download)
+}
+
+export function stopDownloadSeeding(id: string): Promise<DownloadTask> {
+  return requestJson<{ download: DownloadTask }>(`/api/downloads/${downloadIdSegment(id)}/stop-seeding`, 'POST').then(data => data.download)
 }
 
 export function updateDownloadSelection(id: string, selectionRev: number, onlyFiles: number[]): Promise<DownloadTask> {

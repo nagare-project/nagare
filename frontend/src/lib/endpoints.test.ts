@@ -14,6 +14,7 @@ import {
   setSourceEnabled,
   setUpdateEnabled,
   shutdownNagare,
+  stopDownloadSeeding,
   streamPluginMagnets,
   streamSourceCandidates,
   syncSources,
@@ -269,5 +270,18 @@ describe('M4 运行时端点', () => {
     const { calls } = stubFetch({})
     await expect(shutdownNagare()).resolves.toBeUndefined()
     expect(calls[0]).toEqual({ url: '/api/shutdown', method: 'POST', body: undefined })
+  })
+
+  it('stopDownloadSeeding → POST /api/downloads/{id}/stop-seeding，id 编码并返回 download', async () => {
+    const download = { id: 'abc', state: 'done', seeding: false, uploadedBytes: 1024 }
+    const { calls } = stubFetch({ download })
+    await expect(stopDownloadSeeding(' a/b c ')).resolves.toEqual(download)
+    expect(calls[0]).toEqual({
+      url: '/api/downloads/a%2Fb%20c/stop-seeding',
+      method: 'POST',
+      body: undefined,
+    })
+    expect(() => stopDownloadSeeding('')).toThrow('无效的下载任务 ID')
+    expect(() => stopDownloadSeeding('..')).toThrow('无效的下载任务 ID')
   })
 })

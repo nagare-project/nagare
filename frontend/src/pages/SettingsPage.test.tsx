@@ -14,7 +14,7 @@ const settings = {
   animego: { loggedIn: false, baseUrl: 'https://account.example' },
   background: { mode: 'dock' }, player: { anime4k: 'off' },
   torrent: {
-    enabled: true, seeding: false, trackers: [], useDefaultTrackers: true, defaultTrackers: [],
+    enabled: true, seeding: false, seedAfterDownload: true, trackers: [], useDefaultTrackers: true, defaultTrackers: [],
     autoUpdateTrackers: true, peerFilterRuleUrl: '', portForwarding: true, listenPort: 6881,
     cacheDir: '/cache', cacheBytes: 0, downloadDir: '/Users/you/Downloads/nagare', downloadDirIsDefault: true,
     restartRequired: false, engine: 'anacrolix', engineFallbackReason: '',
@@ -114,7 +114,7 @@ describe('设置分区', () => {
     const shortcuts = getByRole(container, 'navigation', { name: '磁力任务与搜索' })
     const hrefs = getAllByRole(shortcuts, 'link').map((a) => a.getAttribute('href'))
     expect(hrefs).toEqual(['/torrents', '/search'])
-    expect(getByRole(container, 'switch', { name: '持续做种' })).not.toBeNull()
+    expect(getByRole(container, 'switch', { name: '下载完成后持续做种' })).not.toBeNull()
     await unmount()
   })
 

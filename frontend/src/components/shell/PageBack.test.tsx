@@ -24,6 +24,7 @@ const SETTINGS = {
   torrent: {
     enabled: true,
     seeding: false,
+    seedAfterDownload: true,
     trackers: [],
     useDefaultTrackers: true,
     defaultTrackers: [],
