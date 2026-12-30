@@ -1,0 +1,103 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 95acb6d..de54bc4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3347,8 +3347,7 @@ dependencies = [
+ [[package]]
+ name = "librqbit-utp"
+ version = "0.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4f3bfdc73944bc76cab24d5690a98816770040a654c449edf5ff2b9ba22626aa"
++source = "git+https://github.com/zerx-lab/librqbit-utp?rev=f6d50980a637957e0084c6f1a21f86d531c01b76#f6d50980a637957e0084c6f1a21f86d531c01b76"
+ dependencies = [
+  "bitvec",
+  "dontfrag",
+@@ -4871,9 +4870,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "ringbuf"
+-version = "0.4.8"
++version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "fe47b720588c8702e34b5979cb3271a8b1842c7cb6f57408efa70c779363488c"
++checksum = "b58b631e416dd7d84549d7e6a50f767e111f9b03e30d04f40072f6618f386aaf"
+ dependencies = [
+  "crossbeam-utils",
+  "portable-atomic",
+diff --git a/Cargo.toml b/Cargo.toml
+index 0a05530..1351357 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -156,3 +156,6 @@ urlencoding = "2"
+ uuid = "1"
+ walkdir = "2"
+ windows = "0.62"
++
++[patch.crates-io]
++librqbit-utp = { git = "https://github.com/zerx-lab/librqbit-utp", rev = "f6d50980a637957e0084c6f1a21f86d531c01b76" }
+diff --git a/crates/librqbit/src/listen.rs b/crates/librqbit/src/listen.rs
+index a21a039..607ba42 100644
+--- a/crates/librqbit/src/listen.rs
++++ b/crates/librqbit/src/listen.rs
+@@ -5,7 +5,9 @@ use std::{
+ 
+ use anyhow::Context;
+ use librqbit_dualstack_sockets::{BindOpts, TcpListener};
+-use librqbit_utp::{BindDevice, UtpSocketUdp, UtpSocketUdpOpts};
++use librqbit_utp::{
++    BindDevice, CongestionConfig, CongestionControllerKind, UtpSocketUdp, UtpSocketUdpOpts,
++};
+ use tokio::io::AsyncWrite;
+ use tokio_util::sync::CancellationToken;
+ use tracing::{info, warn};
+@@ -106,6 +108,22 @@ fn should_fallback_dualstack_to_ipv4(err: &librqbit_dualstack_sockets::Error) ->
+     }
+ }
+ 
++fn prepare_utp_opts(
++    utp_opts: Option<librqbit_utp::SocketOpts>,
++    parent_span: Option<tracing::Id>,
++    cancellation_token: CancellationToken,
++) -> librqbit_utp::SocketOpts {
++    let mut opts = utp_opts.unwrap_or_default();
++    opts.cancellation_token = cancellation_token;
++    opts.parent_span = parent_span;
++    opts.dont_wait_for_lastack = true;
++    opts.congestion = CongestionConfig {
++        kind: CongestionControllerKind::Ledbat,
++        ..Default::default()
++    };
++    opts
++}
++
+ impl ListenerOptions {
+     pub(crate) async fn start(
+         mut self,
+@@ -113,10 +131,11 @@ impl ListenerOptions {
+         cancellation_token: CancellationToken,
+         bind_device: Option<&BindDevice>,
+     ) -> anyhow::Result<ListenResult> {
+-        let mut utp_opts = self.utp_opts.take().unwrap_or_default();
+-        utp_opts.cancellation_token = cancellation_token.clone();
+-        utp_opts.parent_span = parent_span;
+-        utp_opts.dont_wait_for_lastack = true;
++        let utp_opts = prepare_utp_opts(
++            self.utp_opts.take(),
++            parent_span,
++            cancellation_token.clone(),
++        );
+ 
+         let mut listen_addr = if self.ipv4_only {
+             if self.listen_addr.is_ipv6() && self.listen_addr.ip().is_unspecified() {
+@@ -367,4 +386,11 @@ mod tests {
+ 
+         token.cancel();
+     }
++
++    #[test]
++    fn test_prepare_utp_opts_enables_ledbat() {
++        let opts = prepare_utp_opts(None, None, CancellationToken::new());
++        assert_eq!(opts.congestion.kind, CongestionControllerKind::Ledbat);
++        assert!(opts.dont_wait_for_lastack);
++    }
+ }

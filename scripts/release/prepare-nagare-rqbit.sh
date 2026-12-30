@@ -217,6 +217,7 @@ if [[ "$test_patches" -eq 1 ]]; then
     chunk_tracker::tests \
     piece_tracker::tests \
     http_api::handlers::tests \
+    http_client::tests \
     storage::filesystem \
     bitv::tests \
     session::tests \
