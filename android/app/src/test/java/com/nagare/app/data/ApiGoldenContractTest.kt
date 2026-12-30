@@ -317,10 +317,18 @@ class ApiGoldenContractTest {
         val torrent = requireNotNull(settingsEnv.data?.torrent)
         assertTrue(torrent.enabled)
         assertTrue(torrent.autoUpdateTrackers)
+        assertTrue(torrent.seedAfterDownload)
         assertEquals("anacrolix", torrent.engine)
         assertEquals(true, torrent.diagnostics?.ipv6Available)
         assertEquals(47850, torrent.listenPort)
         assertEquals(16, torrent.defaultTrackers.size)
+
+        val legacyTorrent = strictJson.decodeFromString(
+            TorrentSettings.serializer(),
+            """{"enabled":true,"seeding":false}""",
+        )
+        assertTrue(legacyTorrent.seedAfterDownload)
+        assertFalse(legacyTorrent.seeding)
 
         val windowEnv = decodeStrict("settings-desktop-window.json", SettingsResponse.serializer())
         assertEquals(true, windowEnv.data?.desktop?.window)
@@ -331,6 +339,7 @@ class ApiGoldenContractTest {
 
         val cfgEnv = decodeStrict("desktop-torrent-config.json", TorrentSettings.serializer())
         assertTrue(cfgEnv.data?.seeding == true)
+        assertTrue(cfgEnv.data?.seedAfterDownload == true)
         assertEquals(listOf("udp://tracker.example.test:6969/announce"), cfgEnv.data?.trackers)
 
         val selectEnv = decodeStrict("desktop-torrent-play-select.json", TorrentPlayResponse.serializer())
@@ -363,9 +372,13 @@ class ApiGoldenContractTest {
         val downloadsEnv = decodeStrict("desktop-downloads.json", DownloadsResponse.serializer())
         val downloads = requireNotNull(downloadsEnv.data)
         assertEquals("/home/you/Downloads/nagare", downloads.dir)
-        assertEquals(4, downloads.downloads.size)
+        assertEquals(5, downloads.downloads.size)
         assertEquals("downloading", downloads.downloads[0].state)
         assertEquals("done", downloads.downloads[1].state)
+        assertFalse(downloads.downloads[1].seeding)
+        assertEquals(0L, downloads.downloads[1].upRate)
+        assertEquals(0L, downloads.downloads[1].uploadedBytes)
+        assertFalse(downloads.downloads[1].canStopSeeding)
         assertEquals(1, downloads.downloads[1].paths.size)
         assertEquals("failed", downloads.downloads[2].state)
         val v2 = downloads.downloads[3]
@@ -377,6 +390,16 @@ class ApiGoldenContractTest {
         assertTrue(v2.canSelect)
         assertEquals(2, v2.selectionRev)
         assertTrue(v2.exported)
+        val seedingTask = downloads.downloads[4]
+        assertEquals("2222333344445555666677778888999900001111", seedingTask.id)
+        assertEquals("done", seedingTask.state)
+        assertEquals("done", seedingTask.phase)
+        assertFalse(seedingTask.isActive)
+        assertTrue(seedingTask.seeding)
+        assertEquals(256000L, seedingTask.upRate)
+        assertEquals(125829120L, seedingTask.uploadedBytes)
+        assertTrue(seedingTask.canStopSeeding)
+        assertEquals(5, seedingTask.peers)
 
         val sourcesEnv = decodeStrict("desktop-sources.json", SourcesResponse.serializer())
         assertEquals(1, sourcesEnv.data?.sources?.size)

@@ -49,6 +49,8 @@ data class TorrentsUiState(
     val clusters: List<WorkCluster> = emptyList(),
     val stoppingStream: Boolean = false,
     val removingIds: Set<String> = emptySet(),
+    val stoppingSeedingIds: Set<String> = emptySet(),
+    val clearingCompleted: Boolean = false,
     val savingDownloadDir: Boolean = false,
     val dirDialogError: String? = null,
     val toastMessage: String? = null,
@@ -60,6 +62,9 @@ data class TorrentsUiState(
 
     val doneCount: Int
         get() = downloads.count { it.state == "done" }
+
+    val clearableDoneCount: Int
+        get() = downloads.count { it.state == "done" && !it.seeding }
 
     val filteredDownloads: List<DownloadTask>
         get() = when (filter) {
@@ -246,8 +251,108 @@ class TorrentsViewModel(
         }
     }
 
+    fun stopDownloadSeeding(taskId: String) {
+        if (taskId.isBlank() ||
+            taskId in _uiState.value.stoppingSeedingIds ||
+            taskId in _uiState.value.removingIds
+        ) {
+            return
+        }
+        _uiState.update { it.copy(stoppingSeedingIds = it.stoppingSeedingIds + taskId) }
+        viewModelScope.launch {
+            try {
+                val updated = apiClient.stopDownloadSeeding(taskId)
+                _uiState.update { state ->
+                    state.copy(
+                        downloads = state.downloads.map { if (it.id == taskId) updated else it },
+                        downloadsError = null,
+                        toastMessage = "已停止做种",
+                    )
+                }
+                if (pollingActive) {
+                    scheduleDownloadsPoll()
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                _uiState.update { it.copy(toastMessage = err.message ?: "停止做种失败") }
+            } finally {
+                _uiState.update { it.copy(stoppingSeedingIds = it.stoppingSeedingIds - taskId) }
+            }
+        }
+    }
+
+    fun clearCompleted() {
+        if (_uiState.value.clearingCompleted) return
+        val targets = _uiState.value.downloads.filter {
+            it.state == "done" &&
+                !it.seeding &&
+                it.id !in _uiState.value.removingIds &&
+                it.id !in _uiState.value.stoppingSeedingIds
+        }
+        if (targets.isEmpty()) return
+        val targetIds = targets.map { it.id }.toSet()
+        _uiState.update {
+            it.copy(
+                clearingCompleted = true,
+                removingIds = it.removingIds + targetIds,
+            )
+        }
+        viewModelScope.launch {
+            val succeededIds = mutableSetOf<String>()
+            var failedCount = 0
+            try {
+                for (task in targets) {
+                    try {
+                        apiClient.removeDownload(task.id)
+                        succeededIds.add(task.id)
+                    } catch (err: CancellationException) {
+                        throw err
+                    } catch (_: Exception) {
+                        failedCount++
+                    }
+                }
+                val refreshed = try {
+                    apiClient.getDownloads()
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (_: Exception) {
+                    null
+                }
+                val toast = when {
+                    succeededIds.isEmpty() && failedCount > 0 -> "清空已完成记录失败（$failedCount 条失败）"
+                    failedCount > 0 -> "已清空 ${succeededIds.size} 条已完成记录，$failedCount 条失败"
+                    else -> "已清空 ${succeededIds.size} 条已完成记录"
+                }
+                _uiState.update { state ->
+                    val nextList = refreshed?.downloads ?: state.downloads.filterNot { it.id in succeededIds }
+                    state.copy(
+                        downloads = nextList,
+                        downloadsError = if (refreshed != null) null else state.downloadsError,
+                        toastMessage = toast,
+                    )
+                }
+                if (pollingActive) {
+                    scheduleDownloadsPoll()
+                }
+            } finally {
+                _uiState.update { state ->
+                    state.copy(
+                        clearingCompleted = false,
+                        removingIds = state.removingIds - targetIds,
+                    )
+                }
+            }
+        }
+    }
+
     fun removeDownload(taskId: String) {
-        if (taskId.isBlank() || taskId in _uiState.value.removingIds) return
+        if (taskId.isBlank() ||
+            taskId in _uiState.value.removingIds ||
+            taskId in _uiState.value.stoppingSeedingIds
+        ) {
+            return
+        }
         _uiState.update { it.copy(removingIds = it.removingIds + taskId) }
         viewModelScope.launch {
             try {
@@ -267,6 +372,9 @@ class TorrentsViewModel(
                         downloadsError = null,
                         toastMessage = "已移除下载任务",
                     )
+                }
+                if (pollingActive) {
+                    scheduleDownloadsPoll()
                 }
             } catch (err: CancellationException) {
                 throw err
@@ -306,6 +414,7 @@ class TorrentsViewModel(
                 val req = if (latestSettings != null) {
                     TorrentConfigRequest(
                         seeding = latestSettings.seeding,
+                        seedAfterDownload = latestSettings.seedAfterDownload,
                         trackers = latestSettings.trackers,
                         useDefaultTrackers = latestSettings.useDefaultTrackers,
                         portForwarding = latestSettings.portForwarding,
@@ -393,8 +502,8 @@ class TorrentsViewModel(
         downloadsPollJob?.cancel()
         downloadsPollJob = null
         if (!pollingActive) return
-        val hasActive = _uiState.value.downloads.any { isTaskActive(it) }
-        val delayMs = if (hasActive) downloadsActivePollMs else downloadsIdlePollMs
+        val needsFastPoll = shouldFastPollDownloads(_uiState.value.downloads)
+        val delayMs = if (needsFastPoll) downloadsActivePollMs else downloadsIdlePollMs
         downloadsPollJob = viewModelScope.launch {
             delay(delayMs)
             downloadsPollJob = null
@@ -468,6 +577,9 @@ class TorrentsViewModel(
         private val SEPARATOR_REGEX = Regex("""[\s._-]+""")
 
         fun isTaskActive(task: DownloadTask): Boolean = task.isActive
+
+        fun shouldFastPollDownloads(downloads: List<DownloadTask>): Boolean =
+            downloads.any { isTaskActive(it) || it.seeding }
 
         fun formatEta(seconds: Double): String {
             if (!seconds.isFinite() || seconds <= 0.0) return ""

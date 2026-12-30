@@ -258,14 +258,32 @@ fun TorrentsScreen(
             } else {
                 // Filter segmented bar (height = 40dp)
                 item(key = "filter_tabs") {
-                    DownloadFilterBar(
-                        selected = uiState.filter,
-                        allCount = uiState.allCount,
-                        activeCount = uiState.activeCount,
-                        doneCount = uiState.doneCount,
-                        onSelect = { vm.selectFilter(it) },
-                        modifier = Modifier.padding(horizontal = NagareSpacing.md),
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = NagareSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(NagareSpacing.sm),
+                    ) {
+                        DownloadFilterBar(
+                            selected = uiState.filter,
+                            allCount = uiState.allCount,
+                            activeCount = uiState.activeCount,
+                            doneCount = uiState.doneCount,
+                            onSelect = { vm.selectFilter(it) },
+                        )
+                        if (uiState.filter != DownloadFilter.ACTIVE && uiState.clearableDoneCount > 0) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                NagareGhostButton(
+                                    text = if (uiState.clearingCompleted) "清空中…" else "清空已完成记录",
+                                    enabled = !uiState.clearingCompleted,
+                                    onClick = { vm.clearCompleted() },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Task list or empty state
@@ -307,6 +325,7 @@ fun TorrentsScreen(
                             match = match,
                             apiClient = apiClient,
                             removing = task.id in uiState.removingIds,
+                            stoppingSeeding = task.id in uiState.stoppingSeedingIds,
                             onOpenDetail = {
                                 if (match != null) {
                                     onOpenDetail(match.anilistId, match.clusterKey)
@@ -314,6 +333,7 @@ fun TorrentsScreen(
                             },
                             onPause = { vm.pauseDownload(task.id) },
                             onResume = { vm.resumeDownload(task.id) },
+                            onStopSeeding = { vm.stopDownloadSeeding(task.id) },
                             onRequestRemove = { taskPendingRemove = task },
                             modifier = Modifier.padding(horizontal = NagareSpacing.md),
                         )
@@ -395,22 +415,27 @@ fun TorrentsScreen(
     taskPendingRemove?.let { target ->
         val displayName = target.name?.takeIf { it.isNotBlank() } ?: target.title
         val active = TorrentsViewModel.isTaskActive(target)
+        val seeding = target.seeding
         AlertDialog(
             onDismissRequest = { taskPendingRemove = null },
             containerColor = NagareColor.bgElevated,
             title = {
                 Text(
-                    text = if (active) "取消并删除下载" else "移除下载任务",
+                    text = when {
+                        active -> "取消并删除下载"
+                        seeding -> "停止做种并移除"
+                        else -> "移除下载任务"
+                    },
                     style = NagareTextStyles.h3,
                     color = NagareColor.text,
                 )
             },
             text = {
                 Text(
-                    text = if (active) {
-                        "确认取消「$displayName」并删除已下载的临时数据？"
-                    } else {
-                        "确认从下载列表中移除「$displayName」？"
+                    text = when {
+                        active -> "确认取消「$displayName」并删除已下载的临时数据？"
+                        seeding -> "确认停止做种并从下载列表中移除「$displayName」？已入库的媒体文件不会被删除。"
+                        else -> "确认从下载列表中移除「$displayName」？已入库的媒体文件不会被删除。"
                     },
                     style = NagareTextStyles.bodySm,
                     color = NagareColor.textSecondary,
@@ -425,7 +450,11 @@ fun TorrentsScreen(
             },
             confirmButton = {
                 NagareDangerButton(
-                    text = "确认删除",
+                    text = when {
+                        active -> "确认删除"
+                        seeding -> "停止并移除"
+                        else -> "确认移除"
+                    },
                     onClick = {
                         taskPendingRemove = null
                         vm.removeDownload(target.id)
@@ -726,9 +755,11 @@ private fun DownloadTaskCard(
     match: MatchedWork?,
     apiClient: NagareApiClient,
     removing: Boolean,
+    stoppingSeeding: Boolean = false,
     onOpenDetail: () -> Unit,
     onPause: () -> Unit = {},
     onResume: () -> Unit = {},
+    onStopSeeding: () -> Unit = {},
     onRequestRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -772,9 +803,13 @@ private fun DownloadTaskCard(
                     )
                     NagareCircleIconButton(
                         icon = Icons.Rounded.DeleteOutline,
-                        contentDescription = "删除下载任务",
-                        iconTint = if (removing) NagareColor.textTertiary else NagareColor.error,
-                        onClick = { if (!removing) onRequestRemove() },
+                        contentDescription = when {
+                            TorrentsViewModel.isTaskActive(task) -> "取消并删除下载"
+                            task.seeding -> "停止做种并从列表移除"
+                            else -> "删除下载任务"
+                        },
+                        iconTint = if (removing || stoppingSeeding) NagareColor.textTertiary else NagareColor.error,
+                        onClick = { if (!removing && !stoppingSeeding) onRequestRemove() },
                     )
                 }
 
@@ -896,23 +931,51 @@ private fun DownloadTaskCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             NagareStatusBadge(text = "已完成 · 已自动入库", tone = BadgeTone.SUCCESS)
-                            if (totalSize != null) {
-                                Text(
-                                    text = Formatters.formatBytes(totalSize),
-                                    style = NagareTextStyles.monoCaption,
-                                    color = NagareColor.textSecondary,
-                                )
+                            if (task.seeding) {
+                                NagareStatusBadge(text = "做种中", tone = BadgeTone.ACCENT)
                             }
                         }
-                        if (match != null && (match.anilistId > 0 || match.clusterKey.isNotBlank())) {
+                        val doneMetrics = buildList {
+                            if (totalSize != null) {
+                                add(Formatters.formatBytes(totalSize))
+                            }
+                            if (task.seeding) {
+                                add("↑ ${Formatters.formatBytes(task.upRate)}/s")
+                                add("已上传 ${Formatters.formatBytes(task.uploadedBytes)}")
+                                add("${task.peers} 节点")
+                            } else if (task.uploadedBytes > 0L) {
+                                add("已上传 ${Formatters.formatBytes(task.uploadedBytes)}")
+                            }
+                        }.joinToString(" · ")
+                        if (doneMetrics.isNotEmpty()) {
+                            Text(
+                                text = doneMetrics,
+                                style = NagareTextStyles.monoCaption,
+                                color = NagareColor.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        val hasOpenDetail = match != null && (match.anilistId > 0 || match.clusterKey.isNotBlank())
+                        if (task.canStopSeeding || hasOpenDetail) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Start,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                NagareGhostButton(
-                                    text = "打开作品",
-                                    onClick = onOpenDetail,
-                                )
+                                if (task.canStopSeeding) {
+                                    NagareGhostButton(
+                                        text = if (stoppingSeeding) "停止中…" else "停止做种",
+                                        enabled = !stoppingSeeding && !removing,
+                                        onClick = onStopSeeding,
+                                    )
+                                }
+                                if (hasOpenDetail) {
+                                    NagareGhostButton(
+                                        text = "打开作品",
+                                        onClick = onOpenDetail,
+                                    )
+                                }
                             }
                         }
                     }

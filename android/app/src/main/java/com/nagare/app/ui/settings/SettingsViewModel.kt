@@ -279,11 +279,12 @@ class SettingsViewModel(
 
     fun saveTorrentConfig(
         downloadDir: String,
-        seeding: Boolean,
+        seedAfterDownload: Boolean,
         useDefaultTrackers: Boolean,
         portForwarding: Boolean,
         trackersText: String,
         listenPortText: String,
+        seeding: Boolean? = null,
         onSaved: (TorrentSettings) -> Unit = {},
     ) {
         if (_uiState.value.savingTorrentConfig) return
@@ -307,6 +308,7 @@ class SettingsViewModel(
                 val updated = apiClient.updateTorrentConfig(
                     TorrentConfigRequest(
                         seeding = seeding,
+                        seedAfterDownload = seedAfterDownload,
                         trackers = trackers,
                         useDefaultTrackers = useDefaultTrackers,
                         portForwarding = portForwarding,

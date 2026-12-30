@@ -834,6 +834,7 @@ data class TorrentDiagnostics(
 data class TorrentSettings(
     val enabled: Boolean = false,
     val seeding: Boolean = false,
+    val seedAfterDownload: Boolean = true,
     val trackers: List<String> = emptyList(),
     val useDefaultTrackers: Boolean = true,
     val defaultTrackers: List<String> = emptyList(),
@@ -855,6 +856,7 @@ data class TorrentSettings(
 @Serializable
 data class TorrentConfigRequest(
     val seeding: Boolean? = null,
+    val seedAfterDownload: Boolean? = null,
     val trackers: List<String>? = null,
     val useDefaultTrackers: Boolean? = null,
     val portForwarding: Boolean? = null,
@@ -945,6 +947,10 @@ data class DownloadTask(
     val canSelect: Boolean = false,
     val selectionRev: Int = 0,
     val exported: Boolean = false,
+    val seeding: Boolean = false,
+    val upRate: Long = 0L,
+    val uploadedBytes: Long = 0L,
+    val canStopSeeding: Boolean = false,
 ) {
     val isActive: Boolean
         get() = when (phase) {

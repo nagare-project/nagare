@@ -670,10 +670,10 @@ fun SettingsScreen(
             saving = uiState.savingTorrentConfig,
             clearingCache = uiState.clearingTorrentCache,
             onDismiss = { showTorrentSheet = false },
-            onSave = { dir, seeding, defaultTrackers, portFwd, trackers, port ->
+            onSave = { dir, seedAfterDownload, defaultTrackers, portFwd, trackers, port ->
                 vm.saveTorrentConfig(
                     downloadDir = dir,
-                    seeding = seeding,
+                    seedAfterDownload = seedAfterDownload,
                     useDefaultTrackers = defaultTrackers,
                     portForwarding = portFwd,
                     trackersText = trackers,
@@ -1045,7 +1045,7 @@ private fun TorrentConfigBottomSheet(
     onDismiss: () -> Unit,
     onSave: (
         downloadDir: String,
-        seeding: Boolean,
+        seedAfterDownload: Boolean,
         useDefaultTrackers: Boolean,
         portForwarding: Boolean,
         trackersText: String,
@@ -1060,7 +1060,7 @@ private fun TorrentConfigBottomSheet(
     }
     var downloadDir by remember(torrent) { mutableStateOf(initialCustomDir) }
     var pickerHint by remember { mutableStateOf<String?>(null) }
-    var seeding by remember(torrent) { mutableStateOf(torrent?.seeding ?: false) }
+    var seedAfterDownload by remember(torrent) { mutableStateOf(torrent?.seedAfterDownload ?: true) }
     var useDefaultTrackers by remember(torrent) { mutableStateOf(torrent?.useDefaultTrackers ?: true) }
     var portForwarding by remember(torrent) { mutableStateOf(torrent?.portForwarding ?: false) }
     var trackersText by remember(torrent) { mutableStateOf(torrent?.trackers?.joinToString("\n").orEmpty()) }
@@ -1174,11 +1174,11 @@ private fun TorrentConfigBottomSheet(
             )
 
             TorrentSwitchRow(
-                title = "允许做种",
-                subtitle = "停止播放后继续向其他节点分享分片",
-                checked = seeding,
+                title = "下载完成后持续做种",
+                subtitle = "下载完成并加入媒体库后继续向其他节点分享；退至后台时将自动挂起以节省电量。关闭后会立即停止所有正在做种的任务（不影响已入库文件）。默认开启。",
+                checked = seedAfterDownload,
                 enabled = controlsEnabled,
-                onCheckedChange = { seeding = it },
+                onCheckedChange = { seedAfterDownload = it },
             )
             TorrentSwitchRow(
                 title = if ((torrent?.defaultTrackers?.size ?: 0) > 0) {
@@ -1289,7 +1289,7 @@ private fun TorrentConfigBottomSheet(
                     onClick = {
                         onSave(
                             downloadDir,
-                            seeding,
+                            seedAfterDownload,
                             useDefaultTrackers,
                             portForwarding,
                             trackersText,

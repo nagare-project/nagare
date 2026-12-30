@@ -576,6 +576,20 @@ class NagareApiClient(
         return executeAndDecode(request, AddDownloadResponse.serializer()).download
     }
 
+    suspend fun stopDownloadSeeding(id: String): DownloadTask {
+        require(id.isNotBlank()) { "download id must not be blank" }
+        val ep = requireEndpoint()
+        val url = buildUrl(ep.baseUrl, "/api/downloads", emptyMap())
+            .newBuilder()
+            .addPathSegment(id)
+            .addPathSegment("stop-seeding")
+            .build()
+        val request = baseRequestBuilder(ep, url)
+            .post(EMPTY_JSON_OBJECT.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return executeAndDecode(request, AddDownloadResponse.serializer()).download
+    }
+
     suspend fun updateDownloadSelection(id: String, selectionRev: Int, onlyFiles: List<Int>): DownloadTask {
         require(id.isNotBlank()) { "download id must not be blank" }
         val ep = requireEndpoint()
