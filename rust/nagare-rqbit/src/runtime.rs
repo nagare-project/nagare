@@ -13,8 +13,8 @@ use librqbit::limits::LimitsConfig;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::storage::filesystem::{BoundedFdPool, FilesystemStorageFactory};
 use librqbit::{
-    ConnectionOptions, DhtSessionConfig, ListenerMode, ListenerOptions, PeerConnectionOptions,
-    Session, SessionOptions, SessionPersistenceConfig,
+    ConnectionOptions, DhtSessionConfig, ListenerMode, ListenerOptions, MseMode,
+    PeerConnectionOptions, PiecePicking, Session, SessionOptions, SessionPersistenceConfig,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,24 @@ const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const STREAM_PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(150);
 const DOWNLOAD_PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(150);
 const PEER_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Compile-time MSE (Message Stream Encryption) policy per session.
+/// Kept out of `StartupConfig` so `PROTOCOL_VERSION = 1` stays unchanged.
+pub const STREAM_MSE_MODE: MseMode = MseMode::Enabled;
+pub const DOWNLOAD_MSE_MODE: MseMode = MseMode::Enabled;
+
+/// Stream sessions stay strictly sequential even during prefetch gaps between critical pieces.
+fn stream_session_piece_picking() -> PiecePicking {
+    PiecePicking {
+        sequential: true,
+        first_last_pieces_first: false,
+    }
+}
+
+/// Download sessions default to rarest-first piece selection.
+fn download_session_piece_picking() -> PiecePicking {
+    PiecePicking::default()
+}
 static NEXT_MARKER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn listener_options(port: u16, port_forwarding: bool) -> ListenerOptions {
@@ -143,12 +161,16 @@ fn listener_options(port: u16, port_forwarding: bool) -> ListenerOptions {
     }
 }
 
-fn peer_connection_options(read_write_timeout: Duration) -> PeerConnectionOptions {
+fn peer_connection_options(
+    read_write_timeout: Duration,
+    mse_mode: MseMode,
+) -> PeerConnectionOptions {
     PeerConnectionOptions {
         connect_timeout: Some(PEER_CONNECT_TIMEOUT),
         read_write_timeout: Some(read_write_timeout),
         keep_alive_interval: Some(PEER_KEEP_ALIVE_INTERVAL),
         max_request_window: None,
+        mse_mode,
     }
 }
 
@@ -891,10 +913,15 @@ impl NagareRuntime {
             connect: Some(ConnectionOptions {
                 enable_tcp: true,
                 proxy_url: None,
-                peer_opts: Some(peer_connection_options(STREAM_PEER_READ_WRITE_TIMEOUT)),
+                peer_opts: Some(peer_connection_options(
+                    STREAM_PEER_READ_WRITE_TIMEOUT,
+                    STREAM_MSE_MODE,
+                )),
             }),
             cancellation_token: Some(self.cancel.child_token()),
             peer_limit: stream_session_peer_limit(),
+            piece_picking: stream_session_piece_picking(),
+            mse_mode: STREAM_MSE_MODE,
             ..Default::default()
         };
 
@@ -981,7 +1008,10 @@ impl NagareRuntime {
             connect: Some(ConnectionOptions {
                 enable_tcp: true,
                 proxy_url: None,
-                peer_opts: Some(peer_connection_options(DOWNLOAD_PEER_READ_WRITE_TIMEOUT)),
+                peer_opts: Some(peer_connection_options(
+                    DOWNLOAD_PEER_READ_WRITE_TIMEOUT,
+                    DOWNLOAD_MSE_MODE,
+                )),
             }),
             ratelimits: LimitsConfig {
                 download_bps: limits.download_bps.and_then(std::num::NonZeroU32::new),
@@ -990,6 +1020,8 @@ impl NagareRuntime {
             cancellation_token: Some(self.cancel.child_token()),
             peer_limit: Some(dl_peer_limit),
             global_peer_limit: Some(dl_global_peer_limit),
+            piece_picking: download_session_piece_picking(),
+            mse_mode: DOWNLOAD_MSE_MODE,
             ..Default::default()
         };
 
@@ -1372,7 +1404,7 @@ mod tests {
             STREAM_PEER_READ_WRITE_TIMEOUT,
             DOWNLOAD_PEER_READ_WRITE_TIMEOUT,
         ] {
-            let opts = peer_connection_options(rw);
+            let opts = peer_connection_options(rw, MseMode::Enabled);
             assert_eq!(opts.connect_timeout, Some(Duration::from_secs(6)));
             assert_eq!(opts.read_write_timeout, Some(Duration::from_secs(150)));
             assert_eq!(opts.keep_alive_interval, Some(Duration::from_secs(60)));
@@ -1399,5 +1431,27 @@ mod tests {
             assert_eq!(download_session_peer_limits(64, Some(256)), (128, 128));
             assert_eq!(download_session_peer_limits(64, Some(160)), (32, 32));
         }
+    }
+
+    #[test]
+    fn stream_and_download_piece_picking_and_mse_modes() {
+        let stream_picking = stream_session_piece_picking();
+        assert!(stream_picking.sequential);
+        assert!(!stream_picking.first_last_pieces_first);
+
+        let download_picking = download_session_piece_picking();
+        assert!(!download_picking.sequential);
+        assert!(!download_picking.first_last_pieces_first);
+
+        assert_eq!(STREAM_MSE_MODE, MseMode::Enabled);
+        assert_eq!(DOWNLOAD_MSE_MODE, MseMode::Enabled);
+        assert_eq!(
+            peer_connection_options(STREAM_PEER_READ_WRITE_TIMEOUT, STREAM_MSE_MODE).mse_mode,
+            MseMode::Enabled
+        );
+        assert_eq!(
+            peer_connection_options(DOWNLOAD_PEER_READ_WRITE_TIMEOUT, DOWNLOAD_MSE_MODE).mse_mode,
+            MseMode::Enabled
+        );
     }
 }

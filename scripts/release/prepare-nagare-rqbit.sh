@@ -215,7 +215,11 @@ if [[ "$test_patches" -eq 1 ]]; then
     --lib \
     -- \
     chunk_tracker::tests \
+    piece_picker::tests \
     piece_tracker::tests \
+    choker::tests \
+    mse::tests \
+    mse_fallback_tests \
     http_api::handlers::tests \
     http_client::tests \
     storage::filesystem \
@@ -224,5 +228,6 @@ if [[ "$test_patches" -eq 1 ]]; then
     peer_connection::tests \
     listen::tests \
     torrent_state::live::peer::stats::atomic::tests \
+    torrent_state::live::peers::tests \
     torrent_state::live::tests
 fi
