@@ -195,6 +195,8 @@ type fakePeerServer struct {
 	sentBytes     int64
 	connections   int
 	disconnects   int
+	btConnections int
+	btDisconnects int
 	firstReqByIdx map[uint32]time.Time
 	reqNotify     chan reproRequestRecord
 }
@@ -286,6 +288,14 @@ func (s *fakePeerServer) handleConn(ctx context.Context, conn net.Conn) {
 	if err != nil {
 		return
 	}
+	s.mu.Lock()
+	s.btConnections++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.btDisconnects++
+		s.mu.Unlock()
+	}()
 
 	var writeMu sync.Mutex
 	writeMsg := func(msg peer.Message) error {
@@ -472,6 +482,12 @@ func (s *fakePeerServer) connectionStats() (connections, disconnects int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.connections, s.disconnects
+}
+
+func (s *fakePeerServer) btConnectionStats() (connections, disconnects int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.btConnections, s.btDisconnects
 }
 
 func (s *fakePeerServer) firstRequestTime(piece uint32) (time.Time, bool) {
@@ -1243,15 +1259,19 @@ func TestAcceptanceStreaming_AttemptEpochDropsLatePoisonChunkAndKeepsHonestPeer(
 	}, 20*time.Second, 100*time.Millisecond, "piece 0 never completed cleanly after multi-contributor SHA-1 failure")
 
 	aConns, aDiscs := peerA.connectionStats()
+	aBTConns, aBTDiscs := peerA.btConnectionStats()
 	bConns, bDiscs := peerB.connectionStats()
 
-	t.Logf("ACCEPT[ADV2]: peerA_begin0=%d peerA_conns=%d peerA_discs=%d peerB_conns=%d peerB_discs=%d late_poison_queued=%v piece0_have=%v head_bytes=%d",
-		peerAP0Begin0Count.Load(), aConns, aDiscs, bConns, bDiscs, peerBDelayedQueued.Load(), hasBit(bits, 0), headBytes.Load())
+	t.Logf("ACCEPT[ADV2]: peerA_begin0=%d peerA_conns=%d peerA_discs=%d peerA_bt_conns=%d peerA_bt_discs=%d peerB_conns=%d peerB_discs=%d late_poison_queued=%v piece0_have=%v head_bytes=%d",
+		peerAP0Begin0Count.Load(), aConns, aDiscs, aBTConns, aBTDiscs, bConns, bDiscs, peerBDelayedQueued.Load(), hasBit(bits, 0), headBytes.Load())
 
 	assert.True(t, peerBDelayedQueued.Load(), "peer-B must have queued the delayed epoch-0 poison chunk")
 	assert.Equal(t, int32(2), peerAP0Begin0Count.Load(), "epoch 0 + single isolated_retry epoch 1 must suffice (late poison chunk dropped)")
-	assert.Equal(t, 1, aConns, "honest peer-A must stay on its original connection")
-	assert.Zero(t, aDiscs, "honest peer-A must NOT be banned/disconnected on multi-contributor SHA-1 failure")
+	// With MSE Enabled by default, plaintext-only fakePeerServer drops at most 1 pre-BT MSE probe
+	// before immediate plaintext redial; post-handshake BT session must stay on 1 connection.
+	assert.LessOrEqual(t, aConns, 2, "honest peer-A must have at most 1 MSE probe + 1 plaintext redial")
+	assert.Equal(t, 1, aBTConns, "honest peer-A must stay on its original BT connection")
+	assert.Zero(t, aBTDiscs, "honest peer-A must NOT be banned/disconnected on multi-contributor SHA-1 failure")
 	assert.True(t, hasBit(bits, 0), "piece 0 must verify cleanly")
 	assert.Equal(t, int64(pieceLen), headBytes.Load(), "startup stream must deliver full verified piece 0")
 
@@ -1425,19 +1445,23 @@ func TestAcceptanceStreaming_HighRTTSteadyPeerNotCooledDown(t *testing.T) {
 	elapsed := time.Since(started)
 
 	conns, discs := steadyPeer.connectionStats()
-	t.Logf("ACCEPT[ADV4]: elapsed=%s p0_begin0=%d conns=%d discs=%d piece0_have=%v head_bytes=%d",
+	btConns, btDiscs := steadyPeer.btConnectionStats()
+	t.Logf("ACCEPT[ADV4]: elapsed=%s p0_begin0=%d conns=%d discs=%d bt_conns=%d bt_discs=%d piece0_have=%v head_bytes=%d",
 		elapsed.Round(time.Millisecond),
 		p0Begin0Count.Load(),
 		conns,
 		discs,
+		btConns,
+		btDiscs,
 		hasBit(bits, 0),
 		headBytes.Load(),
 	)
 
 	assert.Less(t, elapsed, 9*time.Second, "steady high-RTT peer must not be stalled by a 10s blackhole cooldown")
 	assert.Equal(t, int32(1), p0Begin0Count.Load(), "chunk 0 must not be re-requested due to false blackhole eviction")
-	assert.Equal(t, 1, conns, "steady high-RTT peer must stay on its original connection")
-	assert.Zero(t, discs, "steady high-RTT peer must not be disconnected")
+	assert.LessOrEqual(t, conns, 2, "steady high-RTT peer must have at most 1 MSE probe + 1 plaintext redial")
+	assert.Equal(t, 1, btConns, "steady high-RTT peer must stay on its original BT connection")
+	assert.Zero(t, btDiscs, "steady high-RTT peer must not be disconnected after BT handshake")
 	assert.True(t, hasBit(bits, 0), "piece 0 must verify cleanly")
 	assert.Equal(t, int64(pieceLen), headBytes.Load(), "startup stream must deliver full verified piece 0")
 
