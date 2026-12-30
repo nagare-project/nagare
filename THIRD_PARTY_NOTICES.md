@@ -267,6 +267,6 @@ nagare 静态或动态链接。
 | --- | --- |
 | 上游核心库 | [ikatson/rqbit](https://github.com/ikatson/rqbit) `v9.1.0`（commit `4309d38769ef93f6ee4f01a1ab147009a197fa8f`） |
 | 上游许可证 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) |
-| 定向补丁来源 | [zerx-lab/rqbit](https://github.com/zerx-lab/rqbit)（Apache-2.0，移植提交 `d9e79c93` / `d6ae77e5` / `785f71ad` / `8c325ac3`）；[zerx-lab/librqbit-utp](https://github.com/zerx-lab/librqbit-utp)（Apache-2.0，rev `f6d50980a637957e0084c6f1a21f86d531c01b76`） |
-| Android 根证书 | [webpki-root-certs](https://crates.io/crates/webpki-root-certs)（MPL-2.0 / Mozilla Root Store，仅 Android `rust-tls` 目标启用） |
+| 定向补丁来源 | [zerx-lab/rqbit](https://github.com/zerx-lab/rqbit)（Apache-2.0，移植提交 `d9e79c93` / `d6ae77e5` / `785f71ad` / `8c325ac3` / `d39e4ad` / `df66c93` / `d98fcf5`；含 `lingdiansr` / `lingdianshiren` 的 MSE 实现 `9852109` / `2cc7598`，Apache-2.0）；[zerx-lab/librqbit-utp](https://github.com/zerx-lab/librqbit-utp)（Apache-2.0，rev `f6d50980a637957e0084c6f1a21f86d531c01b76`） |
+| Android 根证书 | [webpki-root-certs](https://crates.io/crates/webpki-root-certs)（CDLA-Permissive-2.0，仅 Android `rust-tls` 目标启用） |
 | Nagare 封装层 | `rust/nagare-rqbit`（GPL-3.0-or-later，与主程序保持独立进程 / JNI 边界） |

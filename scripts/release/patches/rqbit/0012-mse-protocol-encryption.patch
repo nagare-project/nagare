@@ -1,0 +1,2001 @@
+diff --git a/crates/librqbit/src/error.rs b/crates/librqbit/src/error.rs
+index c952503..133398a 100644
+--- a/crates/librqbit/src/error.rs
++++ b/crates/librqbit/src/error.rs
+@@ -1,3 +1,5 @@
++use std::net::SocketAddr;
++
+ use governor::InsufficientCapacity;
+ use peer_binary_protocol::MessageDeserializeError;
+ use tokio::sync::AcquireError;
+@@ -30,6 +32,8 @@ pub enum Error {
+     WrongInfoHash,
+     #[error("connecting to ourselves")]
+     ConnectingToOurselves,
++    #[error("MSE is forced, but peer {0} did not complete the MSE handshake")]
++    MseForced(SocketAddr),
+ 
+     #[error("error writing handshake: {0:#}")]
+     WriteHandshake(#[source] std::io::Error),
+diff --git a/crates/librqbit/src/lib.rs b/crates/librqbit/src/lib.rs
+index 7811dce..e9fcad6 100644
+--- a/crates/librqbit/src/lib.rs
++++ b/crates/librqbit/src/lib.rs
+@@ -63,6 +63,7 @@ mod ip_ranges;
+ pub mod limits;
+ mod listen;
+ mod merge_streams;
++mod mse;
+ mod peer_connection;
+ mod peer_info_reader;
+ mod piece_picker;
+@@ -94,6 +95,7 @@ pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_
+ pub use dht;
+ pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
+ pub use listen::{ListenerMode, ListenerOptions};
++pub use mse::MseMode;
+ pub use peer_connection::PeerConnectionOptions;
+ pub use piece_picker::PiecePicking;
+ pub use session::{
+diff --git a/crates/librqbit/src/mse/dh768.rs b/crates/librqbit/src/mse/dh768.rs
+new file mode 100644
+index 0000000..ab34820
+--- /dev/null
++++ b/crates/librqbit/src/mse/dh768.rs
+@@ -0,0 +1,249 @@
++//! 768-bit Diffie-Hellman key exchange for BitTorrent MSE.
++//!
++//! This module uses fixed-size, little-endian limbs and has no big-integer
++//! dependency. The private exponent is 160 bits, matching common MSE peers.
++
++use rand::Rng;
++
++type U768 = [u64; 12];
++type U1536 = [u64; 24];
++
++const DH_PRIME: U768 = [
++    0x0000000000090563,
++    0xF44C42E9A63A3621,
++    0xE485B576625E7EC6,
++    0x4FE1356D6D51C245,
++    0x302B0A6DF25F1437,
++    0xEF9519B3CD3A431B,
++    0x514A08798E3404DD,
++    0x020BBEA63B139B22,
++    0x29024E088A67CC74,
++    0xC4C6628B80DC1CD1,
++    0xC90FDAA22168C234,
++    0xFFFFFFFFFFFFFFFF,
++];
++
++const ONE: U768 = {
++    let mut value = [0u64; 12];
++    value[0] = 1;
++    value
++};
++
++const TWO: U768 = {
++    let mut value = [0u64; 12];
++    value[0] = 2;
++    value
++};
++
++fn bytes_be_to_limbs(bytes: &[u8; 96]) -> U768 {
++    let mut limbs = [0u64; 12];
++    for (i, limb) in limbs.iter_mut().enumerate() {
++        let start = 96 - 8 * (i + 1);
++        let mut be = [0u8; 8];
++        be.copy_from_slice(&bytes[start..start + 8]);
++        *limb = u64::from_be_bytes(be);
++    }
++    limbs
++}
++
++fn limbs_to_bytes_be(limbs: &U768) -> [u8; 96] {
++    let mut bytes = [0u8; 96];
++    for (i, limb) in limbs.iter().enumerate() {
++        let start = 96 - 8 * (i + 1);
++        bytes[start..start + 8].copy_from_slice(&limb.to_be_bytes());
++    }
++    bytes
++}
++
++fn ge(a: &U768, b: &U768) -> bool {
++    for i in (0..12).rev() {
++        if a[i] != b[i] {
++            return a[i] > b[i];
++        }
++    }
++    true
++}
++
++fn sub(a: &U768, b: &U768) -> (U768, bool) {
++    let mut diff = [0u64; 12];
++    let mut borrow = false;
++    for i in 0..12 {
++        let (first, borrow_first) = a[i].overflowing_sub(b[i]);
++        let (second, borrow_second) = first.overflowing_sub(u64::from(borrow));
++        diff[i] = second;
++        borrow = borrow_first || borrow_second;
++    }
++    (diff, borrow)
++}
++
++fn mul(a: &U768, b: &U768) -> U1536 {
++    let mut out = [0u64; 24];
++    for i in 0..12 {
++        let mut carry = 0u128;
++        for j in 0..12 {
++            let index = i + j;
++            let value = out[index] as u128 + (a[i] as u128) * (b[j] as u128) + carry;
++            out[index] = value as u64;
++            carry = value >> 64;
++        }
++        let mut index = i + 12;
++        while carry != 0 && index < out.len() {
++            let value = out[index] as u128 + carry;
++            out[index] = value as u64;
++            carry = value >> 64;
++            index += 1;
++        }
++    }
++    out
++}
++
++/// Reduce a 1536-bit value while retaining the carry bit of the 769-bit
++/// intermediate remainder. When the low-limb subtraction borrows, that borrow
++/// is paid by the retained high bit instead of being treated as an error.
++fn mod_reduce(value: &U1536, modulus: &U768) -> U768 {
++    let mut remainder = [0u64; 12];
++    let mut high = false;
++
++    for bit in (0..1536).rev() {
++        debug_assert!(!high);
++        high = remainder[11] >> 63 != 0;
++        let mut carry = 0u64;
++        for limb in &mut remainder {
++            let next_carry = *limb >> 63;
++            *limb = (*limb << 1) | carry;
++            carry = next_carry;
++        }
++        remainder[0] |= (value[bit / 64] >> (bit % 64)) & 1;
++
++        if high || ge(&remainder, modulus) {
++            let (difference, borrow) = sub(&remainder, modulus);
++            remainder = difference;
++            if high {
++                high = !borrow;
++            } else {
++                debug_assert!(!borrow);
++            }
++        }
++        debug_assert!(!high);
++    }
++
++    remainder
++}
++
++fn powm(base: &U768, exponent: &[u8; 20], modulus: &U768) -> U768 {
++    let mut result = ONE;
++    for byte in exponent {
++        for bit in (0..8).rev() {
++            result = mod_reduce(&mul(&result, &result), modulus);
++            if (byte >> bit) & 1 != 0 {
++                result = mod_reduce(&mul(&result, base), modulus);
++            }
++        }
++    }
++    result
++}
++
++pub struct Dh768 {
++    secret: [u8; 20],
++    public: U768,
++}
++
++impl Dh768 {
++    pub fn generate(rng: &mut impl Rng) -> Self {
++        let mut secret = [0u8; 20];
++        while secret.iter().all(|byte| *byte == 0) {
++            rng.fill_bytes(&mut secret);
++        }
++        Self::from_secret(secret)
++    }
++
++    pub(super) fn from_secret(secret: [u8; 20]) -> Self {
++        let public = powm(&TWO, &secret, &DH_PRIME);
++        Self { secret, public }
++    }
++
++    pub fn public_key_bytes(&self) -> [u8; 96] {
++        limbs_to_bytes_be(&self.public)
++    }
++
++    pub fn shared_secret(&self, remote: &[u8; 96]) -> Option<[u8; 96]> {
++        let remote = bytes_be_to_limbs(remote);
++        if !ge(&remote, &TWO) {
++            return None;
++        }
++        let prime_minus_one = sub(&DH_PRIME, &ONE).0;
++        if ge(&remote, &prime_minus_one) {
++            return None;
++        }
++        Some(limbs_to_bytes_be(&powm(&remote, &self.secret, &DH_PRIME)))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use anyhow::{Context, Result};
++    use rand::SeedableRng;
++    use rand::rngs::SmallRng;
++
++    fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
++        let bytes = hex::decode(text).context("invalid test vector hex")?;
++        bytes
++            .try_into()
++            .map_err(|_| anyhow::anyhow!("test vector has the wrong length"))
++    }
++
++    #[test]
++    fn matches_external_bigint_vectors() -> Result<()> {
++        let secret_a = decode::<20>("000102030405060708090a0b0c0d0e0f10111213")?;
++        let public_a = decode::<96>(
++            "7fba71c678158bd55ef1cc04a919d1b05f79f9da403c67e82bb1a99a7b4bc4ec221cca6c3a78171a40f2cc12e3d9d4454338f7e4b9b33de5e82ab04e86f5cd43aaf9dad923988501c371d3159935de5499e5d726e740b1eabbf4a3dd03c68071",
++        )?;
++        let secret_b = decode::<20>("f0e0d0c0b0a09080706050403020100011223344")?;
++        let public_b = decode::<96>(
++            "f9fe7e1c27aee331ab8ff8a6183cfcc7bd08dc593fc4d52bc9a2694b7b787daa12e3b2695e3e9febf994447cefa427f9f5da34a4d3cd6c231a8d6517e7130de00a8a09e753ca12648ec18da389e68eeb66f8308b19cc60dfeaadb2540a821f53",
++        )?;
++        let shared = decode::<96>(
++            "909ea4557d5b9f43dafdc5b598850045b8689e4d652af58a63730b00c574bbe4962ab9c78b2f295e3ddb3b456f20a4c65761751bf5d79ec4dba8470fe66ed22b4a25f13528a9575607c77586785a36d560f8556b66e9c16deb87fed185ee07a7",
++        )?;
++
++        let a = Dh768::from_secret(secret_a);
++        let b = Dh768::from_secret(secret_b);
++        assert_eq!(a.public_key_bytes(), public_a);
++        assert_eq!(b.public_key_bytes(), public_b);
++        assert_eq!(a.shared_secret(&public_b), Some(shared));
++        assert_eq!(b.shared_secret(&public_a), Some(shared));
++        Ok(())
++    }
++
++    #[test]
++    fn generated_secret_is_nonzero() {
++        let mut rng = SmallRng::seed_from_u64(0x5eed);
++        let dh = Dh768::generate(&mut rng);
++        assert!(dh.secret.iter().any(|byte| *byte != 0));
++    }
++
++    #[test]
++    fn rejects_degenerate_remote_keys() {
++        let dh = Dh768::from_secret([1u8; 20]);
++        assert!(dh.shared_secret(&[0u8; 96]).is_none());
++        assert!(dh.shared_secret(&[0xffu8; 96]).is_none());
++        let mut one = [0u8; 96];
++        one[95] = 1;
++        assert!(dh.shared_secret(&one).is_none());
++    }
++
++    #[test]
++    fn reduction_handles_769_bit_borrow() {
++        let mut twice_prime = [0u64; 24];
++        twice_prime[..12].copy_from_slice(&DH_PRIME);
++        let mut carry = 0u64;
++        for limb in &mut twice_prime[..12] {
++            let next = *limb >> 63;
++            *limb = (*limb << 1) | carry;
++            carry = next;
++        }
++        twice_prime[12] = carry;
++        assert_eq!(mod_reduce(&twice_prime, &DH_PRIME), [0u64; 12]);
++    }
++}
+diff --git a/crates/librqbit/src/mse/mod.rs b/crates/librqbit/src/mse/mod.rs
+new file mode 100644
+index 0000000..fec3ef3
+--- /dev/null
++++ b/crates/librqbit/src/mse/mod.rs
+@@ -0,0 +1,672 @@
++//! Message Stream Encryption (MSE) handshake.
++
++pub mod dh768;
++pub mod rc4;
++pub mod stream;
++
++use std::time::Duration;
++
++use anyhow::{Context, Result, bail};
++use rand::{Rng, RngExt};
++use sha1w::{ISha1, Sha1};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use tracing::{debug, info, warn};
++
++use dh768::Dh768;
++use rc4::Rc4;
++use stream::{Rc4Reader, Rc4Writer};
++
++const BT_PROTOCOL_PREFIX: &[u8; 20] = b"\x13BitTorrent protocol";
++const BT_HANDSHAKE_LEN: usize = 68;
++const MAX_PAD: usize = 512;
++const VC_LEN: usize = 8;
++const CRYPTO_RC4: u32 = 2;
++
++/// How MSE is applied to peer connections.
++///
++/// `Disabled` skips MSE entirely (plaintext only). `Enabled` (the default)
++/// prefers MSE and falls back to a plaintext redial on failure. `Forced`
++/// requires MSE: any peer that does not complete the MSE handshake is dropped.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum MseMode {
++    Disabled,
++    #[default]
++    Enabled,
++    Forced,
++}
++
++/// How long to wait (after sending Ya + PadA) for a peer to send its first 20
++/// bytes before treating it as a silent MSE responder. A plaintext peer sends
++/// its 68-byte BT handshake immediately, so we detect it here instead of
++/// waiting for the full read/write timeout.
++const PLAINTEXT_SNIFF_TIMEOUT: Duration = Duration::from_secs(2);
++
++pub struct PrefixReader<R> {
++    prefix: Vec<u8>,
++    position: usize,
++    inner: R,
++}
++
++impl<R> PrefixReader<R> {
++    fn new(prefix: Vec<u8>, inner: R) -> Self {
++        Self {
++            prefix,
++            position: 0,
++            inner,
++        }
++    }
++}
++
++impl<R: AsyncRead + Unpin> AsyncRead for PrefixReader<R> {
++    fn poll_read(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++        buf: &mut tokio::io::ReadBuf<'_>,
++    ) -> std::task::Poll<std::io::Result<()>> {
++        let this = self.get_mut();
++        if this.position < this.prefix.len() && buf.remaining() != 0 {
++            let count = (this.prefix.len() - this.position).min(buf.remaining());
++            buf.put_slice(&this.prefix[this.position..this.position + count]);
++            this.position += count;
++            return std::task::Poll::Ready(Ok(()));
++        }
++        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
++    }
++}
++
++pub enum IncomingOutcome<R, W> {
++    Encrypted {
++        read: Rc4Reader<R>,
++        write: Rc4Writer<W>,
++        handshake_bytes: Vec<u8>,
++        info_hash: [u8; 20],
++    },
++    Plaintext {
++        read: PrefixReader<R>,
++        write: W,
++    },
++}
++
++pub enum OutgoingOutcome<R, W> {
++    /// MSE handshake completed; use the RC4-wrapped streams.
++    Encrypted(Rc4Reader<R>, Rc4Writer<W>),
++    /// The peer answered with a plaintext BitTorrent handshake within the
++    /// sniff window. Abort MSE and redial plaintext on a fresh connection.
++    PlaintextPeer,
++}
++
++fn sha1(parts: &[&[u8]]) -> [u8; 20] {
++    let mut hash = Sha1::new();
++    for part in parts {
++        hash.update(part);
++    }
++    hash.finish()
++}
++
++fn xor20(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
++    let mut result = [0u8; 20];
++    for i in 0..20 {
++        result[i] = a[i] ^ b[i];
++    }
++    result
++}
++
++fn derive_keys(secret: &[u8], skey: &[u8], outgoing: bool) -> (Rc4, Rc4) {
++    let (encrypt_key, decrypt_key) = if outgoing {
++        (
++            sha1(&[b"keyA", secret, skey]),
++            sha1(&[b"keyB", secret, skey]),
++        )
++    } else {
++        (
++            sha1(&[b"keyB", secret, skey]),
++            sha1(&[b"keyA", secret, skey]),
++        )
++    };
++    let mut encrypt = Rc4::new(&encrypt_key);
++    let mut decrypt = Rc4::new(&decrypt_key);
++    encrypt.discard(1024);
++    decrypt.discard(1024);
++    (encrypt, decrypt)
++}
++
++async fn read_scan_for_needle<R: AsyncRead + Unpin>(
++    read: &mut R,
++    needle: &[u8],
++    max_pad: usize,
++) -> Result<usize> {
++    let mut window = Vec::with_capacity(max_pad + needle.len());
++    let mut byte = [0u8; 1];
++    loop {
++        read.read_exact(&mut byte)
++            .await
++            .context("disconnected while scanning MSE handshake")?;
++        window.push(byte[0]);
++        if window.ends_with(needle) {
++            return Ok(window.len() - needle.len());
++        }
++        if window.len() >= max_pad + needle.len() {
++            bail!("MSE pattern not found within {max_pad} pad bytes");
++        }
++    }
++}
++
++async fn read_encrypted<R: AsyncRead + Unpin>(
++    read: &mut R,
++    decrypt: &mut Rc4,
++    bytes: &mut [u8],
++) -> Result<()> {
++    read.read_exact(bytes).await?;
++    decrypt.apply_keystream(bytes);
++    Ok(())
++}
++
++fn random_pad(max: usize) -> Vec<u8> {
++    let length = rand::rng().random_range(0..=max);
++    let mut pad = vec![0u8; length];
++    rand::rng().fill_bytes(&mut pad);
++    pad
++}
++
++/// Probe the responder's first 20 bytes within a short window to detect a
++/// plaintext peer (which sends its BT handshake immediately on connect).
++///
++/// Returns `Ok(Some(prefix))` with the 20 bytes read when they start with the
++/// BT protocol prefix (peer is plaintext). Returns `Ok(None)` with the bytes
++/// read so far when they do not (they are the leading bytes of the MSE
++/// responder's DH public key), or when the window elapsed without a full 20
++/// bytes (treat as a slow MSE responder). The partial `sniffed` bytes must be
++/// preserved as the prefix of the DH public key.
++async fn sniff_plaintext<R: AsyncRead + Unpin>(read: &mut R) -> Result<(Option<Vec<u8>>, Vec<u8>)> {
++    let mut sniffed = Vec::with_capacity(BT_PROTOCOL_PREFIX.len());
++    let probe = async {
++        let mut byte = [0u8; 1];
++        while sniffed.len() < BT_PROTOCOL_PREFIX.len() {
++            read.read_exact(&mut byte).await?;
++            sniffed.push(byte[0]);
++        }
++        Ok::<_, std::io::Error>(())
++    };
++    match tokio::time::timeout(PLAINTEXT_SNIFF_TIMEOUT, probe).await {
++        Ok(Ok(())) => {
++            let is_plaintext = sniffed == BT_PROTOCOL_PREFIX;
++            Ok((is_plaintext.then(|| sniffed.clone()), sniffed))
++        }
++        Ok(Err(e)) => Err(e.into()),
++        Err(_elapsed) => {
++            // Window elapsed mid-probe: whatever we got is the leading bytes of
++            // the responder's public key (or a slow plaintext peer). Continue MSE.
++            Ok((None, sniffed))
++        }
++    }
++}
++
++/// Initiate MSE on a connected stream. IA must be the complete 68-byte
++/// BitTorrent handshake and is consumed as part of the MSE exchange.
++///
++/// Before committing to MSE, briefly probes the responder for a plaintext BT
++/// handshake (see [`sniff_plaintext`]); if detected, returns
++/// [`OutgoingOutcome::PlaintextPeer`] so the caller can redial plaintext
++/// instead of waiting out the full MSE read timeout.
++pub async fn outgoing<R, W>(
++    mut read: R,
++    mut write: W,
++    info_hash: &[u8; 20],
++    initial_payload: &[u8; BT_HANDSHAKE_LEN],
++) -> Result<OutgoingOutcome<R, W>>
++where
++    R: AsyncRead + Unpin,
++    W: AsyncWrite + Unpin,
++{
++    let dh = Dh768::generate(&mut rand::rng());
++    write.write_all(&dh.public_key_bytes()).await?;
++    write.write_all(&random_pad(MAX_PAD)).await?;
++    debug!("sent MSE Ya + PadA, probing responder");
++
++    // Sniff for a plaintext responder before committing to MSE.
++    let (plaintext, sniffed) = sniff_plaintext(&mut read).await?;
++    if plaintext.is_some() {
++        info!(
++            "peer answered with plaintext BT handshake within sniff window, falling back to plaintext redial"
++        );
++        return Ok(OutgoingOutcome::PlaintextPeer);
++    }
++
++    let mut server_public = [0u8; 96];
++    server_public[..sniffed.len()].copy_from_slice(&sniffed);
++    read.read_exact(&mut server_public[sniffed.len()..])
++        .await
++        .context("disconnected waiting for MSE responder public key")?;
++    let secret = dh
++        .shared_secret(&server_public)
++        .ok_or_else(|| anyhow::anyhow!("MSE degenerate remote DH key"))?;
++    let (mut encrypt, decrypt_base) = derive_keys(&secret, info_hash, true);
++
++    write.write_all(&sha1(&[b"req1", &secret])).await?;
++    let skey_hash = sha1(&[b"req2", info_hash]);
++    let req3 = sha1(&[b"req3", &secret]);
++    write.write_all(&xor20(&skey_hash, &req3)).await?;
++
++    let pad_c = random_pad(MAX_PAD);
++    let mut encrypted =
++        Vec::with_capacity(VC_LEN + 4 + 2 + pad_c.len() + 2 + initial_payload.len());
++    encrypted.extend_from_slice(&[0u8; VC_LEN]);
++    encrypted.extend_from_slice(&CRYPTO_RC4.to_be_bytes());
++    encrypted.extend_from_slice(&(pad_c.len() as u16).to_be_bytes());
++    encrypted.extend_from_slice(&pad_c);
++    encrypted.extend_from_slice(&(BT_HANDSHAKE_LEN as u16).to_be_bytes());
++    encrypted.extend_from_slice(initial_payload);
++    encrypt.apply_keystream(&mut encrypted);
++    write.write_all(&encrypted).await?;
++
++    // PadB is raw bytes. Scan with cloned decrypt states so rejected offsets do
++    // not consume the formal RC4 stream; commit only after encrypted VC matches.
++    let mut raw = Vec::with_capacity(MAX_PAD + VC_LEN);
++    let mut candidate_decrypt = None;
++    while raw.len() < MAX_PAD + VC_LEN {
++        let mut byte = [0u8; 1];
++        read.read_exact(&mut byte).await?;
++        raw.push(byte[0]);
++        if raw.len() >= VC_LEN {
++            let offset = raw.len() - VC_LEN;
++            let mut candidate = decrypt_base.clone();
++            let mut vc = [0u8; VC_LEN];
++            vc.copy_from_slice(&raw[offset..]);
++            candidate.apply_keystream(&mut vc);
++            if vc == [0u8; VC_LEN] {
++                candidate_decrypt = Some(candidate);
++                break;
++            }
++        }
++    }
++    let mut decrypt = match candidate_decrypt {
++        Some(d) => d,
++        None => {
++            warn!("MSE verification constant not found within PadB, aborting handshake");
++            bail!("MSE verification constant not found within PadB");
++        }
++    };
++
++    let mut select = [0u8; 4];
++    read_encrypted(&mut read, &mut decrypt, &mut select).await?;
++    if u32::from_be_bytes(select) != CRYPTO_RC4 {
++        warn!("MSE responder did not select RC4, aborting handshake");
++        bail!("MSE responder did not select RC4");
++    }
++    let mut pad_length = [0u8; 2];
++    read_encrypted(&mut read, &mut decrypt, &mut pad_length).await?;
++    let pad_length = u16::from_be_bytes(pad_length) as usize;
++    if pad_length > MAX_PAD {
++        bail!("MSE PadD exceeds {MAX_PAD} bytes");
++    }
++    let mut pad_d = vec![0u8; pad_length];
++    read_encrypted(&mut read, &mut decrypt, &mut pad_d).await?;
++
++    info!("MSE outgoing handshake complete, RC4 established");
++    Ok(OutgoingOutcome::Encrypted(
++        Rc4Reader::new(read, decrypt),
++        Rc4Writer::new(write, encrypt),
++    ))
++}
++
++/// Accept either a complete plaintext BitTorrent handshake or MSE. A
++/// nonmatching partial plaintext prefix is retained as the beginning of YA.
++pub async fn incoming<R, W, F>(
++    mut read: R,
++    mut write: W,
++    lookup: F,
++) -> Result<IncomingOutcome<R, W>>
++where
++    R: AsyncRead + Unpin,
++    W: AsyncWrite + Unpin,
++    F: Fn(&[u8; 20]) -> Option<[u8; 20]>,
++{
++    let mut prefix = Vec::with_capacity(BT_PROTOCOL_PREFIX.len());
++    while prefix.len() < BT_PROTOCOL_PREFIX.len() {
++        let mut byte = [0u8; 1];
++        read.read_exact(&mut byte).await?;
++        prefix.push(byte[0]);
++        if prefix != BT_PROTOCOL_PREFIX[..prefix.len()] {
++            break;
++        }
++    }
++    if prefix.len() == BT_PROTOCOL_PREFIX.len() {
++        info!("peer sent plaintext BT handshake, using plaintext path");
++        return Ok(IncomingOutcome::Plaintext {
++            read: PrefixReader::new(prefix, read),
++            write,
++        });
++    }
++
++    debug!("peer did not send plaintext prefix, attempting MSE handshake");
++
++    let mut client_public = [0u8; 96];
++    client_public[..prefix.len()].copy_from_slice(&prefix);
++    read.read_exact(&mut client_public[prefix.len()..]).await?;
++
++    let dh = Dh768::generate(&mut rand::rng());
++    let secret = dh
++        .shared_secret(&client_public)
++        .ok_or_else(|| anyhow::anyhow!("MSE degenerate remote DH key"))?;
++
++    // The responder sends YB + PadB immediately, before waiting for req1.
++    write.write_all(&dh.public_key_bytes()).await?;
++    write.write_all(&random_pad(MAX_PAD)).await?;
++
++    let req1 = sha1(&[b"req1", &secret]);
++    read_scan_for_needle(&mut read, &req1, MAX_PAD).await?;
++    let mut obfuscated_skey = [0u8; 20];
++    read.read_exact(&mut obfuscated_skey).await?;
++    let skey_hash = xor20(&obfuscated_skey, &sha1(&[b"req3", &secret]));
++    let info_hash =
++        lookup(&skey_hash).ok_or_else(|| anyhow::anyhow!("MSE unknown info hash in SKEY"))?;
++    let (mut encrypt, mut decrypt) = derive_keys(&secret, &info_hash, false);
++
++    let mut vc = [0u8; VC_LEN];
++    read_encrypted(&mut read, &mut decrypt, &mut vc).await?;
++    if vc != [0u8; VC_LEN] {
++        warn!("MSE invalid verification constant, aborting handshake");
++        bail!("MSE invalid verification constant");
++    }
++    let mut provide = [0u8; 4];
++    read_encrypted(&mut read, &mut decrypt, &mut provide).await?;
++    if u32::from_be_bytes(provide) & CRYPTO_RC4 == 0 {
++        bail!("MSE peer does not offer RC4");
++    }
++    let mut pad_length = [0u8; 2];
++    read_encrypted(&mut read, &mut decrypt, &mut pad_length).await?;
++    let pad_length = u16::from_be_bytes(pad_length) as usize;
++    if pad_length > MAX_PAD {
++        bail!("MSE PadC exceeds {MAX_PAD} bytes");
++    }
++    let mut pad_c = vec![0u8; pad_length];
++    read_encrypted(&mut read, &mut decrypt, &mut pad_c).await?;
++
++    let mut ia_length = [0u8; 2];
++    read_encrypted(&mut read, &mut decrypt, &mut ia_length).await?;
++    let ia_length = u16::from_be_bytes(ia_length) as usize;
++    if ia_length > BT_HANDSHAKE_LEN {
++        bail!("MSE IA length exceeds {BT_HANDSHAKE_LEN} bytes");
++    }
++    let mut handshake_bytes = vec![0u8; ia_length];
++    read_encrypted(&mut read, &mut decrypt, &mut handshake_bytes).await?;
++
++    // Respond before waiting for the rest of the BT handshake. An initiator
++    // with IA=0 may not send that data until PE4 selects the cipher.
++    let pad_d = random_pad(MAX_PAD);
++    let mut response = Vec::with_capacity(VC_LEN + 4 + 2 + pad_d.len());
++    response.extend_from_slice(&[0u8; VC_LEN]);
++    response.extend_from_slice(&CRYPTO_RC4.to_be_bytes());
++    response.extend_from_slice(&(pad_d.len() as u16).to_be_bytes());
++    response.extend_from_slice(&pad_d);
++    encrypt.apply_keystream(&mut response);
++    write.write_all(&response).await?;
++
++    let mut remaining = vec![0u8; BT_HANDSHAKE_LEN - ia_length];
++    read_encrypted(&mut read, &mut decrypt, &mut remaining).await?;
++    handshake_bytes.extend_from_slice(&remaining);
++
++    info!("MSE incoming handshake complete, RC4 established");
++    Ok(IncomingOutcome::Encrypted {
++        read: Rc4Reader::new(read, decrypt),
++        write: Rc4Writer::new(write, encrypt),
++        handshake_bytes,
++        info_hash,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
++
++    fn handshake(info_hash: [u8; 20], peer_id: [u8; 20]) -> [u8; 68] {
++        let mut bytes = [0u8; 68];
++        bytes[..20].copy_from_slice(BT_PROTOCOL_PREFIX);
++        bytes[28..48].copy_from_slice(&info_hash);
++        bytes[48..].copy_from_slice(&peer_id);
++        bytes
++    }
++
++    #[tokio::test]
++    async fn duplex_handshake_preserves_payload() -> Result<()> {
++        let info_hash = [0x42; 20];
++        let initial = handshake(info_hash, [0x11; 20]);
++        let (client, server) = duplex(8192);
++        let (client_read, client_write) = tokio::io::split(client);
++        let (server_read, server_write) = tokio::io::split(server);
++
++        let initiator = outgoing(client_read, client_write, &info_hash, &initial);
++        let responder = incoming(server_read, server_write, |candidate| {
++            (candidate == &sha1(&[b"req2", &info_hash])).then_some(info_hash)
++        });
++        let (initiator_result, responder_result) = tokio::join!(initiator, responder);
++        let (mut client_read, mut client_write) = match initiator_result? {
++            OutgoingOutcome::Encrypted(r, w) => (r, w),
++            OutgoingOutcome::PlaintextPeer => bail!("unexpected plaintext peer"),
++        };
++        let outcome = responder_result?;
++        let (mut server_read, mut server_write, received) = match outcome {
++            IncomingOutcome::Encrypted {
++                read,
++                write,
++                handshake_bytes,
++                ..
++            } => (read, write, handshake_bytes),
++            IncomingOutcome::Plaintext { .. } => bail!("unexpected plaintext outcome"),
++        };
++        assert_eq!(received, initial);
++
++        client_write.write_all(b"client payload").await?;
++        let mut client_payload = [0u8; 14];
++        server_read.read_exact(&mut client_payload).await?;
++        assert_eq!(&client_payload, b"client payload");
++
++        server_write.write_all(b"server payload").await?;
++        let mut server_payload = [0u8; 14];
++        client_read.read_exact(&mut server_payload).await?;
++        assert_eq!(&server_payload, b"server payload");
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn incoming_accepts_zero_length_ia_before_full_handshake() -> Result<()> {
++        let info_hash = [0x42; 20];
++        let expected_skey_hash = sha1(&[b"req2", &info_hash]);
++        let expected_handshake = handshake(info_hash, *b"-RQ0001-012345678901");
++        let (client, server) = duplex(4096);
++        let (mut client_read, mut client_write) = tokio::io::split(client);
++        let (server_read, server_write) = tokio::io::split(server);
++
++        let responder = tokio::spawn(async move {
++            incoming(server_read, server_write, move |skey_hash| {
++                (*skey_hash == expected_skey_hash).then_some(info_hash)
++            })
++            .await
++        });
++
++        let initiator_dh = Dh768::from_secret([0x37; 20]);
++        client_write
++            .write_all(&initiator_dh.public_key_bytes())
++            .await?;
++        let mut responder_public = [0u8; 96];
++        client_read.read_exact(&mut responder_public).await?;
++        let secret = initiator_dh
++            .shared_secret(&responder_public)
++            .context("responder returned an invalid DH key")?;
++        let (mut encrypt, mut decrypt) = derive_keys(&secret, &info_hash, true);
++
++        client_write.write_all(&sha1(&[b"req1", &secret])).await?;
++        let req3 = sha1(&[b"req3", &secret]);
++        client_write
++            .write_all(&xor20(&expected_skey_hash, &req3))
++            .await?;
++
++        let mut pe3 = Vec::new();
++        pe3.extend_from_slice(&[0u8; VC_LEN]);
++        pe3.extend_from_slice(&CRYPTO_RC4.to_be_bytes());
++        pe3.extend_from_slice(&0u16.to_be_bytes());
++        pe3.extend_from_slice(&0u16.to_be_bytes());
++        encrypt.apply_keystream(&mut pe3);
++        client_write.write_all(&pe3).await?;
++
++        let mut encrypted_vc = [0u8; VC_LEN];
++        let mut vc_probe = decrypt.clone();
++        vc_probe.apply_keystream(&mut encrypted_vc);
++        read_scan_for_needle(&mut client_read, &encrypted_vc, MAX_PAD).await?;
++        decrypt.apply_keystream(&mut encrypted_vc);
++        assert_eq!(encrypted_vc, [0u8; VC_LEN]);
++
++        let mut crypto_select = [0u8; 4];
++        client_read.read_exact(&mut crypto_select).await?;
++        decrypt.apply_keystream(&mut crypto_select);
++        assert_eq!(u32::from_be_bytes(crypto_select), CRYPTO_RC4);
++
++        let mut pad_d_length = [0u8; 2];
++        client_read.read_exact(&mut pad_d_length).await?;
++        decrypt.apply_keystream(&mut pad_d_length);
++        let mut pad_d = vec![0u8; u16::from_be_bytes(pad_d_length) as usize];
++        client_read.read_exact(&mut pad_d).await?;
++        decrypt.apply_keystream(&mut pad_d);
++
++        let mut encrypted_handshake = expected_handshake;
++        encrypt.apply_keystream(&mut encrypted_handshake);
++        client_write.write_all(&encrypted_handshake).await?;
++        let payload = b"post-handshake payload";
++        let mut encrypted_payload = *payload;
++        encrypt.apply_keystream(&mut encrypted_payload);
++        client_write.write_all(&encrypted_payload).await?;
++
++        let outcome = responder.await??;
++        match outcome {
++            IncomingOutcome::Encrypted {
++                mut read,
++                handshake_bytes,
++                info_hash: resolved_info_hash,
++                ..
++            } => {
++                assert_eq!(resolved_info_hash, info_hash);
++                assert_eq!(handshake_bytes, expected_handshake);
++                let mut received_payload = [0u8; 22];
++                read.read_exact(&mut received_payload).await?;
++                assert_eq!(&received_payload, payload);
++            }
++            IncomingOutcome::Plaintext { .. } => bail!("expected encrypted outcome"),
++        }
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn fragmented_plaintext_prefix_is_replayed() -> Result<()> {
++        let info_hash = [0x23; 20];
++        let bytes = handshake(info_hash, [0x45; 20]);
++        let (client, server) = duplex(256);
++        let (server_read, server_write) = tokio::io::split(server);
++        let sender = async move {
++            let mut client = client;
++            for byte in bytes {
++                client.write_all(&[byte]).await?;
++                tokio::task::yield_now().await;
++            }
++            Ok::<_, std::io::Error>(())
++        };
++        let receiver = async move {
++            let outcome = incoming(server_read, server_write, |_| None).await?;
++            let mut read = match outcome {
++                IncomingOutcome::Plaintext { read, .. } => read,
++                IncomingOutcome::Encrypted { .. } => bail!("unexpected encrypted outcome"),
++            };
++            let mut replayed = [0u8; 68];
++            read.read_exact(&mut replayed).await?;
++            assert_eq!(replayed, bytes);
++            Ok::<_, anyhow::Error>(())
++        };
++        let (sent, received) = tokio::join!(sender, receiver);
++        sent?;
++        received?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn plaintext_first_response_triggers_immediate_fallback() -> Result<()> {
++        // A plaintext peer answers our Ya + PadA with its 68-byte BT handshake
++        // immediately. `outgoing` must detect the `\x13BitTorrent protocol`
++        // prefix and return `PlaintextPeer` well within the 10s read timeout
++        // (2s sniff window is the ceiling here).
++        let info_hash = [0x42; 20];
++        let (client, server) = duplex(8192);
++        let (client_read, client_write) = tokio::io::split(client);
++        let (mut server_read, mut server_write) = tokio::io::split(server);
++        let responder = async move {
++            // Read and discard Ya + PadA.
++            let mut discard = [0u8; 96];
++            server_read.read_exact(&mut discard).await?;
++            // Reply with a plaintext BT handshake.
++            server_write
++                .write_all(&handshake(info_hash, [0x55; 20]))
++                .await?;
++            Ok::<_, std::io::Error>(())
++        };
++
++        let initial = handshake(info_hash, [0x11; 20]);
++        let initiator = async {
++            let started = std::time::Instant::now();
++            let outcome = outgoing(client_read, client_write, &info_hash, &initial).await?;
++            let elapsed = started.elapsed();
++            match outcome {
++                OutgoingOutcome::PlaintextPeer => {
++                    assert!(
++                        elapsed < PLAINTEXT_SNIFF_TIMEOUT + Duration::from_millis(500),
++                        "plaintext fallback took {elapsed:?}, expected <= {PLAINTEXT_SNIFF_TIMEOUT:?}"
++                    );
++                    Ok::<_, anyhow::Error>(())
++                }
++                OutgoingOutcome::Encrypted(..) => bail!("expected plaintext peer fallback"),
++            }
++        };
++
++        let (init, resp) = tokio::join!(initiator, responder);
++        init?;
++        resp?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn mse_responder_still_works_after_sniff() -> Result<()> {
++        // The sniff reads the first 20 bytes; an MSE responder's public key
++        // must still arrive intact when it does not match the BT prefix.
++        let info_hash = [0x42; 20];
++        let initial = handshake(info_hash, [0x11; 20]);
++        let (client, server) = duplex(8192);
++        let (client_read, client_write) = tokio::io::split(client);
++        let (server_read, server_write) = tokio::io::split(server);
++
++        let initiator = outgoing(client_read, client_write, &info_hash, &initial);
++        let responder = incoming(server_read, server_write, |candidate| {
++            (candidate == &sha1(&[b"req2", &info_hash])).then_some(info_hash)
++        });
++        let (initiator_result, responder_result) = tokio::join!(initiator, responder);
++        let (mut client_read, mut client_write) = match initiator_result? {
++            OutgoingOutcome::Encrypted(r, w) => (r, w),
++            OutgoingOutcome::PlaintextPeer => bail!("unexpected plaintext peer"),
++        };
++        let (mut server_read, mut server_write, received) = match responder_result? {
++            IncomingOutcome::Encrypted {
++                read,
++                write,
++                handshake_bytes,
++                ..
++            } => (read, write, handshake_bytes),
++            IncomingOutcome::Plaintext { .. } => bail!("unexpected plaintext outcome"),
++        };
++        assert_eq!(received, initial);
++        client_write.write_all(b"ping").await?;
++        let mut buf = [0u8; 4];
++        server_read.read_exact(&mut buf).await?;
++        assert_eq!(&buf, b"ping");
++        server_write.write_all(b"pong").await?;
++        client_read.read_exact(&mut buf).await?;
++        assert_eq!(&buf, b"pong");
++        Ok(())
++    }
++}
+diff --git a/crates/librqbit/src/mse/rc4.rs b/crates/librqbit/src/mse/rc4.rs
+new file mode 100644
+index 0000000..dc83514
+--- /dev/null
++++ b/crates/librqbit/src/mse/rc4.rs
+@@ -0,0 +1,140 @@
++//! RC4 (ARC4) stream cipher - self-contained, zero-dependency implementation
++//! used by BitTorrent MSE (Message Stream Encryption) for full-stream
++//! obfuscation.
++//!
++//! RC4 is cryptographically broken, but MSE requires it for wire-level
++//! interoperability with Azureus/libtorrent/Thunder clients. The key is
++//! typically the 20-byte SHA-1 output produced by the MSE key derivation.
++
++/// RC4 state: a 256-entry permutation plus two index registers.
++#[derive(Clone)]
++pub struct Rc4 {
++    s: [u8; 256],
++    i: u8,
++    j: u8,
++}
++
++impl Rc4 {
++    /// Key-scheduling algorithm (KSA). An empty key produces a deterministic
++    /// identity state instead of panicking; MSE itself always supplies SHA-1
++    /// keys, but keeping this constructor total makes misuse safe.
++    pub fn new(key: &[u8]) -> Self {
++        let mut s = [0u8; 256];
++        for (idx, slot) in s.iter_mut().enumerate() {
++            *slot = idx as u8;
++        }
++
++        if key.is_empty() {
++            return Rc4 { s, i: 0, j: 0 };
++        }
++
++        let mut j: u8 = 0;
++        for i in 0..256usize {
++            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
++            s.swap(i, j as usize);
++        }
++
++        Rc4 { s, i: 0, j: 0 }
++    }
++
++    /// Pseudo-random generation algorithm (PRGA): XOR `buf` in place with the
++    /// next `buf.len()` keystream bytes.
++    pub fn apply_keystream(&mut self, buf: &mut [u8]) {
++        for byte in buf.iter_mut() {
++            self.i = self.i.wrapping_add(1);
++            self.j = self.j.wrapping_add(self.s[self.i as usize]);
++            self.s.swap(self.i as usize, self.j as usize);
++            let k =
++                self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
++            *byte ^= k;
++        }
++    }
++
++    /// Discard the first `n` keystream bytes. MSE mandates discarding the first
++    /// 1024 bytes after key setup (the "drop-1024" step).
++    pub fn discard(&mut self, n: usize) {
++        let mut scratch = [0u8; 256];
++        let mut remaining = n;
++        while remaining > 0 {
++            let chunk = remaining.min(scratch.len());
++            self.apply_keystream(&mut scratch[..chunk]);
++            remaining -= chunk;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rc4_known_vectors() {
++        let vectors: &[(&[u8], &[u8], &[u8])] = &[
++            (
++                b"Key",
++                b"Plaintext",
++                &[0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3],
++            ),
++            (b"Wiki", b"pedia", &[0x10, 0x21, 0xBF, 0x04, 0x20]),
++            (
++                b"Secret",
++                b"Attack at dawn",
++                &[
++                    0x45, 0xA0, 0x1F, 0x64, 0x5F, 0xC3, 0x5B, 0x38, 0x35, 0x52, 0x54, 0x4B, 0x9B,
++                    0xF5,
++                ],
++            ),
++        ];
++        for (key, plaintext, expected) in vectors {
++            let mut rc4 = Rc4::new(key);
++            let mut buffer = plaintext.to_vec();
++            rc4.apply_keystream(&mut buffer);
++            assert_eq!(buffer.as_slice(), *expected);
++        }
++    }
++
++    #[test]
++    fn empty_key_is_safe_and_deterministic() {
++        let mut first = Rc4::new(&[]);
++        let mut second = Rc4::new(&[]);
++        let mut a = [0u8; 32];
++        let mut b = [0u8; 32];
++        first.apply_keystream(&mut a);
++        second.apply_keystream(&mut b);
++        assert_eq!(a, b);
++    }
++
++    #[test]
++    fn rc4_is_symmetric() {
++        let key = [0x42u8; 20];
++        let plaintext = b"the quick brown fox jumps over the lazy dog";
++        let mut a = Rc4::new(&key);
++        let mut enc = plaintext.to_vec();
++        a.apply_keystream(&mut enc);
++        assert_ne!(&enc[..], &plaintext[..]);
++
++        let mut b = Rc4::new(&key);
++        let mut dec = enc.clone();
++        b.apply_keystream(&mut dec);
++        assert_eq!(&dec[..], &plaintext[..]);
++    }
++
++    #[test]
++    fn discard_advances_state() {
++        let key = [0x42u8; 20];
++        let mut with_discard = Rc4::new(&key);
++        with_discard.discard(1024);
++
++        let mut manual = Rc4::new(&key);
++        let mut scratch = vec![0u8; 1024];
++        manual.apply_keystream(&mut scratch);
++
++        // After discarding 1024 bytes, the two states must produce identical
++        // subsequent keystream.
++        let mut a = [0u8; 32];
++        let mut b = [0u8; 32];
++        with_discard.apply_keystream(&mut a);
++        manual.apply_keystream(&mut b);
++        assert_eq!(a, b);
++    }
++}
+diff --git a/crates/librqbit/src/mse/stream.rs b/crates/librqbit/src/mse/stream.rs
+new file mode 100644
+index 0000000..f37442b
+--- /dev/null
++++ b/crates/librqbit/src/mse/stream.rs
+@@ -0,0 +1,187 @@
++//! Transparent RC4 stream wrappers for post-handshake traffic.
++
++use std::io;
++use std::pin::Pin;
++use std::task::{Context, Poll};
++
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++use super::rc4::Rc4;
++
++pub struct Rc4Reader<R> {
++    inner: R,
++    rc4: Rc4,
++}
++
++impl<R> Rc4Reader<R> {
++    pub fn new(inner: R, rc4: Rc4) -> Self {
++        Self { inner, rc4 }
++    }
++}
++
++impl<R: AsyncRead + Unpin> AsyncRead for Rc4Reader<R> {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        let before = buf.filled().len();
++        match Pin::new(&mut this.inner).poll_read(cx, buf) {
++            Poll::Ready(Ok(())) => {
++                this.rc4.apply_keystream(&mut buf.filled_mut()[before..]);
++                Poll::Ready(Ok(()))
++            }
++            other => other,
++        }
++    }
++}
++
++pub struct Rc4Writer<W> {
++    inner: W,
++    rc4: Rc4,
++}
++
++impl<W> Rc4Writer<W> {
++    pub fn new(inner: W, rc4: Rc4) -> Self {
++        Self { inner, rc4 }
++    }
++}
++
++impl<W: AsyncWrite + Unpin> AsyncWrite for Rc4Writer<W> {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        data: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        let this = self.get_mut();
++        if data.is_empty() {
++            return Poll::Ready(Ok(0));
++        }
++
++        // Encrypt with a cloned state. Pending and errors leave the formal RC4
++        // state untouched; a short write commits exactly the accepted prefix.
++        let mut trial = this.rc4.clone();
++        let mut encrypted = data.to_vec();
++        trial.apply_keystream(&mut encrypted);
++        match Pin::new(&mut this.inner).poll_write(cx, &encrypted) {
++            Poll::Ready(Ok(n)) => {
++                let accepted = n.min(data.len());
++                this.rc4.apply_keystream(&mut encrypted[..accepted]);
++                Poll::Ready(Ok(accepted))
++            }
++            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
++            Poll::Pending => Poll::Pending,
++        }
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::VecDeque;
++    use std::sync::{Arc, Mutex};
++    use tokio::io::AsyncWriteExt;
++
++    enum Action {
++        Pending,
++        Limit(usize),
++        Error,
++    }
++
++    struct FaultWriter {
++        actions: VecDeque<Action>,
++        bytes: Arc<Mutex<Vec<u8>>>,
++    }
++
++    impl AsyncWrite for FaultWriter {
++        fn poll_write(
++            mut self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            data: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            match self.actions.pop_front() {
++                Some(Action::Pending) => {
++                    cx.waker().wake_by_ref();
++                    Poll::Pending
++                }
++                Some(Action::Error) => Poll::Ready(Err(io::Error::new(
++                    io::ErrorKind::Other,
++                    "injected write failure",
++                ))),
++                Some(Action::Limit(limit)) => {
++                    let count = limit.min(data.len());
++                    if let Ok(mut bytes) = self.bytes.lock() {
++                        bytes.extend_from_slice(&data[..count]);
++                    }
++                    Poll::Ready(Ok(count))
++                }
++                None => {
++                    if let Ok(mut bytes) = self.bytes.lock() {
++                        bytes.extend_from_slice(data);
++                    }
++                    Poll::Ready(Ok(data.len()))
++                }
++            }
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    fn expected(key: &[u8], plaintext: &[u8]) -> Vec<u8> {
++        let mut bytes = plaintext.to_vec();
++        Rc4::new(key).apply_keystream(&mut bytes);
++        bytes
++    }
++
++    #[tokio::test]
++    async fn pending_and_short_writes_preserve_state() -> io::Result<()> {
++        let sink = Arc::new(Mutex::new(Vec::new()));
++        let inner = FaultWriter {
++            actions: VecDeque::from([Action::Pending, Action::Limit(3)]),
++            bytes: sink.clone(),
++        };
++        let key = b"writer-state";
++        let mut writer = Rc4Writer::new(inner, Rc4::new(key));
++        writer.write_all(b"abcdefgh").await?;
++        let actual = sink
++            .lock()
++            .map_err(|_| io::Error::new(io::ErrorKind::Other, "poisoned test lock"))?
++            .clone();
++        assert_eq!(actual, expected(key, b"abcdefgh"));
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn write_error_does_not_advance_state() -> io::Result<()> {
++        let sink = Arc::new(Mutex::new(Vec::new()));
++        let inner = FaultWriter {
++            actions: VecDeque::from([Action::Error]),
++            bytes: sink.clone(),
++        };
++        let key = b"writer-error";
++        let mut writer = Rc4Writer::new(inner, Rc4::new(key));
++        assert!(writer.write(b"discarded").await.is_err());
++        writer.write_all(b"accepted").await?;
++        let actual = sink
++            .lock()
++            .map_err(|_| io::Error::new(io::ErrorKind::Other, "poisoned test lock"))?
++            .clone();
++        assert_eq!(actual, expected(key, b"accepted"));
++        Ok(())
++    }
++}
+diff --git a/crates/librqbit/src/peer_connection.rs b/crates/librqbit/src/peer_connection.rs
+index 9efbf52..21052cf 100644
+--- a/crates/librqbit/src/peer_connection.rs
++++ b/crates/librqbit/src/peer_connection.rs
+@@ -4,7 +4,7 @@ use std::{
+     time::{Duration, Instant},
+ };
+ 
+-use crate::{Error, Result, session::CheckedIncomingConnection, stream_connect::ConnectionKind};
++use crate::{Error, Result, mse::MseMode, session::CheckedIncomingConnection, stream_connect::ConnectionKind};
+ use buffers::{ByteBuf, ByteBufOwned};
+ use futures::TryFutureExt;
+ use librqbit_core::{
+@@ -24,7 +24,7 @@ use peer_binary_protocol::{
+ use serde::{Deserialize, Serialize};
+ use serde_with::serde_as;
+ use tokio::time::timeout;
+-use tracing::{Instrument, debug, trace, trace_span};
++use tracing::{Instrument, debug, info, trace, trace_span, warn};
+ 
+ use crate::{
+     read_buf::ReadBuf,
+@@ -94,6 +94,11 @@ pub struct PeerConnectionOptions {
+     /// one at a stream's read position after a seek, is requested only after
+     /// those, so a smaller window makes streams react faster to seeks.
+     pub max_request_window: Option<usize>,
++
++    /// How MSE (Message Stream Encryption) is applied to this peer connection.
++    /// Defaults to [`MseMode::Enabled`].
++    #[serde(default)]
++    pub mse_mode: MseMode,
+ }
+ 
+ /// How long a peer that has nothing to tell us ([`PeerConnectionHandler::may_be_silent`]) may
+@@ -105,6 +110,94 @@ fn should_keep_silent_peer(silent_elapsed: Duration, may_be_silent: bool) -> boo
+     silent_elapsed < SILENT_PEER_TIMEOUT && may_be_silent
+ }
+ 
++/// Upper bound on the outbound MSE handshake before falling back to plaintext so a silent
++/// plaintext-only peer cannot stall stream cold start for the full read/write timeout.
++pub(crate) const MSE_OUTGOING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
++
++pub(crate) fn outgoing_mse_handshake_timeout(hs_timeout: Duration) -> Duration {
++    hs_timeout.min(MSE_OUTGOING_HANDSHAKE_TIMEOUT)
++}
++
++/// Attempt an MSE handshake on a fresh connection; on failure or plaintext detection, redial
++/// plaintext on a new stream (never reuse the MSE-polluted one). Returns the final streams and
++/// whether MSE was applied.
++async fn connect_with_mse_fallback(
++    connector: &StreamConnector,
++    addr: SocketAddr,
++    info_hash: &[u8; 20],
++    connect_timeout: Duration,
++    hs_timeout: Duration,
++    initial_payload: &[u8; 68],
++    mse_mode: MseMode,
++) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite, bool)> {
++    use crate::mse::OutgoingOutcome;
++    use crate::vectored_traits::AsyncReadVectoredIntoCompat;
++
++    let (ckind, read, write) =
++        with_timeout("connecting", connect_timeout, connector.connect(addr)).await?;
++
++    if mse_mode == MseMode::Disabled || !matches!(ckind, ConnectionKind::Tcp) {
++        debug!(
++            ?addr,
++            "MSE skipped (disabled or non-TCP), connecting plaintext"
++        );
++        return Ok((ckind, read, write, false));
++    }
++
++    let mse_timeout = outgoing_mse_handshake_timeout(hs_timeout);
++    let mse_outcome = match timeout(
++        mse_timeout,
++        crate::mse::outgoing(read, write, info_hash, initial_payload),
++    )
++    .await
++    {
++        Ok(Ok(outcome)) => outcome,
++        Ok(Err(e)) => {
++            if mse_mode == MseMode::Forced {
++                warn!(
++                    ?addr,
++                    "MSE forced but handshake failed, dropping peer: {e:#}"
++                );
++                return Err(Error::MseForced(addr));
++            }
++            warn!(?addr, "MSE handshake failed, redialing plaintext: {e:#}");
++            let (nk, nr, nw) =
++                with_timeout("connecting", connect_timeout, connector.connect(addr)).await?;
++            return Ok((nk, nr, nw, false));
++        }
++        Err(_elapsed) => {
++            if mse_mode == MseMode::Forced {
++                warn!(?addr, "MSE forced but handshake timed out, dropping peer");
++                return Err(Error::MseForced(addr));
++            }
++            warn!(?addr, "MSE handshake timed out, redialing plaintext");
++            let (nk, nr, nw) =
++                with_timeout("connecting", connect_timeout, connector.connect(addr)).await?;
++            return Ok((nk, nr, nw, false));
++        }
++    };
++
++    match mse_outcome {
++        OutgoingOutcome::Encrypted(r, w) => {
++            info!(?addr, "MSE handshake succeeded, RC4 established");
++            Ok((ckind, Box::new(r.into_vectored_compat()), Box::new(w), true))
++        }
++        OutgoingOutcome::PlaintextPeer => {
++            if mse_mode == MseMode::Forced {
++                warn!(
++                    ?addr,
++                    "MSE forced but peer answered plaintext, dropping peer"
++                );
++                return Err(Error::MseForced(addr));
++            }
++            info!(?addr, "peer answered plaintext, redialing plaintext");
++            let (nk, nr, nw) =
++                with_timeout("connecting", connect_timeout, connector.connect(addr)).await?;
++            Ok((nk, nr, nw, false))
++        }
++    }
++}
++
+ pub(crate) fn handshake_timeout(opts: &PeerConnectionOptions) -> Duration {
+     let connect_timeout = opts
+         .connect_timeout
+@@ -248,27 +341,41 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
+             .unwrap_or_else(|| Duration::from_secs(10));
+ 
+         let now = Instant::now();
+-        let (ckind, mut read, mut write) = with_timeout(
+-            "connecting",
++        // Serialize our BT handshake once; it doubles as the MSE initial payload (IA) and as
++        // the plaintext handshake.
++        let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
++        let handshake = Handshake::new(self.info_hash, self.peer_id);
++        let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
++        let initial_payload: &[u8; 68] = write_buf[..hsz].try_into().map_err(|_| {
++            Error::Anyhow(anyhow::anyhow!(
++                "serialized BT handshake has invalid length"
++            ))
++        })?;
++        let (ckind, mut read, mut write, mse_applied) = connect_with_mse_fallback(
++            &self.connector,
++            self.addr,
++            &self.info_hash.0,
+             connect_timeout,
+-            self.connector.connect(self.addr),
++            hs_timeout,
++            initial_payload,
++            self.options.mse_mode,
+         )
+         .await?;
+ 
+         async move {
+             self.handler.on_connected(now.elapsed());
+ 
+-            let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
+-            let handshake = Handshake::new(self.info_hash, self.peer_id);
+-            let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
+-            with_timeout(
+-                "writing",
+-                hs_timeout,
+-                write
+-                    .write_all(&write_buf[..hsz])
+-                    .map_err(Error::WriteHandshake),
+-            )
+-            .await?;
++            // When MSE succeeded it already consumed the handshake as IA.
++            if !mse_applied {
++                with_timeout(
++                    "writing",
++                    hs_timeout,
++                    write
++                        .write_all(&write_buf[..hsz])
++                        .map_err(Error::WriteHandshake),
++                )
++                .await?;
++            }
+ 
+             let mut read_buf = ReadBuf::new();
+             let h = read_buf.read_handshake(&mut read, hs_timeout).await?;
+@@ -677,4 +784,148 @@ mod tests {
+         assert!(!should_keep_silent_peer(SILENT_PEER_TIMEOUT, true));
+         assert!(!should_keep_silent_peer(Duration::from_secs(150), false));
+     }
++
++    #[test]
++    fn outgoing_mse_handshake_timeout_is_capped() {
++        assert_eq!(
++            outgoing_mse_handshake_timeout(Duration::from_secs(150)),
++            MSE_OUTGOING_HANDSHAKE_TIMEOUT
++        );
++        assert_eq!(
++            outgoing_mse_handshake_timeout(Duration::from_secs(2)),
++            Duration::from_secs(2)
++        );
++    }
++}
++
++#[cfg(test)]
++mod mse_fallback_tests {
++    use super::*;
++    use crate::vectored_traits::AsyncReadVectoredIntoCompat;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
++
++    #[tokio::test]
++    async fn fresh_redial_fallback_uses_a_new_stream() -> anyhow::Result<()> {
++        let (first_client, mut first_peer) = duplex(4096);
++        let (second_client, mut second_peer) = duplex(4096);
++        let (first_read, first_write) = tokio::io::split(first_client);
++        let (second_read, second_write) = tokio::io::split(second_client);
++        let connector = StreamConnector::with_test_connections(vec![
++            (
++                Box::new(first_read.into_vectored_compat()),
++                Box::new(first_write),
++            ),
++            (
++                Box::new(second_read.into_vectored_compat()),
++                Box::new(second_write),
++            ),
++        ]);
++        let initial = [0x5au8; 68];
++        let peer = async move {
++            let mut first_attempt = [0u8; 96];
++            first_peer.read_exact(&mut first_attempt).await?;
++            drop(first_peer);
++            let mut plaintext = [0u8; 68];
++            second_peer.read_exact(&mut plaintext).await?;
++            assert_eq!(plaintext, initial);
++            Ok::<_, std::io::Error>(())
++        };
++        let client = async {
++            let (_ckind, read, mut write, mse_applied) = connect_with_mse_fallback(
++                &connector,
++                "127.0.0.1:1".parse()?,
++                &[0x42; 20],
++                Duration::from_secs(1),
++                Duration::from_secs(1),
++                &initial,
++                MseMode::Enabled,
++            )
++            .await?;
++            assert!(!mse_applied, "MSE should have failed and fallen back");
++            write.write_all(&initial).await?;
++            drop(read);
++            assert_eq!(connector.remaining_test_connections()?, 0);
++            Ok::<_, anyhow::Error>(())
++        };
++        let (client_result, peer_result) = tokio::join!(client, peer);
++        client_result?;
++        peer_result?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn disabled_skips_mse_and_uses_single_connection() -> anyhow::Result<()> {
++        let (client, mut peer) = duplex(4096);
++        let (read, write) = tokio::io::split(client);
++        let connector = StreamConnector::with_test_connections(vec![(
++            Box::new(read.into_vectored_compat()),
++            Box::new(write),
++        )]);
++        let initial = [0x5au8; 68];
++        let peer = async move {
++            let mut plaintext = [0u8; 68];
++            peer.read_exact(&mut plaintext).await?;
++            assert_eq!(plaintext, initial);
++            Ok::<_, std::io::Error>(())
++        };
++        let client = async {
++            let (_ckind, read, mut write, mse_applied) = connect_with_mse_fallback(
++                &connector,
++                "127.0.0.1:1".parse()?,
++                &[0x42; 20],
++                Duration::from_secs(1),
++                Duration::from_secs(1),
++                &initial,
++                MseMode::Disabled,
++            )
++            .await?;
++            assert!(!mse_applied, "MSE must not be attempted in Disabled mode");
++            write.write_all(&initial).await?;
++            drop(read);
++            assert_eq!(connector.remaining_test_connections()?, 0);
++            Ok::<_, anyhow::Error>(())
++        };
++        let (client_result, peer_result) = tokio::join!(client, peer);
++        client_result?;
++        peer_result?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn forced_mse_failure_returns_error_without_redial() -> anyhow::Result<()> {
++        let (client, mut peer) = duplex(4096);
++        let (read, write) = tokio::io::split(client);
++        let connector = StreamConnector::with_test_connections(vec![(
++            Box::new(read.into_vectored_compat()),
++            Box::new(write),
++        )]);
++        let peer = async move {
++            let mut ya = [0u8; 96];
++            peer.read_exact(&mut ya).await?;
++            drop(peer);
++            Ok::<_, std::io::Error>(())
++        };
++        let client = async {
++            let result = connect_with_mse_fallback(
++                &connector,
++                "127.0.0.1:1".parse()?,
++                &[0x42; 20],
++                Duration::from_secs(1),
++                Duration::from_secs(1),
++                &[0x5a; 68],
++                MseMode::Forced,
++            )
++            .await;
++            assert!(
++                matches!(result, Err(Error::MseForced(_))),
++                "Forced mode must error on MSE failure"
++            );
++            assert_eq!(connector.remaining_test_connections()?, 0);
++            Ok::<_, anyhow::Error>(())
++        };
++        let (client_result, peer_result) = tokio::join!(client, peer);
++        client_result?;
++        peer_result?;
++        Ok(())
++    }
+ }
+diff --git a/crates/librqbit/src/session.rs b/crates/librqbit/src/session.rs
+index 45b3ebe..360b678 100644
+--- a/crates/librqbit/src/session.rs
++++ b/crates/librqbit/src/session.rs
+@@ -13,7 +13,7 @@ use std::{
+ 
+ use crate::{
+     ApiError, CreateTorrentOptions, FileInfos, ManagedTorrent, ManagedTorrentShared, PiecePicking,
+-    UploadSlots,
++    MseMode, UploadSlots,
+     api::TorrentIdOrHash,
+     api_error::WithStatus,
+     bitv_factory::{BitVFactory, NonPersistentBitVFactory},
+@@ -158,6 +158,7 @@ pub struct Session {
+     pub peer_limit: Option<usize>,
+     pub piece_picking: PiecePicking,
+     upload_slots: UploadSlots,
++    mse_mode: MseMode,
+     pub(crate) global_peer_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+     client_name_and_version: String,
+ }
+@@ -497,6 +498,10 @@ pub struct SessionOptions {
+     /// How many peers each torrent uploads to at a time, see [`UploadSlots`].
+     pub upload_slots: UploadSlots,
+ 
++    /// How MSE (Message Stream Encryption) is applied to peer connections.
++    /// Defaults to [`MseMode::Enabled`].
++    pub mse_mode: MseMode,
++
+     #[cfg(feature = "disable-upload")]
+     pub disable_upload: bool,
+ 
+@@ -546,6 +551,7 @@ impl Default for SessionOptions {
+             global_peer_limit: None,
+             piece_picking: PiecePicking::default(),
+             upload_slots: UploadSlots::default(),
++            mse_mode: MseMode::default(),
+             #[cfg(feature = "disable-upload")]
+             disable_upload: false,
+             disable_local_service_discovery: false,
+@@ -679,11 +685,13 @@ impl Session {
+             } else {
+                 None
+             };
+-            let peer_opts = opts
++            let mut peer_opts = opts
+                 .connect
+                 .as_ref()
+                 .and_then(|p| p.peer_opts)
+                 .unwrap_or_default();
++            // The session-level MSE mode is authoritative for outgoing connections.
++            peer_opts.mse_mode = opts.mse_mode;
+ 
+             async fn persistence_factory(
+                 opts: &SessionOptions,
+@@ -861,6 +869,7 @@ impl Session {
+                 peer_limit: opts.peer_limit,
+                 piece_picking: opts.piece_picking,
+                 upload_slots: opts.upload_slots,
++                mse_mode: opts.mse_mode,
+                 global_peer_semaphore: opts
+                     .global_peer_limit
+                     .map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.max(1)))),
+@@ -976,40 +985,16 @@ impl Session {
+     /// Only holds a [`Weak`] reference to the session while waiting on the peer: a
+     /// connection that stays silent must not keep a dropped session (and all its
+     /// tasks) alive until the handshake times out.
+-    async fn check_incoming_connection(
++    async fn finish_incoming_connection(
+         session: Weak<Self>,
+         addr: SocketAddr,
+         kind: ConnectionKind,
+-        mut reader: BoxAsyncReadVectored,
++        peer_id: Id20,
++        h: Handshake,
++        reader: BoxAsyncReadVectored,
+         writer: BoxAsyncWrite,
++        read_buf: ReadBuf,
+     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
+-        let (hs_timeout, peer_id) = {
+-            let this = session.upgrade().context("session is dead")?;
+-            let hs_timeout = crate::peer_connection::handshake_timeout(&this.peer_opts);
+-
+-            let incoming_ip = addr.ip();
+-            if this.blocklist.has(incoming_ip) {
+-                this.stats
+-                    .counters
+-                    .blocked_incoming
+-                    .fetch_add(1, Ordering::Relaxed);
+-                bail!("Incoming ip {incoming_ip} is in blocklist");
+-            }
+-            if this.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
+-                this.stats
+-                    .counters
+-                    .blocked_incoming
+-                    .fetch_add(1, Ordering::Relaxed);
+-                bail!("Incoming ip {incoming_ip} is not in allowlist");
+-            }
+-            (hs_timeout, this.peer_id)
+-        };
+-
+-        let mut read_buf = ReadBuf::new();
+-        let h = read_buf
+-            .read_handshake(&mut reader, hs_timeout)
+-            .await
+-            .context("error reading handshake")?;
+         trace!("received handshake from {addr}: {:?}", h);
+ 
+         if h.peer_id == peer_id {
+@@ -1045,6 +1030,131 @@ impl Session {
+         ))
+     }
+ 
++    async fn check_incoming_connection(
++        session: Weak<Self>,
++        addr: SocketAddr,
++        kind: ConnectionKind,
++        reader: BoxAsyncReadVectored,
++        writer: BoxAsyncWrite,
++    ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
++        let (hs_timeout, peer_id, mse_mode, torrent_keys) = {
++            let this = session.upgrade().context("session is dead")?;
++            let hs_timeout = crate::peer_connection::handshake_timeout(&this.peer_opts);
++
++            let incoming_ip = addr.ip();
++            if this.blocklist.has(incoming_ip) {
++                this.stats
++                    .counters
++                    .blocked_incoming
++                    .fetch_add(1, Ordering::Relaxed);
++                bail!("Incoming ip {incoming_ip} is in blocklist");
++            }
++            if this.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
++                this.stats
++                    .counters
++                    .blocked_incoming
++                    .fetch_add(1, Ordering::Relaxed);
++                bail!("Incoming ip {incoming_ip} is not in allowlist");
++            }
++            let torrent_keys: Vec<([u8; 20], [u8; 20])> = if this.mse_mode == MseMode::Disabled {
++                Vec::new()
++            } else {
++                use sha1w::{ISha1, Sha1};
++                this.db
++                    .read()
++                    .torrents
++                    .values()
++                    .map(|torrent| {
++                        let info_hash = torrent.info_hash().0;
++                        let mut h = Sha1::new();
++                        h.update(b"req2");
++                        h.update(&info_hash);
++                        (h.finish(), info_hash)
++                    })
++                    .collect()
++            };
++            (hs_timeout, this.peer_id, this.mse_mode, torrent_keys)
++        };
++
++        if mse_mode == MseMode::Disabled {
++            let mut read_buf = ReadBuf::new();
++            let mut reader = reader;
++            let h = read_buf
++                .read_handshake(&mut reader, hs_timeout)
++                .await
++                .context("error reading handshake")?;
++            return Self::finish_incoming_connection(
++                session, addr, kind, peer_id, h, reader, writer, read_buf,
++            )
++            .await;
++        }
++
++        let lookup = |skey_hash: &[u8; 20]| -> Option<[u8; 20]> {
++            torrent_keys
++                .iter()
++                .find(|(k, _)| k == skey_hash)
++                .map(|(_, info_hash)| *info_hash)
++        };
++
++        let incoming = tokio::time::timeout(hs_timeout, crate::mse::incoming(reader, writer, lookup))
++            .await
++            .context("MSE incoming handshake timed out")??;
++
++        match incoming {
++            crate::mse::IncomingOutcome::Encrypted {
++                read,
++                write,
++                handshake_bytes,
++                info_hash,
++            } => {
++                use crate::vectored_traits::AsyncReadVectoredIntoCompat;
++                let (h, _size) = Handshake::deserialize(&handshake_bytes[..])
++                    .map_err(|e| anyhow::anyhow!("error deserializing MSE handshake: {e:?}"))?;
++                if h.info_hash.0 != info_hash {
++                    bail!("MSE handshake info hash does not match SKEY");
++                }
++                Self::finish_incoming_connection(
++                    session,
++                    addr,
++                    kind,
++                    peer_id,
++                    h,
++                    Box::new(read.into_vectored_compat()),
++                    Box::new(write),
++                    ReadBuf::new(),
++                )
++                .await
++            }
++            crate::mse::IncomingOutcome::Plaintext { mut read, write } => {
++                if mse_mode == MseMode::Forced {
++                    warn!(?addr, "MSE forced but incoming peer sent plaintext, dropping");
++                    return Err(crate::Error::MseForced(addr).into());
++                }
++                use crate::vectored_traits::AsyncReadVectoredIntoCompat;
++                use tokio::io::AsyncReadExt;
++                let mut handshake_bytes = [0u8; 68];
++                tokio::time::timeout(hs_timeout, read.read_exact(&mut handshake_bytes))
++                    .await
++                    .context("timed out reading plaintext handshake after MSE sniff")?
++                    .context("error reading fragmented plaintext handshake")?;
++                let (h, _size) = Handshake::deserialize(&handshake_bytes[..]).map_err(|e| {
++                    anyhow::anyhow!("error deserializing plaintext handshake: {e:?}")
++                })?;
++                Self::finish_incoming_connection(
++                    session,
++                    addr,
++                    kind,
++                    peer_id,
++                    h,
++                    Box::new(read.into_vectored_compat()),
++                    Box::new(write),
++                    ReadBuf::new(),
++                )
++                .await
++            }
++        }
++    }
++
+     async fn task_listener<A: Accept>(
+         self: Arc<Self>,
+         l: A,
+@@ -1136,6 +1246,7 @@ impl Session {
+             max_request_window: other
+                 .max_request_window
+                 .or(self.peer_opts.max_request_window),
++            mse_mode: self.mse_mode,
+         }
+     }
+ 
+@@ -1459,6 +1570,7 @@ impl Session {
+                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
+                     peer_limit: opts.peer_limit.or(self.peer_limit),
+                     upload_slots: self.upload_slots,
++                    mse_mode: self.mse_mode,
+                     #[cfg(feature = "disable-upload")]
+                     _disable_upload: self._disable_upload,
+                 },
+diff --git a/crates/librqbit/src/stream_connect.rs b/crates/librqbit/src/stream_connect.rs
+index bdc7188..cf21091 100644
+--- a/crates/librqbit/src/stream_connect.rs
++++ b/crates/librqbit/src/stream_connect.rs
+@@ -127,7 +127,6 @@ gen_stats!(ConnectStatsAtomic ConnectStatsSnapshot, [], [
+     utp PerFamilyAtomic PerFamilySnapshot
+ ]);
+ 
+-#[derive(Debug)]
+ pub(crate) struct StreamConnector {
+     proxy_config: Option<SocksProxyConfig>,
+     enable_tcp: bool,
+@@ -135,9 +134,42 @@ pub(crate) struct StreamConnector {
+     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
+     stats: ConnectStatsAtomic,
+     ipv4_only: bool,
++    // Pre-built connections consumed by `connect()` in test builds, in order.
++    #[cfg(test)]
++    test_connections:
++        parking_lot::Mutex<std::collections::VecDeque<(BoxAsyncReadVectored, BoxAsyncWrite)>>,
++}
++
++impl std::fmt::Debug for StreamConnector {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("StreamConnector")
++            .field("proxy_config", &self.proxy_config)
++            .field("enable_tcp", &self.enable_tcp)
++            .field("bind_device", &self.bind_device)
++            .field("utp_socket", &self.utp_socket)
++            .field("ipv4_only", &self.ipv4_only)
++            .finish()
++    }
+ }
+ 
+ impl StreamConnector {
++    #[cfg(test)]
++    pub fn with_test_connections(conns: Vec<(BoxAsyncReadVectored, BoxAsyncWrite)>) -> Self {
++        Self {
++            proxy_config: None,
++            enable_tcp: true,
++            utp_socket: None,
++            bind_device: None,
++            stats: Default::default(),
++            ipv4_only: false,
++            test_connections: parking_lot::Mutex::new(conns.into()),
++        }
++    }
++
++    #[cfg(test)]
++    pub fn remaining_test_connections(&self) -> anyhow::Result<usize> {
++        Ok(self.test_connections.lock().len())
++    }
+     pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
+         #[allow(clippy::single_match)]
+         match (
+@@ -160,6 +192,8 @@ impl StreamConnector {
+             bind_device: config.bind_device,
+             stats: Default::default(),
+             ipv4_only: config.ipv4_only,
++            #[cfg(test)]
++            test_connections: Default::default(),
+         })
+     }
+ 
+@@ -213,6 +247,10 @@ impl StreamConnector {
+         &self,
+         addr: SocketAddr,
+     ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
++        #[cfg(test)]
++        if let Some((r, w)) = self.test_connections.lock().pop_front() {
++            return Ok((ConnectionKind::Tcp, r, w));
++        }
+         if addr.port() == 0 {
+             return Err(Error::Anyhow(anyhow::anyhow!(
+                 "invalid peer address (port 0): {}",
+diff --git a/crates/librqbit/src/torrent_state/live/mod.rs b/crates/librqbit/src/torrent_state/live/mod.rs
+index cdf7cbc..059e33b 100644
+--- a/crates/librqbit/src/torrent_state/live/mod.rs
++++ b/crates/librqbit/src/torrent_state/live/mod.rs
+@@ -1160,6 +1160,7 @@ fn peer_connection_options_from(
+         read_write_timeout: opts.peer_read_write_timeout,
+         keep_alive_interval: opts.peer_keep_alive_interval,
+         max_request_window: opts.peer_max_request_window,
++        mse_mode: opts.mse_mode,
+     }
+ }
+ 
+diff --git a/crates/librqbit/src/torrent_state/mod.rs b/crates/librqbit/src/torrent_state/mod.rs
+index e92741a..ee27191 100644
+--- a/crates/librqbit/src/torrent_state/mod.rs
++++ b/crates/librqbit/src/torrent_state/mod.rs
+@@ -116,6 +116,7 @@ pub(crate) struct ManagedTorrentOptions {
+     pub force_tracker_interval: Option<Duration>,
+     pub peer_connect_timeout: Option<Duration>,
+     pub peer_read_write_timeout: Option<Duration>,
++    pub mse_mode: crate::mse::MseMode,
+     pub peer_keep_alive_interval: Option<Duration>,
+     pub peer_max_request_window: Option<usize>,
+     pub allow_overwrite: bool,
