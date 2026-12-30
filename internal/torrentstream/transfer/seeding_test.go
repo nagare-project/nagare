@@ -884,6 +884,12 @@ func TestManagerDirtyBootOrdersDownloadingBeforeOlderSeedingAndCapConverges(t *t
 
 	// Older seeding jobs MUST wait for newer PhaseDownloading job until it reports live.
 	mgr.Resume()
+	require.Eventually(t, func() bool {
+		return !mgr.poller.IsInFlight("start:job-dl")
+	}, 2*time.Second, 5*time.Millisecond)
+	eng.mu.Lock()
+	eng.statsByID[dlEngID] = LiveProgress{EngineState: "initializing"}
+	eng.mu.Unlock()
 	tick()
 	assert.Equal(t, 0, eng.addCalls, "seeding must wait while PhaseDownloading has not confirmed live")
 
