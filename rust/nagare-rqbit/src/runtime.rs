@@ -40,11 +40,84 @@ pub const DEFAULT_STREAM_PEER_LIMIT: usize = 24;
 #[cfg(not(target_os = "android"))]
 pub const DEFAULT_STREAM_PEER_LIMIT: usize = 32;
 
+#[cfg(target_os = "android")]
+pub const DEFAULT_DOWNLOAD_PEER_LIMIT: usize = 128;
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_DOWNLOAD_PEER_LIMIT: usize = 256;
+
+#[cfg(target_os = "android")]
+const MAX_DOWNLOAD_GLOBAL_PEER_LIMIT: usize = 256;
+#[cfg(not(target_os = "android"))]
+const MAX_DOWNLOAD_GLOBAL_PEER_LIMIT: usize = 512;
+
+const MIN_DOWNLOAD_GLOBAL_PEER_LIMIT: usize = 64;
+const NOFILE_MISC_RESERVE: usize = 64;
+
+fn compute_download_global_peer_limit(fd_pool_cap: usize, nofile_soft: Option<u64>) -> usize {
+    match nofile_soft {
+        Some(soft) => {
+            let soft = usize::try_from(soft).unwrap_or(usize::MAX);
+            let available = soft
+                .saturating_sub(fd_pool_cap)
+                .saturating_sub(NOFILE_MISC_RESERVE);
+            available.clamp(
+                MIN_DOWNLOAD_GLOBAL_PEER_LIMIT.min(available.max(16)),
+                MAX_DOWNLOAD_GLOBAL_PEER_LIMIT,
+            )
+        }
+        None => MAX_DOWNLOAD_GLOBAL_PEER_LIMIT,
+    }
+}
+
 fn stream_session_peer_limit() -> Option<usize> {
     Some(DEFAULT_STREAM_PEER_LIMIT)
 }
 
-fn download_session_peer_limit() -> Option<usize> {
+fn download_session_peer_limits(fd_pool_cap: usize, nofile_soft: Option<u64>) -> (usize, usize) {
+    let global = compute_download_global_peer_limit(fd_pool_cap, nofile_soft);
+    let per_torrent = DEFAULT_DOWNLOAD_PEER_LIMIT.min(global);
+    (per_torrent, global)
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn raise_nofile_soft_limit() -> Option<u64> {
+    match librqbit::try_increase_nofile_limit() {
+        Ok(limit) => {
+            info!(
+                nofile_soft = limit,
+                "adjusted process RLIMIT_NOFILE soft limit"
+            );
+            Some(limit)
+        }
+        Err(err) => {
+            warn!("failed to increase RLIMIT_NOFILE soft limit: {err:#}");
+            current_unix_nofile_soft_limit()
+        }
+    }
+}
+
+#[cfg(all(unix, target_os = "android"))]
+fn raise_nofile_soft_limit() -> Option<u64> {
+    current_unix_nofile_soft_limit()
+}
+
+#[cfg(unix)]
+fn current_unix_nofile_soft_limit() -> Option<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+    if rc == 0 {
+        #[allow(clippy::useless_conversion)]
+        Some(u64::from(lim.rlim_cur))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_nofile_soft_limit() -> Option<u64> {
     None
 }
 
@@ -629,6 +702,7 @@ pub struct NagareRuntime {
     pub offline: bool,
 
     pub fd_pool: Arc<BoundedFdPool>,
+    pub nofile_soft_limit: Option<u64>,
     pub dirty_boot: AtomicBool,
     pub download_opened: AtomicBool,
     pub quarantined_count: AtomicUsize,
@@ -636,6 +710,7 @@ pub struct NagareRuntime {
     pub cancel: CancellationToken,
     pub recovery: Mutex<RecoveryState>,
     pub pending_limits: Mutex<PendingLimits>,
+    permitted_hashes: Mutex<Option<HashSet<String>>>,
     shutting_down: Mutex<bool>,
 
     stream_slot: AsyncMutex<Option<ManagedSession>>,
@@ -654,6 +729,7 @@ impl NagareRuntime {
         } else {
             (None, false)
         };
+        let nofile_soft_limit = raise_nofile_soft_limit();
         let requested_fd_limit = config.fd_limit.unwrap_or(DEFAULT_FD_POOL_LIMIT).max(1);
         let fd_pool = BoundedFdPool::new(requested_fd_limit);
         let instance = config.instance.trim().to_owned();
@@ -666,12 +742,14 @@ impl NagareRuntime {
             port_forwarding: config.port_forwarding,
             offline: config.offline,
             fd_pool,
+            nofile_soft_limit,
             dirty_boot: AtomicBool::new(dirty_boot),
             download_opened: AtomicBool::new(false),
             quarantined_count: AtomicUsize::new(0),
             cancel: CancellationToken::new(),
             recovery: Mutex::new(RecoveryState::new(String::new())),
             pending_limits: Mutex::new(PendingLimits::default()),
+            permitted_hashes: Mutex::new(None),
             shutting_down: Mutex::new(false),
             stream_slot: AsyncMutex::new(None),
             download_slot: AsyncMutex::new(None),
@@ -852,6 +930,15 @@ impl NagareRuntime {
 
         let dirty_boot = self.dirty_boot.load(Ordering::Acquire);
         let limits = *self.pending_limits.lock();
+        let (dl_peer_limit, dl_global_peer_limit) =
+            download_session_peer_limits(self.fd_pool.stats().cap, self.nofile_soft_limit);
+        info!(
+            nofile_soft = ?self.nofile_soft_limit,
+            fd_pool_cap = self.fd_pool.stats().cap,
+            download_peer_limit = dl_peer_limit,
+            download_global_peer_limit = dl_global_peer_limit,
+            "configured download session peer limits"
+        );
         let dht_file = self.paths.download_dht_dir.join("dht.json");
         let opts = SessionOptions {
             dht: if self.offline {
@@ -901,7 +988,8 @@ impl NagareRuntime {
                 upload_bps: limits.upload_bps.and_then(std::num::NonZeroU32::new),
             },
             cancellation_token: Some(self.cancel.child_token()),
-            peer_limit: download_session_peer_limit(),
+            peer_limit: Some(dl_peer_limit),
+            global_peer_limit: Some(dl_global_peer_limit),
             ..Default::default()
         };
 
@@ -975,6 +1063,74 @@ impl NagareRuntime {
 
     pub fn set_quarantined_count(&self, count: usize) {
         self.quarantined_count.store(count, Ordering::Release);
+    }
+
+    pub fn set_permitted_hashes(&self, hashes: HashSet<String>) {
+        *self.permitted_hashes.lock() = Some(hashes);
+    }
+
+    /// Remove persisted download entries matching `canonical_hash` that are NOT currently
+    /// loaded in memory. Inspects `session.json` read-only first so missing hashes never
+    /// lazily initialize the download session.
+    pub async fn forget_persisted_download_by_hash(
+        &self,
+        canonical_hash: &str,
+    ) -> anyhow::Result<usize> {
+        let target = canonical_hash.trim().to_ascii_lowercase();
+        let session_json = self.paths.download_state_dir.join("session.json");
+        let has_match = {
+            let bytes_opt = read_regular_file_bounded(&session_json, MAX_SESSION_JSON_BYTES)
+                .context("read session.json before forget persisted")?;
+            match bytes_opt {
+                None => false,
+                Some(bytes) => {
+                    let val: serde_json::Value = serde_json::from_slice(&bytes)
+                        .context("parse session.json before forget persisted")?;
+                    val.get("torrents")
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|torrents| {
+                            torrents.values().any(|item| {
+                                item.get("info_hash")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&target))
+                            })
+                        })
+                }
+            }
+        };
+        if !has_match {
+            return Ok(0);
+        }
+
+        let api = self.ensure_download_api().await?;
+        let session = api.session();
+        let persisted = session
+            .persisted_torrents()
+            .await
+            .context("enumerate persisted downloads")?;
+
+        let mut deleted = 0usize;
+        for (id, st) in persisted {
+            if !st.info_hash().as_string().eq_ignore_ascii_case(&target) {
+                continue;
+            }
+            if session.get(id.into()).is_some() {
+                continue;
+            }
+            session
+                .delete_persisted_only(id)
+                .await
+                .with_context(|| format!("delete persisted download id={id}"))?;
+            deleted += 1;
+        }
+
+        let permitted_opt = self.permitted_hashes.lock().clone();
+        if let Some(permitted) = permitted_opt
+            && let Ok(count) = self.inspect_quarantined_downloads(&permitted)
+        {
+            self.set_quarantined_count(count);
+        }
+        Ok(deleted)
     }
 
     fn all_persisted_hashes_rechecked(&self, rechecked: &HashSet<String>) -> bool {
@@ -1230,9 +1386,18 @@ mod tests {
     #[test]
     fn stream_and_download_peer_limits_are_isolated() {
         #[cfg(target_os = "android")]
-        assert_eq!(stream_session_peer_limit(), Some(24));
+        {
+            assert_eq!(stream_session_peer_limit(), Some(24));
+            assert_eq!(download_session_peer_limits(32, Some(1024)), (128, 256));
+            assert_eq!(download_session_peer_limits(32, Some(256)), (128, 160));
+        }
         #[cfg(not(target_os = "android"))]
-        assert_eq!(stream_session_peer_limit(), Some(32));
-        assert_eq!(download_session_peer_limit(), None);
+        {
+            assert_eq!(stream_session_peer_limit(), Some(32));
+            assert_eq!(download_session_peer_limits(64, Some(1024)), (256, 512));
+            // macOS default soft limit 256 must NOT hardcode 512.
+            assert_eq!(download_session_peer_limits(64, Some(256)), (128, 128));
+            assert_eq!(download_session_peer_limits(64, Some(160)), (32, 32));
+        }
     }
 }

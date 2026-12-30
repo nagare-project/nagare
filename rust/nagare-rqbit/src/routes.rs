@@ -255,6 +255,7 @@ async fn h_admin_reconcile(
         .iter()
         .map(|p| p.infohash.trim().to_ascii_lowercase())
         .collect();
+    let permitted_for_runtime = permitted_hashes.clone();
     let rt = Arc::clone(&state.runtime);
     let inspect = tokio::task::spawn_blocking(move || {
         rt.ensure_download_state_locked()?;
@@ -283,6 +284,7 @@ async fn h_admin_reconcile(
         let mut rec = state.runtime.recovery.lock();
         let res = rec.apply_reconcile(req);
         if res.is_ok() {
+            state.runtime.set_permitted_hashes(permitted_for_runtime);
             state.runtime.set_quarantined_count(quarantined);
         }
         res
@@ -699,18 +701,117 @@ async fn dispatch_mutation(
         RestrictedApiScope::Stream => state.runtime.stream_api_if_ready().await,
         RestrictedApiScope::Download => state.runtime.download_api_if_ready().await,
     };
+    let is_download_forget = api_scope == RestrictedApiScope::Download && operation == "forget";
+    let loaded_details = api.as_ref().and_then(|a| {
+        let tid = librqbit::api::TorrentIdOrHash::parse(id_str).ok()?;
+        a.api_torrent_details(tid).ok()
+    });
+
+    // Unloaded download forget (including when the download session has not yet opened):
+    // clean matching persisted entries directly by canonical 40-hex infohash so dirty-boot
+    // clean_marker recovery and quarantined_count stay consistent.
+    if is_download_forget && loaded_details.is_none() {
+        if !crate::recovery::is_valid_infohash(id_str) {
+            return if api.is_none() {
+                json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found")
+            } else if librqbit::api::TorrentIdOrHash::parse(id_str).is_err() {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "ERR_BAD_REQUEST",
+                    "invalid torrent id",
+                )
+            } else {
+                json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found")
+            };
+        }
+        let canonical_hash = id_str.to_ascii_lowercase();
+        if let Some(expected) = expected_hash.as_deref()
+            && canonical_hash != expected
+        {
+            return json_error(
+                StatusCode::CONFLICT,
+                "ERR_CONFLICT",
+                "target torrent infohash does not match expected hash",
+            );
+        }
+        let begin_res = state.runtime.recovery.lock().begin_mutation(
+            scope,
+            &canonical_hash,
+            generation,
+            op_id.as_deref(),
+            operation,
+        );
+        match begin_res {
+            Ok(true) => {
+                return (StatusCode::OK, Json(serde_json::json!({}))).into_response();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let msg = match err {
+                    crate::recovery::RecoveryError::OpInFlight => "operation already in flight",
+                    _ => "stale generation",
+                };
+                return json_error(StatusCode::CONFLICT, err.code(), msg);
+            }
+        }
+        let forget_res = state
+            .runtime
+            .forget_persisted_download_by_hash(&canonical_hash)
+            .await;
+        return match forget_res {
+            Ok(n) if n > 0 => {
+                state.runtime.recovery.lock().finish_mutation(
+                    scope,
+                    &canonical_hash,
+                    generation,
+                    op_id.as_deref(),
+                    operation,
+                    true,
+                );
+                (StatusCode::OK, Json(serde_json::json!({}))).into_response()
+            }
+            Ok(_) => {
+                state.runtime.recovery.lock().finish_mutation(
+                    scope,
+                    &canonical_hash,
+                    generation,
+                    op_id.as_deref(),
+                    operation,
+                    false,
+                );
+                json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found")
+            }
+            Err(err) => {
+                tracing::warn!(info_hash = %canonical_hash, "failed to forget persisted download: {err:#}");
+                state.runtime.recovery.lock().finish_mutation(
+                    scope,
+                    &canonical_hash,
+                    generation,
+                    op_id.as_deref(),
+                    operation,
+                    false,
+                );
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ERR_PERSISTENCE",
+                    "failed to delete persisted download entry",
+                )
+            }
+        };
+    }
+
     let Some(api) = api else {
         return json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found");
     };
 
-    let Ok(torrent_id) = librqbit::api::TorrentIdOrHash::parse(id_str) else {
+    if librqbit::api::TorrentIdOrHash::parse(id_str).is_err() {
         return json_error(
             StatusCode::BAD_REQUEST,
             "ERR_BAD_REQUEST",
             "invalid torrent id",
         );
-    };
-    let Ok(details) = api.api_torrent_details(torrent_id) else {
+    }
+    let Some(details) = loaded_details else {
         return json_error(StatusCode::NOT_FOUND, "ERR_NOT_FOUND", "torrent not found");
     };
     let canonical_hash = details.info_hash.to_ascii_lowercase();
@@ -765,6 +866,29 @@ async fn dispatch_mutation(
     let canonical_path = format!("/torrents/{canonical_hash}/{operation}");
     let resp = forward_to_librqbit(api, api_scope, &canonical_path, checked_req, true).await;
     let succeeded = resp.status().is_success();
+    if succeeded && is_download_forget {
+        // Also remove any duplicate orphaned persisted records for the same infohash.
+        if let Err(err) = state
+            .runtime
+            .forget_persisted_download_by_hash(&canonical_hash)
+            .await
+        {
+            tracing::warn!(info_hash = %canonical_hash, "failed to clean duplicate persisted download entries: {err:#}");
+            state.runtime.recovery.lock().finish_mutation(
+                scope,
+                &canonical_hash,
+                generation,
+                op_id.as_deref(),
+                operation,
+                false,
+            );
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_PERSISTENCE",
+                "failed to delete persisted download entry",
+            );
+        }
+    }
     state.runtime.recovery.lock().finish_mutation(
         scope,
         &canonical_hash,
@@ -1910,6 +2034,7 @@ mod tests {
         assert_eq!(r_readd.status(), StatusCode::OK);
 
         task2.abort();
+        let _ = task2.await;
         rt2.shutdown().await;
     }
 
@@ -2122,5 +2247,176 @@ mod tests {
 
         task.abort();
         rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn download_forget_cleans_unloaded_persisted_entries_and_resolves_dirty_boot() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let job_id = "job-forget-unloaded";
+
+        let torrent_bytes = make_torrent_bytes("persisted_forget.bin", 0x44);
+        let infohash: String;
+        {
+            let (rt1, base1, task1) = spawn_server(tmp.path()).await;
+            let tok1 = rt1.token.clone();
+            let inst1 = rt1.instance.clone();
+            let r_rec = client
+                .post(format!("{base1}/admin/download/reconcile"))
+                .header(HEADER_TOKEN, &tok1)
+                .json(&serde_json::json!({ "instance": inst1, "permits": [] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_rec.status(), StatusCode::OK);
+            let r_add = client
+                .post(format!("{base1}/download/torrents"))
+                .header(HEADER_TOKEN, &tok1)
+                .header(HEADER_JOB_ID, job_id)
+                .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+                .body(torrent_bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_add.status(), StatusCode::OK);
+            let added: serde_json::Value = r_add.json().await.unwrap();
+            infohash = added["details"]["info_hash"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            // Simulate dirty crash (abort server task without graceful shutdown so clean.marker stays false).
+            task1.abort();
+            let _ = task1.await;
+            drop(rt1);
+        }
+
+        // Restart: dirty boot leaves persisted entry unloaded in session.json.
+        let (rt2, base2, task2) = spawn_server(tmp.path()).await;
+        assert!(rt2.dirty_boot.load(Ordering::Acquire));
+        let tok2 = rt2.token.clone();
+        let inst2 = rt2.instance.clone();
+        let r_rec2 = client
+            .post(format!("{base2}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok2)
+            .json(&serde_json::json!({ "instance": inst2, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec2.status(), StatusCode::OK);
+        assert_eq!(rt2.quarantined_count.load(Ordering::Acquire), 1);
+
+        // 1) Unknown 40-hex hash returns 404 WITHOUT lazily opening the download session.
+        let unknown_hash = "0000000000000000000000000000000000000000";
+        let r_unk = client
+            .post(format!("{base2}/download/torrents/{unknown_hash}/forget"))
+            .header(HEADER_TOKEN, &tok2)
+            .header(HEADER_INSTANCE, &inst2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unk.status(), StatusCode::NOT_FOUND);
+        assert!(!rt2.download_opened.load(Ordering::Acquire));
+
+        // 2) expected_hash mismatch returns 409 without deleting.
+        let r_mismatch = client
+            .post(format!("{base2}/download/torrents/{infohash}/forget"))
+            .header(HEADER_TOKEN, &tok2)
+            .header(HEADER_INSTANCE, &inst2)
+            .header(HEADER_EXPECTED_HASH, unknown_hash)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_mismatch.status(), StatusCode::CONFLICT);
+        assert!(!rt2.download_opened.load(Ordering::Acquire));
+
+        // 3) Matching unloaded hash deletes persisted entry, clears quarantined_count,
+        //    and lets graceful shutdown write clean: true!
+        let r_forget = client
+            .post(format!("{base2}/download/torrents/{infohash}/forget"))
+            .header(HEADER_TOKEN, &tok2)
+            .header(HEADER_INSTANCE, &inst2)
+            .header(HEADER_EXPECTED_HASH, &infohash)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_forget.status(), StatusCode::OK);
+        assert_eq!(rt2.quarantined_count.load(Ordering::Acquire), 0);
+
+        task2.abort();
+        let _ = task2.await;
+        rt2.shutdown().await;
+        let marker =
+            std::fs::read_to_string(rt2.paths.download_state_dir.join("clean.marker")).unwrap();
+        assert!(
+            marker.contains("\"clean\":true"),
+            "expected clean:true marker after forgetting unloaded persisted entry, got {marker}"
+        );
+
+        // 4) Live forget also cleans duplicate orphaned persisted entries for the same infohash.
+        let (rt3, base3, task3) = spawn_server(tmp.path()).await;
+        let tok3 = rt3.token.clone();
+        let inst3 = rt3.instance.clone();
+        let r_rec3 = client
+            .post(format!("{base3}/admin/download/reconcile"))
+            .header(HEADER_TOKEN, &tok3)
+            .json(&serde_json::json!({ "instance": inst3, "permits": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rec3.status(), StatusCode::OK);
+        let r_add3 = client
+            .post(format!("{base3}/download/torrents"))
+            .header(HEADER_TOKEN, &tok3)
+            .header(HEADER_JOB_ID, job_id)
+            .header(http::header::CONTENT_TYPE, "application/x-bittorrent")
+            .body(torrent_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_add3.status(), StatusCode::OK);
+
+        // Inject a duplicate orphan record (id=99) with the same infohash into session.json.
+        let session_json_path = rt3.paths.download_state_dir.join("session.json");
+        let mut sj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&session_json_path).unwrap()).unwrap();
+        let sample = sj["torrents"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        sj["torrents"]
+            .as_object_mut()
+            .unwrap()
+            .insert("99".to_string(), sample);
+        std::fs::write(&session_json_path, serde_json::to_vec(&sj).unwrap()).unwrap();
+
+        let r_live_forget = client
+            .post(format!("{base3}/download/torrents/{infohash}/forget"))
+            .header(HEADER_TOKEN, &tok3)
+            .header(HEADER_INSTANCE, &inst3)
+            .header(HEADER_EXPECTED_HASH, &infohash)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_live_forget.status(), StatusCode::OK);
+        let remaining = rt3
+            .ensure_download_api()
+            .await
+            .unwrap()
+            .session()
+            .persisted_torrents()
+            .await
+            .unwrap();
+        assert!(
+            remaining.is_empty(),
+            "live forget must remove duplicate orphan persisted entries too, got {} remaining",
+            remaining.len()
+        );
+
+        task3.abort();
+        rt3.shutdown().await;
     }
 }
